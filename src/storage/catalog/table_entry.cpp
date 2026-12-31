@@ -37,6 +37,7 @@
 #include "hyleon/storage/ffi/probe_guard.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/lance_storage.hpp"
 
 using namespace ::duckdb;
 using namespace hyleon::storage;
@@ -132,7 +133,8 @@ namespace {
 unique_ptr<CatalogEntry> BuildUpdatedLanceTableEntry(ClientContext& context,
                                                      const LanceTableEntry& base, bool internal) {
   string display_uri;
-  const LanceDatasetHandle dataset = LanceOpenTableDataset(context, base, display_uri, false);
+  const LanceDatasetHandle dataset =
+      hyleon::storage::LanceOpenTableDataset(context, base, display_uri, false);
 
   CreateTableInfo create_info(base.schema, base.name);
   create_info.internal = internal;
@@ -250,7 +252,7 @@ unique_ptr<CatalogEntry> LanceAlterTableAddColumn(ClientContext& context, LanceT
 
   if (add.new_column.HasDefaultValue()) {
     string reopen_uri;
-    dataset = LanceOpenTableDataset(context, table, reopen_uri, false);
+    dataset = hyleon::storage::LanceOpenTableDataset(context, table, reopen_uri, false);
     if (!dataset) {
       throw IOException(
           "Failed to reopen the Lance dataset to store the default "
@@ -446,7 +448,7 @@ void RestoreMemWalAfterFailedAlter(ClientContext& context, LanceTableEntry& tabl
 
 unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext& context, AlterInfo& info) {
   string display_uri;
-  LanceDatasetHandle dataset = LanceOpenTableDataset(context, *this, display_uri);
+  LanceDatasetHandle dataset = hyleon::storage::LanceOpenTableDataset(context, *this, display_uri);
 
   if (info.type == AlterType::ALTER_TABLE) {
     auto& alter = info.Cast<AlterTableInfo>();

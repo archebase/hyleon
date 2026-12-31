@@ -21,10 +21,8 @@
 #include "hyleon/sql/functions/mcap_function_common.hpp"
 #include "hyleon/sql/functions/mcap_row_writer.hpp"
 #include "hyleon/sql/functions/mcap_source.hpp"
-#include "hyleon/storage/lance_common.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 using namespace ::duckdb;
-using namespace hyleon::storage;
 using namespace hyleon::types;
 
 namespace hyleon::sql {
@@ -80,29 +78,33 @@ unique_ptr<FunctionData> BindRecords(ClientContext& context, TableFunctionBindIn
 }
 
 unique_ptr<FunctionData> SchemasBind(ClientContext& context, TableFunctionBindInput& input,
-                                     vector<LogicalType>& return_types, vector<Identifier>& names) {
-  return_types = {LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR,
-                  LogicalType::BLOB, LogicalType::BIGINT};
+                                     vector<duckdb::LogicalType>& return_types,
+                                     vector<Identifier>& names) {
+  return_types = {duckdb::LogicalType::INTEGER, duckdb::LogicalType::VARCHAR,
+                  duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BLOB,
+                  duckdb::LogicalType::BIGINT};
   names = {"schema_id", "name", "encoding", "data", "data_bytes"};
   return BindRecords(context, input, "mcap_schemas", true);
 }
 
 unique_ptr<FunctionData> ChannelsBind(ClientContext& context, TableFunctionBindInput& input,
-                                      vector<LogicalType>& return_types,
+                                      vector<duckdb::LogicalType>& return_types,
                                       vector<Identifier>& names) {
-  return_types = {LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::INTEGER,
-                  LogicalType::VARCHAR,
-                  LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)};
+  return_types = {
+      duckdb::LogicalType::INTEGER, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER,
+      duckdb::LogicalType::VARCHAR,
+      duckdb::LogicalType::MAP(duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR)};
   names = {"channel_id", "topic", "schema_id", "message_encoding", "metadata"};
   return BindRecords(context, input, "mcap_channels", true);
 }
 
 unique_ptr<FunctionData> MessagesBind(ClientContext& context, TableFunctionBindInput& input,
-                                      vector<LogicalType>& return_types,
+                                      vector<duckdb::LogicalType>& return_types,
                                       vector<Identifier>& names) {
-  return_types = {LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::BIGINT,
-                  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BLOB,
-                  LogicalType::BIGINT,  LogicalType::BIGINT};
+  return_types = {duckdb::LogicalType::INTEGER, duckdb::LogicalType::VARCHAR,
+                  duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BLOB,
+                  duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT};
   names = {"channel_id",      "topic", "sequence",    "log_time_ns",
            "publish_time_ns", "data",  "byte_offset", "chunk_offset"};
   return BindRecords(context, input, "mcap_messages", true);
@@ -350,12 +352,12 @@ void MessagesScan([[maybe_unused]] ClientContext& context, TableFunctionInput& i
 }
 
 void RegisterMcapRecordFunctions(ExtensionLoader& loader) {
-  loader.RegisterFunction(
-      TableFunction("mcap_schemas", {LogicalType::VARCHAR}, SchemasScan, SchemasBind, InitRows));
-  loader.RegisterFunction(
-      TableFunction("mcap_channels", {LogicalType::VARCHAR}, ChannelsScan, ChannelsBind, InitRows));
-  loader.RegisterFunction(TableFunction("mcap_messages", {LogicalType::VARCHAR}, MessagesScan,
-                                        MessagesBind, InitMessages));
+  loader.RegisterFunction(TableFunction("mcap_schemas", {duckdb::LogicalType::VARCHAR}, SchemasScan,
+                                        SchemasBind, InitRows));
+  loader.RegisterFunction(TableFunction("mcap_channels", {duckdb::LogicalType::VARCHAR},
+                                        ChannelsScan, ChannelsBind, InitRows));
+  loader.RegisterFunction(TableFunction("mcap_messages", {duckdb::LogicalType::VARCHAR},
+                                        MessagesScan, MessagesBind, InitMessages));
 }
 
 }

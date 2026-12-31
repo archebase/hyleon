@@ -1,5 +1,4 @@
 #include "detail/command_tag.hpp"
-#include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/pgwire/buffer.hpp"
 #include "hyleon/pgwire/pg_settings_catalog.hpp"

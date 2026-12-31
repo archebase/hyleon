@@ -1,10 +1,8 @@
 #include "../catalog/catalog_helpers.hpp"
 #include "../catalog/catalog_state.hpp"
-#include "hyleon/auth/access_control.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
-#include "hyleon/storage/ffi/exception_runner.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "transaction_manager.hpp"
@@ -16,9 +14,14 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <mutex>
 #include <random>
 #include <string>
 #include <utility>
+#include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/lance_storage.hpp"
 
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
@@ -26,8 +29,8 @@ using namespace ::hyleon::metadata;
 using namespace ::duckdb;
 namespace hyleon::storage {
 
-LancePendingAppend MakeLancePendingAppend(string dataset_uri, vector<string> option_keys,
-                                          vector<string> option_values, string cache_key,
+LancePendingAppend MakeLancePendingAppend(string dataset_uri, duckdb::vector<string> option_keys,
+                                          duckdb::vector<string> option_values, string cache_key,
                                           void* lance_transaction, int64_t table_id,
                                           ::hyleon::metadata::MetadataStore* store,
                                           const string& write_mode, const string& metadata_path) {
@@ -54,10 +57,11 @@ string NewHyleonId(const char* prefix) {
 }
 
 string DescribeLanceCommitFailure(const string& path) {
-  return "Failed to commit Lance append transaction for '" + path + "'" + LanceFormatErrorSuffix();
+  return "Failed to commit Lance append transaction for '" + path + "'" +
+         hyleon::storage::LanceFormatErrorSuffix();
 }
 
-string DescribeLancePartialCommit(const vector<LancePendingAppend>& appends,
+string DescribeLancePartialCommit(const duckdb::vector<LancePendingAppend>& appends,
                                   const LanceCommitProgress& progress) {
   string message =
       "This transaction commits one Lance dataset per commit and "
@@ -66,14 +70,14 @@ string DescribeLancePartialCommit(const vector<LancePendingAppend>& appends,
   if (progress.committed_count == 0) {
     message += " No dataset was committed.";
   } else {
-    vector<string> committed;
+    duckdb::vector<string> committed;
     committed.reserve(progress.committed_count);
     for (idx_t idx = 0; idx < progress.committed_count && idx < appends.size(); idx++) {
       committed.push_back(appends[idx].path);
     }
     message += " Committed: " + StringUtil::Join(committed, ", ") + ".";
   }
-  vector<string> not_committed;
+  duckdb::vector<string> not_committed;
   for (idx_t idx = progress.failed_index.GetIndex(); idx < appends.size(); idx++) {
     not_committed.push_back(appends[idx].path);
   }
@@ -95,21 +99,22 @@ int32_t CommitLanceTransaction(ClientContext& context, LancePendingAppend& pendi
   if (transaction == nullptr) {
     return 0;
   }
-  LanceStorageOptionPointers option_pointers(pending.option_keys, pending.option_values);
+  hyleon::storage::LanceStorageOptionPointers option_pointers(pending.option_keys,
+                                                              pending.option_values);
   return lance_commit_transaction_with_storage_options(
       pending.path.c_str(), option_pointers.Keys(), option_pointers.Values(),
       option_pointers.Count(), LanceGetSessionHandle(context), transaction);
 }
 
 int32_t CommitLanceTransaction(ClientContext& context, const string& path,
-                               const vector<string>& option_keys,
-                               const vector<string>& option_values, void*& transaction,
+                               const duckdb::vector<string>& option_keys,
+                               const duckdb::vector<string>& option_values, void*& transaction,
                                const string& txid, string* out_ranges) {
   auto* taken = TakeLanceTransaction(transaction);
   if (taken == nullptr) {
     return 0;
   }
-  LanceStorageOptionPointers option_pointers(option_keys, option_values);
+  hyleon::storage::LanceStorageOptionPointers option_pointers(option_keys, option_values);
   if (!txid.empty()) {
     char* ranges = nullptr;
     const auto rc = lance_commit_transaction_with_storage_options_txid(
@@ -132,7 +137,7 @@ int32_t CommitLanceTransaction(ClientContext& context, const string& path,
 }
 
 [[noreturn]] void ThrowMemWalCommitError(const string& path) {
-  const string detail = LanceFormatErrorSuffix();
+  const string detail = hyleon::storage::LanceFormatErrorSuffix();
   if (detail.find("non-null") != string::npos || detail.find("not-null") != string::npos ||
       detail.find("Invalid argument") != string::npos) {
     throw IOException("Failed to publish MemWAL transaction for '" + path + "'" + detail);
@@ -177,18 +182,19 @@ const string& ParticipantPath(const string& path, const string& metadata_path) {
   return participant;
 }
 
-void RemoveLanceMemWalSstablesRaw(const string& path, const vector<string>& option_keys,
-                                  const vector<string>& option_values, const string& artifacts) {
+void RemoveLanceMemWalSstablesRaw(const string& path, const duckdb::vector<string>& option_keys,
+                                  const duckdb::vector<string>& option_values,
+                                  const string& artifacts) {
   if (artifacts.empty()) {
     return;
   }
-  LanceStorageOptionPointers option_pointers(option_keys, option_values);
+  hyleon::storage::LanceStorageOptionPointers option_pointers(option_keys, option_values);
   const auto rc =
       lance_mem_wal_remove_sstables(path.c_str(), option_pointers.Keys(), option_pointers.Values(),
                                     option_pointers.Count(), nullptr, artifacts.c_str());
   if (rc < 0) {
     throw IOException("Failed to clean up MemWAL sstable generations for '" + path + "'" +
-                      LanceFormatErrorSuffix());
+                      hyleon::storage::LanceFormatErrorSuffix());
   }
 }
 
@@ -197,15 +203,17 @@ void RemoveLanceMemWalSstables(ClientContext& context, const string& path,
   if (artifacts.empty()) {
     return;
   }
-  const LanceResolvedStorageOptions resolved(context, path);
+  const hyleon::storage::LanceResolvedStorageOptions resolved(context, path);
   const string& open_path = resolved.OpenPath();
-  const vector<string>& option_keys = resolved.Keys();
-  const vector<string>& option_values = resolved.Values();
+  const duckdb::vector<string>& option_keys = resolved.Keys();
+  const duckdb::vector<string>& option_values = resolved.Values();
   RemoveLanceMemWalSstablesRaw(open_path, option_keys, option_values, artifacts);
 }
 
-void StoreMemWalStorageOptions(const vector<string>& keys, const vector<string>& values,
-                               vector<string>& out_keys, vector<string>& out_values) {
+void StoreMemWalStorageOptions(const duckdb::vector<string>& keys,
+                               const duckdb::vector<string>& values,
+                               duckdb::vector<string>& out_keys,
+                               duckdb::vector<string>& out_values) {
   if (!out_keys.empty() || keys.size() != values.size()) {
     return;
   }
@@ -218,23 +226,24 @@ void StoreMemWalStorageOptions(const vector<string>& keys, const vector<string>&
   }
 }
 
-void RestoreLanceDatasetVersion(const string& path, const vector<string>& option_keys,
-                                const vector<string>& option_values, int64_t target_version) {
+void RestoreLanceDatasetVersion(const string& path, const duckdb::vector<string>& option_keys,
+                                const duckdb::vector<string>& option_values,
+                                int64_t target_version) {
   if (path.empty() || target_version <= 0) {
     return;
   }
-  LanceStorageOptionPointers option_pointers(option_keys, option_values);
+  hyleon::storage::LanceStorageOptionPointers option_pointers(option_keys, option_values);
   if (lance_dataset_restore_version(path.c_str(), option_pointers.Keys(), option_pointers.Values(),
                                     option_pointers.Count(), nullptr,
                                     static_cast<uint64_t>(target_version)) < 0) {
     throw IOException("Failed to roll back the Lance dataset version for '" + path + "'" +
-                      LanceFormatErrorSuffix());
+                      hyleon::storage::LanceFormatErrorSuffix());
   }
 }
 
-int64_t LanceDatasetLatestVersionRaw(const string& path, const vector<string>& option_keys,
-                                     const vector<string>& option_values) {
-  LanceStorageOptionPointers option_pointers(option_keys, option_values);
+int64_t LanceDatasetLatestVersionRaw(const string& path, const duckdb::vector<string>& option_keys,
+                                     const duckdb::vector<string>& option_values) {
+  hyleon::storage::LanceStorageOptionPointers option_pointers(option_keys, option_values);
   return lance_dataset_latest_version_with_storage_options(
       path.c_str(), option_pointers.Keys(), option_pointers.Values(), option_pointers.Count());
 }
@@ -275,8 +284,8 @@ void LanceTransactionManager::MetadataPrepareTableWrite(
   try {
     store.PrepareTableWrite(txid, snapshot_tsn, participant);
   } catch (const ::hyleon::metadata::MetadataError& error) {
-    if (LanceIsMetadataConflict(error)) {
-      ThrowLanceCrossDatasetConflict();
+    if (hyleon::storage::LanceIsMetadataConflict(error)) {
+      hyleon::storage::ThrowLanceCrossDatasetConflict();
     }
     throw;
   }
@@ -288,8 +297,8 @@ void LanceTransactionManager::MetadataSetWriteMode(::hyleon::metadata::MetadataS
   try {
     store.SetParticipantWriteMode(txid, table_id, write_mode);
   } catch (const ::hyleon::metadata::MetadataError& error) {
-    if (LanceIsMetadataConflict(error)) {
-      ThrowLanceCrossDatasetConflict();
+    if (hyleon::storage::LanceIsMetadataConflict(error)) {
+      hyleon::storage::ThrowLanceCrossDatasetConflict();
     }
     throw;
   }
@@ -367,16 +376,16 @@ void LanceTransactionManager::MarkMetadataStarted(
 }
 
 LanceTransactionManager::LockedWriteState LanceTransactionManager::BeginWriteState(
-    ClientContext& context, transaction_t txid, ::hyleon::metadata::MetadataStore& store) {
+    ClientContext& context, duckdb::transaction_t txid, ::hyleon::metadata::MetadataStore& store) {
   auto state = EnsureState(txid, store);
   state->context = &context;
-  unique_lock<mutex> guard(state->lock);
+  unique_lock<std::mutex> guard(state->lock);
   (void)EnsureWriteSnapshotLocked(*state, store);
   return {std::move(state), std::move(guard)};
 }
 
 LanceTransactionManager::LockedWriteState LanceTransactionManager::BeginDdlOperation(
-    ClientContext& context, Catalog& catalog, ::hyleon::metadata::MetadataStore& store) {
+    ClientContext& context, duckdb::Catalog& catalog, ::hyleon::metadata::MetadataStore& store) {
   RequireWritableSnapshot(context);
   const auto txid = TransactionId(context, catalog);
   auto write = BeginWriteState(context, txid, store);
@@ -395,24 +404,24 @@ void LanceTransactionManager::AppendDdlOperation(
 }
 
 shared_ptr<LanceTransactionManager::PendingTransactionState> LanceTransactionManager::FindState(
-    transaction_t txid) {
-  lock_guard<mutex> const guard(states_lock);
+    duckdb::transaction_t txid) {
+  std::lock_guard<std::mutex> const guard(states_lock);
   auto found = states.find(txid);
   return found == states.end() ? nullptr : found->second;
 }
 
 shared_ptr<LanceTransactionManager::PendingTransactionState> LanceTransactionManager::EnsureState(
-    transaction_t txid, ::hyleon::metadata::MetadataStore& store) {
+    duckdb::transaction_t txid, ::hyleon::metadata::MetadataStore& store) {
   shared_ptr<PendingTransactionState> state;
   {
-    lock_guard<mutex> const guard(states_lock);
+    std::lock_guard<std::mutex> const guard(states_lock);
     auto& slot = states[txid];
     if (slot == nullptr) {
       slot = make_shared_ptr<PendingTransactionState>();
     }
     state = slot;
   }
-  lock_guard<mutex> const guard(state->lock);
+  std::lock_guard<std::mutex> const guard(state->lock);
   if (state->md_txid.empty()) {
     auto md_txid = NewHyleonId("tx");
     state->store = &store;
@@ -423,9 +432,10 @@ shared_ptr<LanceTransactionManager::PendingTransactionState> LanceTransactionMan
   return state;
 }
 
-vector<::hyleon::metadata::TransactionParticipant> LanceTransactionManager::BuildParticipants(
+duckdb::vector<::hyleon::metadata::TransactionParticipant>
+LanceTransactionManager::BuildParticipants(
     LanceTransactionManager::PendingTransactionState& state) {
-  vector<::hyleon::metadata::TransactionParticipant> participants;
+  duckdb::vector<::hyleon::metadata::TransactionParticipant> participants;
   participants.reserve(state.tables.size());
   for (const auto& entry : state.tables) {
     if (!entry.second.metadata_prepared) {
@@ -454,11 +464,11 @@ void LanceTransactionManager::AbortStateMetadata(
   state.metadata_started = false;
 }
 
-void LanceTransactionManager::ReleaseState(transaction_t txid) {
+void LanceTransactionManager::ReleaseState(duckdb::transaction_t txid) {
   ClearAllPendingCatalogEntries(txid);
   shared_ptr<PendingTransactionState> state;
   {
-    lock_guard<mutex> const guard(states_lock);
+    std::lock_guard<std::mutex> const guard(states_lock);
     auto found = states.find(txid);
     if (found != states.end()) {
       state = std::move(found->second);
@@ -501,8 +511,9 @@ void LanceTransactionManager::CleanupStateMemWalSstables(
 }
 
 ErrorData LanceTransactionManager::CommitUntracked(ClientContext& context,
-                                                   Transaction& transaction_p, transaction_t txid,
-                                                   vector<LancePendingAppend>& appends) {
+                                                   Transaction& transaction_p,
+                                                   duckdb::transaction_t txid,
+                                                   duckdb::vector<LancePendingAppend>& appends) {
   auto progress = CommitLanceAppends(context, appends);
   if (progress.Failed()) {
     lance_commit_failure = LanceCommitFailure(appends, progress);
@@ -525,7 +536,7 @@ ErrorData LanceTransactionManager::CommitUntracked(ClientContext& context,
 }
 
 LanceCommitProgress LanceTransactionManager::CommitLanceAppends(
-    ClientContext& context, vector<LancePendingAppend>& appends) {
+    ClientContext& context, duckdb::vector<LancePendingAppend>& appends) {
   LanceCommitProgress progress;
   while (progress.committed_count < appends.size()) {
     auto& pending = appends[progress.committed_count];
@@ -543,22 +554,22 @@ LanceCommitProgress LanceTransactionManager::CommitLanceAppends(
   return progress;
 }
 
-ErrorData LanceTransactionManager::LanceCommitFailure(const vector<LancePendingAppend>& appends,
-                                                      const LanceCommitProgress& progress) {
+ErrorData LanceTransactionManager::LanceCommitFailure(
+    const duckdb::vector<LancePendingAppend>& appends, const LanceCommitProgress& progress) {
   return {TransactionException(StringUtil::Format(
       "%s %s", DescribeLanceCommitFailure(appends[progress.failed_index.GetIndex()].path),
       DescribeLancePartialCommit(appends, progress)))};
 }
 
 ErrorData LanceTransactionManager::TakeLanceCommitFailure(
-    const vector<LancePendingAppend>& appends) {
+    const duckdb::vector<LancePendingAppend>& appends) {
   auto failure = std::move(lance_commit_failure);
   lance_commit_failure = ErrorData();
   if (!failure.HasError()) {
     return failure;
   }
-  vector<string> committed;
-  vector<string> not_committed;
+  duckdb::vector<string> committed;
+  duckdb::vector<string> not_committed;
   for (const auto& pending : appends) {
     (pending.transaction == nullptr ? committed : not_committed).push_back(pending.path);
   }
@@ -574,11 +585,11 @@ ErrorData LanceTransactionManager::TakeLanceCommitFailure(
 }
 
 ErrorData LanceTransactionManager::CreateLanceCommittedFailure(
-    const vector<LancePendingAppend>& appends) {
+    const duckdb::vector<LancePendingAppend>& appends) {
   if (appends.empty()) {
     return {};
   }
-  vector<string> paths;
+  duckdb::vector<string> paths;
   paths.reserve(appends.size());
   for (const auto& pending : appends) {
     paths.push_back(pending.path);
@@ -590,8 +601,9 @@ ErrorData LanceTransactionManager::CreateLanceCommittedFailure(
                            StringUtil::Join(paths, ", ") + ".")};
 }
 
-vector<LancePendingAppend> LanceTransactionManager::TakePendingAppends(transaction_t txid) {
-  lock_guard<mutex> const guard(pending_lock);
+duckdb::vector<LancePendingAppend> LanceTransactionManager::TakePendingAppends(
+    duckdb::transaction_t txid) {
+  std::lock_guard<std::mutex> const guard(pending_lock);
   auto it = pending_appends.find(txid);
   if (it == pending_appends.end()) {
     return {};
@@ -602,20 +614,21 @@ vector<LancePendingAppend> LanceTransactionManager::TakePendingAppends(transacti
 }
 
 void LanceTransactionManager::ReleaseUncommittedLanceTransactions(
-    vector<LancePendingAppend>& appends, idx_t failed_index) {
+    duckdb::vector<LancePendingAppend>& appends, idx_t failed_index) {
   for (idx_t idx = failed_index; idx < appends.size(); idx++) {
     ReleaseLanceTransaction(appends[idx].transaction);
   }
 }
 
-void LanceTransactionManager::ReleaseAllLanceTransactions(vector<LancePendingAppend>& appends) {
+void LanceTransactionManager::ReleaseAllLanceTransactions(
+    duckdb::vector<LancePendingAppend>& appends) {
   for (auto& pending : appends) {
     ReleaseLanceTransaction(pending.transaction);
   }
 }
 
-void LanceTransactionManager::InvalidateLanceCaches(ClientContext& context,
-                                                    const vector<LancePendingAppend>& appends) {
+void LanceTransactionManager::InvalidateLanceCaches(
+    ClientContext& context, const duckdb::vector<LancePendingAppend>& appends) {
   for (const auto& pending : appends) {
     LanceInvalidateDatasetCache(context, pending.cache_key);
   }

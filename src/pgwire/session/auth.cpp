@@ -269,14 +269,14 @@ bool Session::ApplyStartupMacros(MessageSink& sink) {
 }
 
 bool Session::SelectStartupCatalog(MessageSink& sink) {
-  const bool maintenance = EqualFold(options_.requested_catalog, "postgres");
+  const bool maintenance = hyleon::common::EqualFold(options_.requested_catalog, "postgres");
   const std::string catalog = options_.requested_catalog.empty() || maintenance
                                   ? options_.catalog
                                   : options_.requested_catalog;
   if (catalog.empty()) {
     return true;
   }
-  const std::string sql = EqualFold(catalog, "system")
+  const std::string sql = hyleon::common::EqualFold(catalog, "system")
                               ? "SET search_path = 'system.pg_catalog'"
                               : "USE " + duckdb::SQLQuotedIdentifier::ToString(catalog);
   auto result = connection_.Query(sql);

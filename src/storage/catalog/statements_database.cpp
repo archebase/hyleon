@@ -38,7 +38,6 @@
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/metadata/metadata_write_policy.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
 
 #include <algorithm>
 #include <cstdint>

@@ -22,7 +22,6 @@
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/storage/catalog/display.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"

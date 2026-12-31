@@ -4,6 +4,7 @@
 
 #include <utility>
 
+#include <string>
 #include "duckdb/main/secret/secret_manager.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;
@@ -12,21 +13,21 @@ namespace hyleon::sql {
 
 namespace {
 
-void RequireSecretOption(const CreateSecretInput& input, const string& key) {
+void RequireSecretOption(const CreateSecretInput& input, const std::string& key) {
   auto entry = input.options.find(key);
   if (entry == input.options.end() || entry->second.IsNull() || entry->second.ToString().empty()) {
     throw InvalidInputException("ai_provider secret requires %s", key);
   }
 }
 
-unique_ptr<BaseSecret> CreateAIProviderSecretFromConfig([[maybe_unused]] ClientContext& context,
-                                                        CreateSecretInput& input) {
+unique_ptr<BaseSecret> CreateAIProviderSecretFromConfig(
+    [[maybe_unused]] duckdb::ClientContext& context, CreateSecretInput& input) {
   RequireSecretOption(input, kAiProviderSecretApiType);
   RequireSecretOption(input, kAiProviderSecretBaseUrl);
 
   auto scope = input.scope;
   if (scope.empty()) {
-    scope.push_back(input.name.empty() ? string(kDefaultAiProvider)
+    scope.push_back(input.name.empty() ? std::string(kDefaultAiProvider)
                                        : input.name.GetIdentifierName());
   }
 
@@ -35,7 +36,7 @@ unique_ptr<BaseSecret> CreateAIProviderSecretFromConfig([[maybe_unused]] ClientC
     if (kv.second.IsNull()) {
       continue;
     }
-    StoreSecretValue(*secret, Identifier(kv.first), Value(kv.second.ToString()));
+    StoreSecretValue(*secret, Identifier(kv.first), duckdb::Value(kv.second.ToString()));
   }
   return secret;
 }
@@ -58,12 +59,12 @@ void RegisterAIProviderSecrets(DatabaseInstance& instance) {
   fun.secret_type = kAiProviderSecretType;
   fun.provider = kAiProviderSecretConfig;
   fun.function = CreateAIProviderSecretFromConfig;
-  fun.named_parameters[kAiProviderSecretApiType] = LogicalType::VARCHAR;
-  fun.named_parameters[kAiProviderSecretBaseUrl] = LogicalType::VARCHAR;
-  fun.named_parameters[kAiProviderSecretApiKey] = LogicalType::VARCHAR;
-  fun.named_parameters[kAiProviderSecretDefaultModel] = LogicalType::VARCHAR;
-  fun.named_parameters[kAiProviderSecretChatPath] = LogicalType::VARCHAR;
-  fun.named_parameters[kAiProviderSecretRequestOptions] = LogicalType::VARCHAR;
+  fun.named_parameters[kAiProviderSecretApiType] = duckdb::LogicalType::VARCHAR;
+  fun.named_parameters[kAiProviderSecretBaseUrl] = duckdb::LogicalType::VARCHAR;
+  fun.named_parameters[kAiProviderSecretApiKey] = duckdb::LogicalType::VARCHAR;
+  fun.named_parameters[kAiProviderSecretDefaultModel] = duckdb::LogicalType::VARCHAR;
+  fun.named_parameters[kAiProviderSecretChatPath] = duckdb::LogicalType::VARCHAR;
+  fun.named_parameters[kAiProviderSecretRequestOptions] = duckdb::LogicalType::VARCHAR;
   secret_manager.RegisterSecretFunction(std::move(fun), OnCreateConflict::REPLACE_ON_CONFLICT);
 }
 

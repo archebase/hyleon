@@ -5,6 +5,8 @@
 #include <mutex>
 #include <string>
 
+#include <atomic>
+#include "c_api/detail/embedding_internal.hpp"
 #include "detail/hyleon_abi_internal.hpp"
 #include "duckdb.h"
 #include "duckdb.hpp"

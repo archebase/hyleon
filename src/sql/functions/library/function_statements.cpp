@@ -27,7 +27,6 @@
 #include "hyleon/pgwire/server_diagnostics.hpp"
 #include "hyleon/sql/functions/function_type_list.hpp"
 #include "hyleon/sql/functions/library_path.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;

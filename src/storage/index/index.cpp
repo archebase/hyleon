@@ -29,7 +29,6 @@
 #include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"

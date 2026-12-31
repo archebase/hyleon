@@ -18,7 +18,6 @@
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/whitespace.hpp"
-#include "hyleon/extension/integer_value.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
@@ -37,7 +36,6 @@
 
 using namespace ::duckdb;
 using namespace hyleon::storage;
-using namespace hyleon::extension;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 

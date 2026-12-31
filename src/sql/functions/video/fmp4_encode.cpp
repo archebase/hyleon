@@ -1,5 +1,8 @@
 #include "hyleon/sql/functions/fmp4_encode.hpp"
 #include <array>
+#include "hyleon/media/ffmpeg_frame.hpp"
+#include "hyleon/media/ffmpeg_guard.hpp"
+#include "hyleon/media/ffmpeg_io.hpp"
 using namespace ::duckdb;
 extern "C" {
 #include <libavcodec/codec.h>
@@ -16,7 +19,6 @@ extern "C" {
 #include <memory>
 #include <string>
 
-#include "hyleon/media/ffmpeg_support.hpp"
 #include "hyleon/media/frame_rate.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -121,8 +123,8 @@ FrameLayout InspectFrames(const vector<EncodeImage>& images) {
     if (image.encoding != layout.encoding) {
       throw InvalidInputException("fmp4: every frame of a run must have the same encoding");
     }
-    const uint64_t expected =
-        CheckedFrameBytes(layout.width, layout.height, layout.channels, "fmp4: a frame");
+    const uint64_t expected = hyleon::media::CheckedFrameBytes(layout.width, layout.height,
+                                                               layout.channels, "fmp4: a frame");
     if (image.data.size() != expected) {
       throw InvalidInputException("fmp4: a %ux%u %s frame holds %llu bytes, %llu given",
                                   layout.width, layout.height, layout.encoding.c_str(), expected,
@@ -136,9 +138,12 @@ FrameLayout InspectFrames(const vector<EncodeImage>& images) {
   return layout;
 }
 
-AvCodecContextPtr OpenEncoder(const AVCodec* codec, const vector<EncodeImage>& images,
-                              const FrameLayout& layout, const Fmp4EncodeOptions& settings) {
-  AvCodecContextPtr context(AllocOrThrow(avcodec_alloc_context3(codec), "an fmp4 H.264 encoder"));
+hyleon::media::AvCodecContextPtr OpenEncoder(const AVCodec* codec,
+                                             const vector<EncodeImage>& images,
+                                             const FrameLayout& layout,
+                                             const Fmp4EncodeOptions& settings) {
+  hyleon::media::AvCodecContextPtr context(
+      AllocOrThrow(avcodec_alloc_context3(codec), "an fmp4 H.264 encoder"));
   context->width = static_cast<int>(layout.width);
   context->height = static_cast<int>(layout.height);
   context->pix_fmt = layout.color ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_GRAY8;
@@ -150,23 +155,24 @@ AvCodecContextPtr OpenEncoder(const AVCodec* codec, const vector<EncodeImage>& i
   if (settings.bitrate_kbps > 0) {
     context->bit_rate = static_cast<int64_t>(settings.bitrate_kbps) * 1000;
   }
-  CheckAv(av_opt_set(context->priv_data, "preset", settings.preset.c_str(), 0),
-          "fmp4: cannot set the preset option");
+  hyleon::media::CheckAv(av_opt_set(context->priv_data, "preset", settings.preset.c_str(), 0),
+                         "fmp4: cannot set the preset option");
   if (settings.bitrate_kbps == 0) {
-    CheckAv(av_opt_set(context->priv_data, "crf", std::to_string(settings.crf).c_str(), 0),
-            "fmp4: cannot set the crf option");
+    hyleon::media::CheckAv(
+        av_opt_set(context->priv_data, "crf", std::to_string(settings.crf).c_str(), 0),
+        "fmp4: cannot set the crf option");
   }
   if (settings.threads > 0) {
-    CheckAv(av_opt_set_int(context.get(), "threads", settings.threads, 0),
-            "fmp4: cannot set the threads option");
+    hyleon::media::CheckAv(av_opt_set_int(context.get(), "threads", settings.threads, 0),
+                           "fmp4: cannot set the threads option");
   }
   if (settings.keyint_min > 0) {
-    CheckAv(av_opt_set_int(context.get(), "keyint_min", settings.keyint_min, 0),
-            "fmp4: cannot set the keyint_min option");
+    hyleon::media::CheckAv(av_opt_set_int(context.get(), "keyint_min", settings.keyint_min, 0),
+                           "fmp4: cannot set the keyint_min option");
   }
   if (!settings.scenecut) {
-    CheckAv(av_opt_set_int(context->priv_data, "sc_threshold", 0, 0),
-            "fmp4: cannot set the sc_threshold option");
+    hyleon::media::CheckAv(av_opt_set_int(context->priv_data, "sc_threshold", 0, 0),
+                           "fmp4: cannot set the sc_threshold option");
   }
   double fps = settings.fps;
   if (fps <= 0) {
@@ -177,16 +183,18 @@ AvCodecContextPtr OpenEncoder(const AVCodec* codec, const vector<EncodeImage>& i
   if (fps > 0) {
     context->framerate = hyleon::media::ToAvRational(fps);
   }
-  CheckAvCodec(avcodec_open2(context.get(), codec, nullptr), "fmp4: cannot open the H.264 encoder");
+  hyleon::media::CheckAvCodec(avcodec_open2(context.get(), codec, nullptr),
+                              "fmp4: cannot open the H.264 encoder");
   return context;
 }
 
 void WritePackets(AVCodecContext& context, AVFormatContext& format, AVStream& stream,
                   bool single_frame) {
   while (true) {
-    AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "an fmp4 packet"));
-    if (ReceivePacket(&context, packet.get(), "fmp4: cannot read a packet from the encoder") !=
-        AvReceiveStatus::DATA) {
+    hyleon::media::AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "an fmp4 packet"));
+    if (hyleon::media::ReceivePacket(&context, packet.get(),
+                                     "fmp4: cannot read a packet from the encoder") !=
+        hyleon::media::AvReceiveStatus::DATA) {
       return;
     }
     if (single_frame && context.framerate.num > 0 && context.framerate.den > 0) {
@@ -194,19 +202,21 @@ void WritePackets(AVCodecContext& context, AVFormatContext& format, AVStream& st
     }
     av_packet_rescale_ts(packet.get(), context.time_base, stream.time_base);
     packet->stream_index = stream.index;
-    CheckAv(av_interleaved_write_frame(&format, packet.get()), "fmp4: cannot write a fragment");
+    hyleon::media::CheckAv(av_interleaved_write_frame(&format, packet.get()),
+                           "fmp4: cannot write a fragment");
   }
 }
 
 void EncodeFrame(AVCodecContext& context, AVFormatContext& format, AVStream& stream,
                  SwsContext* scaler, const EncodeImage& image, const FrameLayout& layout,
                  bool single_frame) {
-  AvFramePtr frame(AllocOrThrow(av_frame_alloc(), "an fmp4 frame"));
+  hyleon::media::AvFramePtr frame(AllocOrThrow(av_frame_alloc(), "an fmp4 frame"));
   frame->format = context.pix_fmt;
   frame->width = static_cast<int>(layout.width);
   frame->height = static_cast<int>(layout.height);
   frame->pts = image.pts_us;
-  CheckAv(av_frame_get_buffer(frame.get(), 32), "fmp4: cannot allocate a frame buffer");
+  hyleon::media::CheckAv(av_frame_get_buffer(frame.get(), 32),
+                         "fmp4: cannot allocate a frame buffer");
   if (layout.color) {
     std::array<const uint8_t*, AV_NUM_DATA_POINTERS> source{};
     source[0] = const_data_ptr_cast(image.data.data());
@@ -239,8 +249,8 @@ void EncodeFrame(AVCodecContext& context, AVFormatContext& format, AVStream& str
              layout.width);
     }
   }
-  CheckAvCodec(avcodec_send_frame(&context, frame.get()),
-               "fmp4: cannot hand a frame to the encoder");
+  hyleon::media::CheckAvCodec(avcodec_send_frame(&context, frame.get()),
+                              "fmp4: cannot hand a frame to the encoder");
   WritePackets(context, format, stream, single_frame);
 }
 
@@ -251,7 +261,7 @@ Fmp4Segment EncodeImagesAsFmp4(const vector<EncodeImage>& images,
   if (images.empty()) {
     throw InvalidInputException("fmp4: an empty run cannot be encoded");
   }
-  ConfigureFFmpegLogging();
+  hyleon::media::ConfigureFFmpegLogging();
 
   const auto layout = InspectFrames(images);
 
@@ -267,8 +277,8 @@ Fmp4Segment EncodeImagesAsFmp4(const vector<EncodeImage>& images,
                                              WriteToMemory, nullptr);
 
   AVFormatContext* raw_format = nullptr;
-  CheckAv(avformat_alloc_output_context2(&raw_format, nullptr, "mp4", nullptr),
-          "fmp4: cannot create the mp4 muxer");
+  hyleon::media::CheckAv(avformat_alloc_output_context2(&raw_format, nullptr, "mp4", nullptr),
+                         "fmp4: cannot create the mp4 muxer");
   OutputFormatPtr format(raw_format);
   format->pb = io.get();
   format->flags = static_cast<int>(static_cast<unsigned int>(format->flags) |
@@ -276,17 +286,18 @@ Fmp4Segment EncodeImagesAsFmp4(const vector<EncodeImage>& images,
   AVStream* const stream =
       AllocOrThrow(avformat_new_stream(format.get(), nullptr), "an fmp4 video stream");
   stream->time_base = context->time_base;
-  CheckAv(avcodec_parameters_from_context(stream->codecpar, context.get()),
-          "fmp4: cannot describe the encoded stream");
+  hyleon::media::CheckAv(avcodec_parameters_from_context(stream->codecpar, context.get()),
+                         "fmp4: cannot describe the encoded stream");
 
   AVDictionary* raw_options = nullptr;
-  CheckAv(av_dict_set(&raw_options, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0),
-          "fmp4: cannot set the movflags muxer option");
+  hyleon::media::CheckAv(
+      av_dict_set(&raw_options, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0),
+      "fmp4: cannot set the movflags muxer option");
   const auto wrote_header = avformat_write_header(format.get(), &raw_options);
   const DictionaryPtr options(raw_options);
-  CheckAv(wrote_header, "fmp4: cannot write the init segment");
+  hyleon::media::CheckAv(wrote_header, "fmp4: cannot write the init segment");
 
-  AvSwsContextPtr sws_context;
+  hyleon::media::AvSwsContextPtr sws_context;
   if (layout.color) {
     sws_context.reset(
         AllocOrThrow(sws_getContext(static_cast<int>(layout.width), static_cast<int>(layout.height),
@@ -300,10 +311,11 @@ Fmp4Segment EncodeImagesAsFmp4(const vector<EncodeImage>& images,
   for (const auto& image : images) {
     EncodeFrame(*context, *format, *stream, sws_context.get(), image, layout, single_frame);
   }
-  CheckAvCodec(avcodec_send_frame(context.get(), nullptr), "fmp4: cannot flush the encoder");
+  hyleon::media::CheckAvCodec(avcodec_send_frame(context.get(), nullptr),
+                              "fmp4: cannot flush the encoder");
   WritePackets(*context, *format, *stream, single_frame);
 
-  CheckAv(av_write_trailer(format.get()), "fmp4: cannot close the fragment");
+  hyleon::media::CheckAv(av_write_trailer(format.get()), "fmp4: cannot close the fragment");
 
   io.reset();
   format.reset();

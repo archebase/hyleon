@@ -13,7 +13,7 @@
 #include "hyleon/sql/functions/mcap_container.hpp"
 #include "hyleon/sql/functions/mcap_episode.hpp"
 #include "hyleon/sql/functions/mcap_options.hpp"
-#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_storage.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;
 
@@ -102,7 +102,7 @@ LanceObjectLocation ResolveEpisodeLocation(ClientContext& context, TableFunction
   if (configure_chunk_cache) {
     ConfigureChunkCache(context);
   }
-  return ResolveLanceObjectLocation(context, StringValue::Get(input.inputs[0]));
+  return hyleon::storage::ResolveLanceObjectLocation(context, StringValue::Get(input.inputs[0]));
 }
 
 std::shared_ptr<const McapSummary> OpenEpisodeSummary(const LanceObjectLocation& location) {

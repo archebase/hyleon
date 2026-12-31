@@ -19,7 +19,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "hyleon/extension/named_arguments.hpp"
 #include "hyleon/extension/value_row_emitter.hpp"
-#include "hyleon/media/ffmpeg_support.hpp"
+#include "hyleon/media/ffmpeg_guard.hpp"
 #include "hyleon/sql/functions/fmp4_encode.hpp"
 #include "hyleon/sql/functions/mcap_container.hpp"
 #include "hyleon/sql/functions/mcap_episode.hpp"
@@ -28,13 +28,11 @@
 #include "hyleon/sql/functions/mcap_h264.hpp"
 #include "hyleon/sql/functions/mcap_time.hpp"
 #include "hyleon/sql/functions/video_decode.hpp"
-#include "hyleon/storage/lance_common.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::sql;
 using namespace hyleon::media;
-using namespace hyleon::storage;
 using namespace hyleon::types;
 
 namespace hyleon::sql {
@@ -133,7 +131,8 @@ ImageRowGeometry CheckedRows(const std::string& topic, const McapImageSample& sa
   }
   uint64_t row_bytes = 0;
   try {
-    row_bytes = CheckedFrameBytes(sample.width, 1, layout.channels, "mcap_images_fmp4: a row");
+    row_bytes = hyleon::media::CheckedFrameBytes(sample.width, 1, layout.channels,
+                                                 "mcap_images_fmp4: a row");
   } catch (const InvalidInputException&) {
     throw InvalidInputException(
         "mcap_images_fmp4: topic \"%s\" carries a %ux%u image needing %llu bytes per row, which "
@@ -377,8 +376,9 @@ void DecodeSourceGop(const McapVideoGop& gop, VideoTopicBuffer& buffer) {
     frame.image.height = static_cast<uint32_t>(buffer.height);
     frame.image.encoding = "rgb8";
     frame.image.data = decoded[index].data;
-    if (frame.image.data.size() != CheckedFrameBytes(frame.image.width, frame.image.height, 3,
-                                                     "mcap_images_fmp4: a decoded frame")) {
+    if (frame.image.data.size() !=
+        hyleon::media::CheckedFrameBytes(frame.image.width, frame.image.height, 3,
+                                         "mcap_images_fmp4: a decoded frame")) {
       throw InvalidInputException(
           "mcap_images_fmp4: topic \"%s\" decoded a %llu byte frame, expected %llux%llu rgb8",
           gop.topic, frame.image.data.size(), frame.image.width, frame.image.height);
@@ -608,8 +608,8 @@ void ReadFmp4Options(const TableFunctionBindInput& input, Fmp4EncodeOptions& out
 }
 
 unique_ptr<FunctionData> BindImageFmp4(ClientContext& context, TableFunctionBindInput& input,
-                                       vector<LogicalType>& return_types, vector<Identifier>& names,
-                                       ImageFmp4Role role) {
+                                       vector<duckdb::LogicalType>& return_types,
+                                       vector<Identifier>& names, ImageFmp4Role role) {
   auto bind = make_uniq<ImageFmp4BindData>();
   bind->role = role;
   bind->location = ResolveEpisodeLocation(context, input, "mcap_images_fmp4", false);
@@ -622,23 +622,26 @@ unique_ptr<FunctionData> BindImageFmp4(ClientContext& context, TableFunctionBind
   ReadFmp4Options(input, bind->encode);
   switch (role) {
     case ImageFmp4Role::Init:
-      return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER,
-                      LogicalType::VARCHAR, LogicalType::BIGINT,  LogicalType::BLOB};
+      return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER,
+                      duckdb::LogicalType::INTEGER, duckdb::LogicalType::VARCHAR,
+                      duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BLOB};
       names = {"source_topic", "width", "height", "pixel_format", "init_bytes", "init_segment"};
       break;
     case ImageFmp4Role::Gops:
-      return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BIGINT,
-                      LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::INTEGER,
-                      LogicalType::VARCHAR, LogicalType::BIGINT,  LogicalType::BIGINT,
-                      LogicalType::BIGINT,  LogicalType::BLOB};
+      return_types = {
+          duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER, duckdb::LogicalType::BIGINT,
+          duckdb::LogicalType::INTEGER, duckdb::LogicalType::INTEGER, duckdb::LogicalType::INTEGER,
+          duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT,
+          duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BLOB};
       names = {"source_topic",    "gop_index",      "first_image_index", "image_count",
                "width",           "height",         "pixel_format",      "gop_start_time_ns",
                "gop_end_time_ns", "fragment_bytes", "fragment"};
       break;
     default:
-      return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::INTEGER,
-                      LogicalType::INTEGER, LogicalType::BIGINT, LogicalType::INTEGER,
-                      LogicalType::INTEGER};
+      return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,
+                      duckdb::LogicalType::INTEGER, duckdb::LogicalType::INTEGER,
+                      duckdb::LogicalType::BIGINT,  duckdb::LogicalType::INTEGER,
+                      duckdb::LogicalType::INTEGER};
       names = {"source_topic", "image_index", "gop_index", "index_in_gop",
                "log_time_ns",  "width",       "height"};
       break;
@@ -647,17 +650,20 @@ unique_ptr<FunctionData> BindImageFmp4(ClientContext& context, TableFunctionBind
 }
 
 unique_ptr<FunctionData> InitBind(ClientContext& context, TableFunctionBindInput& input,
-                                  vector<LogicalType>& return_types, vector<Identifier>& names) {
+                                  vector<duckdb::LogicalType>& return_types,
+                                  vector<Identifier>& names) {
   return BindImageFmp4(context, input, return_types, names, ImageFmp4Role::Init);
 }
 
 unique_ptr<FunctionData> GopsBind(ClientContext& context, TableFunctionBindInput& input,
-                                  vector<LogicalType>& return_types, vector<Identifier>& names) {
+                                  vector<duckdb::LogicalType>& return_types,
+                                  vector<Identifier>& names) {
   return BindImageFmp4(context, input, return_types, names, ImageFmp4Role::Gops);
 }
 
 unique_ptr<FunctionData> FramesBind(ClientContext& context, TableFunctionBindInput& input,
-                                    vector<LogicalType>& return_types, vector<Identifier>& names) {
+                                    vector<duckdb::LogicalType>& return_types,
+                                    vector<Identifier>& names) {
   return BindImageFmp4(context, input, return_types, names, ImageFmp4Role::Frames);
 }
 
@@ -711,18 +717,21 @@ void ImageFmp4Scan([[maybe_unused]] ClientContext& context, TableFunctionInput& 
 }
 
 void RegisterOne(ExtensionLoader& loader, const char* name, table_function_bind_t bind,
-                 const vector<LogicalType>& arguments) {
+                 const vector<duckdb::LogicalType>& arguments) {
   FunctionSignature signature;
   for (const auto& argument : arguments) {
     signature.AddParameter(argument);
   }
-  signature.AddKeywordOnly(Identifier("preset"), LogicalType::VARCHAR, Value("veryfast"));
-  signature.AddKeywordOnly(Identifier("crf"), LogicalType::INTEGER, Value::INTEGER(23));
-  signature.AddKeywordOnly(Identifier("bitrate_kbps"), LogicalType::INTEGER, Value::INTEGER(0));
-  signature.AddKeywordOnly(Identifier("threads"), LogicalType::INTEGER, Value::INTEGER(0));
-  signature.AddKeywordOnly(Identifier("keyint_min"), LogicalType::INTEGER, Value::INTEGER(0));
-  signature.AddKeywordOnly(Identifier("scenecut"), LogicalType::BOOLEAN, Value::BOOLEAN(false));
-  signature.AddKeywordOnly(Identifier("fps"), LogicalType::DOUBLE, Value::DOUBLE(0));
+  signature.AddKeywordOnly(Identifier("preset"), duckdb::LogicalType::VARCHAR, Value("veryfast"));
+  signature.AddKeywordOnly(Identifier("crf"), duckdb::LogicalType::INTEGER, Value::INTEGER(23));
+  signature.AddKeywordOnly(Identifier("bitrate_kbps"), duckdb::LogicalType::INTEGER,
+                           Value::INTEGER(0));
+  signature.AddKeywordOnly(Identifier("threads"), duckdb::LogicalType::INTEGER, Value::INTEGER(0));
+  signature.AddKeywordOnly(Identifier("keyint_min"), duckdb::LogicalType::INTEGER,
+                           Value::INTEGER(0));
+  signature.AddKeywordOnly(Identifier("scenecut"), duckdb::LogicalType::BOOLEAN,
+                           Value::BOOLEAN(false));
+  signature.AddKeywordOnly(Identifier("fps"), duckdb::LogicalType::DOUBLE, Value::DOUBLE(0));
   TableFunction function(name, std::move(signature), ImageFmp4Scan, bind, InitGlobalState);
   loader.RegisterFunction(std::move(function));
 }
@@ -730,15 +739,15 @@ void RegisterOne(ExtensionLoader& loader, const char* name, table_function_bind_
 }
 
 void RegisterMcapImageFmp4Functions(ExtensionLoader& loader) {
-  RegisterOne(loader, "mcap_images_fmp4_init", InitBind, {LogicalType::VARCHAR});
+  RegisterOne(loader, "mcap_images_fmp4_init", InitBind, {duckdb::LogicalType::VARCHAR});
   RegisterOne(loader, "mcap_images_fmp4_init", InitBind,
-              {LogicalType::VARCHAR, LogicalType::INTEGER});
-  RegisterOne(loader, "mcap_images_fmp4_gops", GopsBind, {LogicalType::VARCHAR});
+              {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER});
+  RegisterOne(loader, "mcap_images_fmp4_gops", GopsBind, {duckdb::LogicalType::VARCHAR});
   RegisterOne(loader, "mcap_images_fmp4_gops", GopsBind,
-              {LogicalType::VARCHAR, LogicalType::INTEGER});
-  RegisterOne(loader, "mcap_images_fmp4_frames", FramesBind, {LogicalType::VARCHAR});
+              {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER});
+  RegisterOne(loader, "mcap_images_fmp4_frames", FramesBind, {duckdb::LogicalType::VARCHAR});
   RegisterOne(loader, "mcap_images_fmp4_frames", FramesBind,
-              {LogicalType::VARCHAR, LogicalType::INTEGER});
+              {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER});
 }
 
 }

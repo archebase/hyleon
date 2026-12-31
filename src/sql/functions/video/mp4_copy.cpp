@@ -1,4 +1,6 @@
 #include "hyleon/sql/functions/mp4_copy.hpp"
+#include "hyleon/media/ffmpeg_frame.hpp"
+#include "hyleon/media/ffmpeg_guard.hpp"
 using namespace ::duckdb;
 extern "C" {
 #include <libavcodec/codec_id.h>
@@ -9,7 +11,6 @@ extern "C" {
 }
 
 #include "hyleon/common/failure/exception_classify.hpp"
-#include "hyleon/media/ffmpeg_support.hpp"
 #include "hyleon/media/frame_rate.hpp"
 
 #include <cstdint>
@@ -226,8 +227,9 @@ unique_ptr<GlobalFunctionData> Mp4CopyInitGlobal(ClientContext& context, Functio
   state->staged.Close();
 
   AVFormatContext* format = nullptr;
-  CheckAv(avformat_alloc_output_context2(&format, nullptr, "mp4", state->staged.Path().c_str()),
-          "cannot create the mp4 muxer");
+  hyleon::media::CheckAv(
+      avformat_alloc_output_context2(&format, nullptr, "mp4", state->staged.Path().c_str()),
+      "cannot create the mp4 muxer");
   AllocOrThrow(format, "an mp4 muxer");
   state->format = format;
   state->stream = AllocOrThrow(avformat_new_stream(format, nullptr), "an mp4 video stream");
@@ -250,10 +252,12 @@ void StartFile(Mp4CopyGlobalState& state, std::string_view sps, std::string_view
 
   if ((static_cast<unsigned int>(state.format->oformat->flags) &
        static_cast<unsigned int>(AVFMT_NOFILE)) == 0) {
-    CheckAv(avio_open(&state.format->pb, state.staged.Path().c_str(), AVIO_FLAG_WRITE),
-            "cannot write " + state.path);
+    hyleon::media::CheckAv(
+        avio_open(&state.format->pb, state.staged.Path().c_str(), AVIO_FLAG_WRITE),
+        "cannot write " + state.path);
   }
-  CheckAv(avformat_write_header(state.format, nullptr), "cannot write " + state.path);
+  hyleon::media::CheckAv(avformat_write_header(state.format, nullptr),
+                         "cannot write " + state.path);
   state.header_written = true;
 }
 
@@ -289,9 +293,9 @@ void Mp4CopySink([[maybe_unused]] ExecutionContext& context, FunctionData& data,
       throw InvalidInputException("an access unit of %llu bytes is too large for an mp4 sample",
                                   sample.size());
     }
-    AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "an mp4 packet"));
-    CheckAv(av_new_packet(packet.get(), static_cast<int>(sample.size())),
-            "cannot allocate an mp4 packet");
+    hyleon::media::AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "an mp4 packet"));
+    hyleon::media::CheckAv(av_new_packet(packet.get(), static_cast<int>(sample.size())),
+                           "cannot allocate an mp4 packet");
     if (!sample.empty()) {
       std::memcpy(packet->data, sample.data(), sample.size());
     }
@@ -306,7 +310,7 @@ void Mp4CopySink([[maybe_unused]] ExecutionContext& context, FunctionData& data,
                          state.stream->time_base);
     const auto written = av_interleaved_write_frame(state.format, packet.get());
     if (written < 0) {
-      CheckAv(written, "cannot write " + state.path);
+      hyleon::media::CheckAv(written, "cannot write " + state.path);
     }
     state.frame_index++;
   }
@@ -323,7 +327,7 @@ void Mp4CopyFinalize(ClientContext& context, [[maybe_unused]] FunctionData& data
     throw InvalidInputException("no access unit was written, so there is no mp4 to finish");
   }
   state.header_written = false;
-  CheckAv(av_write_trailer(state.format), "cannot write " + state.path);
+  hyleon::media::CheckAv(av_write_trailer(state.format), "cannot write " + state.path);
   if ((static_cast<unsigned int>(state.format->oformat->flags) &
        static_cast<unsigned int>(AVFMT_NOFILE)) == 0 &&
       state.format->pb != nullptr) {

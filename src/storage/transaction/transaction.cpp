@@ -18,6 +18,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/lance_storage.hpp"
 
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
@@ -80,7 +84,7 @@ void LanceTransactionManager::AppendSnapshotOptions(transaction_t txid, int64_t 
   lock_guard<mutex> const guard(state->lock);
   const int64_t version = ResolveTableVersionLocked(*state, table_id);
   if (version > 0) {
-    out_keys.push_back(kLanceInternalDatasetVersionOption);
+    out_keys.push_back(hyleon::storage::kLanceInternalDatasetVersionOption);
     out_values.push_back(to_string(version));
   }
   auto cached = state->visible_memwal.find(table_id);
@@ -89,7 +93,7 @@ void LanceTransactionManager::AppendSnapshotOptions(transaction_t txid, int64_t 
     store.VisibleMemWalTransactions(table_id, state->snapshot_tsn, visible);
     cached = state->visible_memwal.emplace(table_id, std::move(visible)).first;
   }
-  out_keys.push_back(kLanceInternalMemwalVisibleOption);
+  out_keys.push_back(hyleon::storage::kLanceInternalMemwalVisibleOption);
   out_values.push_back(::hyleon::common::JsonQuotedArray(cached->second));
   string ranges;
   auto cached_ranges = state->visible_memwal_ranges.find(table_id);
@@ -115,10 +119,10 @@ void LanceTransactionManager::AppendSnapshotOptions(transaction_t txid, int64_t 
     }
     ranges += own_table->second.memwal_ranges;
   }
-  out_keys.push_back(kLanceInternalMemwalVisibleRangesOption);
+  out_keys.push_back(hyleon::storage::kLanceInternalMemwalVisibleRangesOption);
   out_values.push_back(std::move(ranges));
   if (state->metadata_started && !state->md_txid.empty()) {
-    out_keys.push_back(kLanceInternalMemwalOwnTxidOption);
+    out_keys.push_back(hyleon::storage::kLanceInternalMemwalOwnTxidOption);
     out_values.push_back(state->md_txid);
   }
 }
@@ -202,12 +206,12 @@ void LanceTransactionManager::PublishExplicitAppend(ClientContext& context,
     if (CommitLanceTransaction(context, pending.path, pending.option_keys, pending.option_values,
                                pending.transaction, "") != 0) {
       throw TransactionException("Failed to publish Lance dataset version for '" + pending.path +
-                                 "'" + LanceFormatErrorSuffix());
+                                 "'" + hyleon::storage::LanceFormatErrorSuffix());
     }
     const int64_t new_version = read_version + 1;
     if (new_version <= found->second.version) {
       throw TransactionException("Lance dataset version did not advance for '" + pending.path +
-                                 "'" + LanceFormatErrorSuffix());
+                                 "'" + hyleon::storage::LanceFormatErrorSuffix());
     }
     pending.store->UpdateTableWriteVersion(state->md_txid, pending.table_id, new_version);
     found->second.version = new_version;
@@ -327,12 +331,14 @@ ErrorData LanceTransactionManager::CommitTransaction(ClientContext& context,
           if (CommitLanceTransaction(context, pending.path, pending.option_keys,
                                      pending.option_values, pending.transaction, "") != 0) {
             throw TransactionException("Failed to publish Lance dataset version for '" +
-                                       pending.path + "'" + LanceFormatErrorSuffix());
+                                       pending.path + "'" +
+                                       hyleon::storage::LanceFormatErrorSuffix());
           }
           const int64_t new_version = read_version + 1;
           if (new_version <= found->second.version) {
             throw TransactionException("Lance dataset version did not advance for '" +
-                                       pending.path + "'" + LanceFormatErrorSuffix());
+                                       pending.path + "'" +
+                                       hyleon::storage::LanceFormatErrorSuffix());
           }
           store->UpdateTableWriteVersion(state->md_txid, pending.table_id, new_version);
           found->second.version = new_version;
@@ -364,7 +370,7 @@ ErrorData LanceTransactionManager::CommitTransaction(ClientContext& context,
           if (!store->GetTableById(entry.first, row)) {
             continue;
           }
-          auto handle = LanceOpenResolvedDataset(
+          auto handle = hyleon::storage::LanceOpenResolvedDataset(
               context, entry.second.path, entry.second.option_keys, entry.second.option_values);
           if (!handle) {
             continue;
@@ -379,8 +385,9 @@ ErrorData LanceTransactionManager::CommitTransaction(ClientContext& context,
     const string message =
         "Failed to commit the cross-dataset transaction: " + std::string(ex.what());
     const auto* metadata_error = dynamic_cast<const ::hyleon::metadata::MetadataError*>(&ex);
-    if (metadata_error != nullptr && LanceIsMetadataConflict(*metadata_error)) {
-      failure = ErrorData(SerializationException("%s", LanceCrossDatasetConflictMessage()));
+    if (metadata_error != nullptr && hyleon::storage::LanceIsMetadataConflict(*metadata_error)) {
+      failure = ErrorData(
+          SerializationException("%s", hyleon::storage::LanceCrossDatasetConflictMessage()));
     } else if (message.find("non-null") != string::npos ||
                message.find("not-null") != string::npos) {
       failure = ErrorData(IOException(message));
@@ -444,12 +451,10 @@ void LanceTransactionManager::RollbackTransaction(Transaction& transaction_p) {
   }
 }
 
-int64_t LanceTransactionManager::RecordDdlCreateTable(ClientContext& context, Catalog& catalog,
-                                                      ::hyleon::metadata::MetadataStore& store,
-                                                      int64_t schema_id, const string& name,
-                                                      const string& location, const string& path,
-                                                      const string& metadata_path,
-                                                      int64_t dataset_version) {
+int64_t LanceTransactionManager::RecordDdlCreateTable(
+    ClientContext& context, duckdb::Catalog& catalog, ::hyleon::metadata::MetadataStore& store,
+    int64_t schema_id, const string& name, const string& location, const string& path,
+    const string& metadata_path, int64_t dataset_version) {
   RequireWritableSnapshot(context);
   const auto txid = TransactionId(context, catalog);
   auto write = BeginWriteState(context, txid, store);
@@ -472,7 +477,7 @@ int64_t LanceTransactionManager::RecordDdlCreateTable(ClientContext& context, Ca
   return table_id;
 }
 
-void LanceTransactionManager::RecordDdlDropTable(ClientContext& context, Catalog& catalog,
+void LanceTransactionManager::RecordDdlDropTable(ClientContext& context, duckdb::Catalog& catalog,
                                                  ::hyleon::metadata::MetadataStore& store,
                                                  int64_t table_id, int64_t schema_id,
                                                  const string& name) {
@@ -484,7 +489,7 @@ void LanceTransactionManager::RecordDdlDropTable(ClientContext& context, Catalog
   });
 }
 
-int64_t LanceTransactionManager::BeginTableAlter(ClientContext& context, Catalog& catalog,
+int64_t LanceTransactionManager::BeginTableAlter(ClientContext& context, duckdb::Catalog& catalog,
                                                  ::hyleon::metadata::MetadataStore& store,
                                                  int64_t table_id, const string& path,
                                                  const string& metadata_path,
@@ -511,7 +516,7 @@ int64_t LanceTransactionManager::BeginTableAlter(ClientContext& context, Catalog
       MetadataSetWriteMode(store, state->md_txid, table_id, "base_write");
       found->second.write_mode = "base_write";
     }
-    const LanceResolvedStorageOptions resolved(context, path);
+    const hyleon::storage::LanceResolvedStorageOptions resolved(context, path);
     const vector<string>& raw_keys = resolved.Keys();
     const vector<string>& raw_values = resolved.Values();
     StoreMemWalStorageOptions(raw_keys, raw_values, found->second.option_keys,
@@ -527,7 +532,7 @@ int64_t LanceTransactionManager::BeginTableAlter(ClientContext& context, Catalog
   MetadataPrepareTableWrite(store, state->md_txid, state->snapshot_tsn, participant);
   MarkMetadataStarted(*state);
   TableWriteState table = NewTableWriteState(participant, path);
-  const LanceResolvedStorageOptions resolved(context, path);
+  const hyleon::storage::LanceResolvedStorageOptions resolved(context, path);
   const vector<string>& raw_keys = resolved.Keys();
   const vector<string>& raw_values = resolved.Values();
   StoreMemWalStorageOptions(raw_keys, raw_values, table.option_keys, table.option_values);
@@ -535,7 +540,7 @@ int64_t LanceTransactionManager::BeginTableAlter(ClientContext& context, Catalog
   return base_version;
 }
 
-void LanceTransactionManager::FinishTableAlter(ClientContext& context, Catalog& catalog,
+void LanceTransactionManager::FinishTableAlter(ClientContext& context, duckdb::Catalog& catalog,
                                                int64_t table_id, int64_t new_version) {
   auto state = FindState(TransactionId(context, catalog));
   if (state == nullptr || state->store == nullptr) {
@@ -568,7 +573,7 @@ void LanceTransactionManager::MarkMaintenanceCompaction(ClientContext& context, 
   found->second.maintenance_cutoff_tsn = state->snapshot_tsn;
 }
 
-void LanceTransactionManager::RecordDdlRenameTable(ClientContext& context, Catalog& catalog,
+void LanceTransactionManager::RecordDdlRenameTable(ClientContext& context, duckdb::Catalog& catalog,
                                                    ::hyleon::metadata::MetadataStore& store,
                                                    int64_t table_id, int64_t schema_id,
                                                    const string& old_name, const string& new_name,
@@ -587,7 +592,7 @@ void LanceTransactionManager::RecordDdlRenameTable(ClientContext& context, Catal
         table_id, base_version, ParticipantPath(path, metadata_path), false, "base_write");
     MetadataPrepareTableWrite(store, state->md_txid, state->snapshot_tsn, participant);
     TableWriteState table = NewTableWriteState(participant, path);
-    const LanceResolvedStorageOptions resolved(context, path);
+    const hyleon::storage::LanceResolvedStorageOptions resolved(context, path);
     const vector<string>& raw_keys = resolved.Keys();
     const vector<string>& raw_values = resolved.Values();
     StoreMemWalStorageOptions(raw_keys, raw_values, table.option_keys, table.option_values);
@@ -608,7 +613,8 @@ void LanceTransactionManager::RecordDdlRenameTable(ClientContext& context, Catal
   });
 }
 
-int64_t LanceTransactionManager::RecordDdlCreateSchema(ClientContext& context, Catalog& catalog,
+int64_t LanceTransactionManager::RecordDdlCreateSchema(ClientContext& context,
+                                                       duckdb::Catalog& catalog,
                                                        ::hyleon::metadata::MetadataStore& store,
                                                        int64_t catalog_id, const string& name,
                                                        const string& location) {
@@ -625,7 +631,7 @@ int64_t LanceTransactionManager::RecordDdlCreateSchema(ClientContext& context, C
   return schema_id;
 }
 
-void LanceTransactionManager::RecordDdlDropSchema(ClientContext& context, Catalog& catalog,
+void LanceTransactionManager::RecordDdlDropSchema(ClientContext& context, duckdb::Catalog& catalog,
                                                   ::hyleon::metadata::MetadataStore& store,
                                                   int64_t catalog_id, int64_t schema_id,
                                                   const string& name) {
@@ -638,7 +644,7 @@ void LanceTransactionManager::RecordDdlDropSchema(ClientContext& context, Catalo
 }
 
 void LanceTransactionManager::RecordDdlCreateIndex(
-    ClientContext& context, Catalog& catalog, ::hyleon::metadata::MetadataStore& store,
+    ClientContext& context, duckdb::Catalog& catalog, ::hyleon::metadata::MetadataStore& store,
     int64_t table_id, const string& name, const string& index_type, const string& columns_json,
     const string& params_json, const string& details_json, bool replace_existing) {
   auto write = BeginDdlOperation(context, catalog, store);
@@ -655,7 +661,7 @@ void LanceTransactionManager::RecordDdlCreateIndex(
   write.state->index_changed = true;
 }
 
-void LanceTransactionManager::RecordDdlDropIndex(ClientContext& context, Catalog& catalog,
+void LanceTransactionManager::RecordDdlDropIndex(ClientContext& context, duckdb::Catalog& catalog,
                                                  ::hyleon::metadata::MetadataStore& store,
                                                  int64_t table_id, int64_t index_id,
                                                  int64_t index_version) {
@@ -668,7 +674,8 @@ void LanceTransactionManager::RecordDdlDropIndex(ClientContext& context, Catalog
   write.state->index_changed = true;
 }
 
-void LanceTransactionManager::MarkIndexMetadataChanged(ClientContext& context, Catalog& catalog) {
+void LanceTransactionManager::MarkIndexMetadataChanged(ClientContext& context,
+                                                       duckdb::Catalog& catalog) {
   auto state = FindState(TransactionId(context, catalog));
   if (state == nullptr) {
     return;
@@ -677,16 +684,17 @@ void LanceTransactionManager::MarkIndexMetadataChanged(ClientContext& context, C
   state->index_changed = true;
 }
 
-void RegisterLancePendingAppend(ClientContext& context, Catalog& catalog, string dataset_uri,
-                                vector<string> option_keys, vector<string> option_values,
-                                string cache_key, void* lance_transaction, int64_t table_id,
+void RegisterLancePendingAppend(ClientContext& context, duckdb::Catalog& catalog,
+                                string dataset_uri, vector<string> option_keys,
+                                vector<string> option_values, string cache_key,
+                                void* lance_transaction, int64_t table_id,
                                 ::hyleon::metadata::MetadataStore* store, const string& write_mode,
                                 const string& metadata_path) {
   auto& txn = Transaction::Get(context, catalog);
   auto* tm = TryLanceManager(txn);
   if (tm == nullptr) {
     ReleaseLanceTransaction(lance_transaction);
-    throw InternalException("RegisterLancePendingAppend requires LanceTransactionManager");
+    throw duckdb::InternalException("RegisterLancePendingAppend requires LanceTransactionManager");
   }
   tm->RegisterPendingAppend(
       txn, MakeLancePendingAppend(std::move(dataset_uri), std::move(option_keys),
@@ -695,8 +703,8 @@ void RegisterLancePendingAppend(ClientContext& context, Catalog& catalog, string
 }
 
 unique_ptr<TransactionManager> LanceStorageTransactionManager(
-    [[maybe_unused]] optional_ptr<StorageExtensionInfo> info, AttachedDatabase& db,
-    [[maybe_unused]] Catalog& catalog) {
+    [[maybe_unused]] duckdb::optional_ptr<StorageExtensionInfo> info, AttachedDatabase& db,
+    [[maybe_unused]] duckdb::Catalog& catalog) {
   return make_uniq<LanceTransactionManager>(db);
 }
 
@@ -704,7 +712,7 @@ LanceTransactionManager* TryLanceManager(Transaction& transaction) {
   return TryTransactionManager<LanceTransactionManager>(transaction);
 }
 
-LanceTransactionManager& RequireLanceManager(ClientContext& context, Catalog& catalog,
+LanceTransactionManager& RequireLanceManager(ClientContext& context, duckdb::Catalog& catalog,
                                              const char* requirement) {
   return RequireTransactionManager<LanceTransactionManager>(context, catalog, requirement);
 }

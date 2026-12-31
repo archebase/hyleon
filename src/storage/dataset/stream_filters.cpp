@@ -12,6 +12,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
+#include "hyleon/sql/operators/filter_ir.hpp"
 
 using namespace ::duckdb;
 namespace hyleon::storage {
@@ -143,7 +144,7 @@ void LanceStreamApplyFilterIR(const LanceFilterIRBuildResult& table_filters,
 
   string filter_ir_msg;
   if (!filter_parts.empty()) {
-    if (!TryEncodeLanceFilterIRMessage(filter_parts, filter_ir_msg)) {
+    if (!hyleon::sql::TryEncodeLanceFilterIRMessage(filter_parts, filter_ir_msg)) {
       filter_ir_msg.clear();
     }
     out_filter_ir = std::move(filter_ir_msg);

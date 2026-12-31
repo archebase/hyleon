@@ -23,18 +23,14 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 
-#include "hyleon/auth/access_control.hpp"
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/bool_text.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/sql/parser/parser_extension_plan.hpp"
 #include "hyleon/sql/parser/statement_grammar.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/ffi/exception_runner.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/location/dataset_name.hpp"
@@ -50,8 +46,6 @@
 using namespace ::duckdb;
 using namespace hyleon::sql;
 using namespace hyleon::storage;
-using namespace hyleon::auth;
-using namespace hyleon::extension;
 using namespace ::hyleon::common;
 
 namespace hyleon::storage {

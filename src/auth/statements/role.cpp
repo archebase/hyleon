@@ -25,8 +25,6 @@
 #include "hyleon/pgwire/scram.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
-#include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;

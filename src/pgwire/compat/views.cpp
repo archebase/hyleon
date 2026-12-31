@@ -21,7 +21,6 @@
 #include "../detail/sql_escapes.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/numeric_text.hpp"
 #include "hyleon/pgwire/copy.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"

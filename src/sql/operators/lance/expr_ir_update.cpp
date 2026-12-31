@@ -3,7 +3,6 @@
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/sql/operators/expr_ir_complex.hpp"
 #include "hyleon/sql/operators/scan_bind_data.hpp"
-#include "hyleon/storage/ffi/probe_guard.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/date.hpp"
@@ -30,7 +29,6 @@
 #include "detail/expr_ir_internal.hpp"
 
 using namespace ::duckdb;
-using namespace hyleon::storage;
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {

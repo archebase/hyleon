@@ -1,5 +1,6 @@
 #include "hyleon/sql/functions/ai_image_arguments.hpp"
 
+#include <string>
 #include "duckdb/common/types/blob.hpp"
 #include "hyleon/sql/functions/image_format.hpp"
 #include "sql/functions/ai/ai_internal.hpp"
@@ -10,7 +11,7 @@ namespace hyleon::sql {
 
 namespace {
 
-string DetectImageMimeType(const string& data) {
+std::string DetectImageMimeType(const std::string& data) {
   const auto format = hyleon::sql::SniffEncodedImageFormat(data);
   if (format == hyleon::sql::EncodedImageFormat::UNKNOWN) {
     throw InvalidInputException(
@@ -19,19 +20,19 @@ string DetectImageMimeType(const string& data) {
   return hyleon::sql::EncodedImageMimeType(format);
 }
 
-void AddImageBlob(const Value& value, vector<ImagePayload>& images) {
+void AddImageBlob(const duckdb::Value& value, vector<ImagePayload>& images) {
   auto data = StringValue::Get(value);
   images.push_back({DetectImageMimeType(data), data});
 }
 
 }
 
-vector<ImagePayload> ParseAIImageArgument(idx_t max_images, const Value& value) {
+vector<ImagePayload> ParseAIImageArgument(duckdb::idx_t max_images, const duckdb::Value& value) {
   vector<ImagePayload> images;
-  if (value.type().id() == LogicalTypeId::BLOB) {
+  if (value.type().id() == duckdb::LogicalTypeId::BLOB) {
     AddImageBlob(value, images);
-  } else if (value.type().id() == LogicalTypeId::LIST &&
-             ListType::GetChildType(value.type()).id() == LogicalTypeId::BLOB) {
+  } else if (value.type().id() == duckdb::LogicalTypeId::LIST &&
+             ListType::GetChildType(value.type()).id() == duckdb::LogicalTypeId::BLOB) {
     const auto& children = ListValue::GetChildren(value);
     if (children.empty()) {
       throw InvalidInputException("image array argument must not be empty");

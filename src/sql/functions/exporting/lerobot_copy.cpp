@@ -80,7 +80,7 @@ struct LerobotStats {
 struct LerobotBindData : public FunctionData {
   vector<Identifier> names;
   vector<LogicalType> types;
-  idx_t episode_index = 0;
+  duckdb::idx_t episode_index = 0;
   int64_t index_offset = 0;
   double fps = 30;
   std::string robot_type;
@@ -121,13 +121,13 @@ std::string FeatureJson(const std::string& name, const std::string& dtype,
                             true);
 }
 
-LerobotStats StatsOf(const ExportAggregate& aggregate, idx_t dimension) {
+LerobotStats StatsOf(const ExportAggregate& aggregate, duckdb::idx_t dimension) {
   LerobotStats stats;
   if (aggregate.scans == 0) {
     return stats;
   }
   stats.count = aggregate.count;
-  for (idx_t index = 0; index < dimension; index++) {
+  for (duckdb::idx_t index = 0; index < dimension; index++) {
     const auto scan = std::min(index, aggregate.scans - 1);
     stats.mean.push_back(aggregate.means[scan]);
     stats.stddev.push_back(aggregate.stddevs[scan]);
@@ -137,7 +137,8 @@ LerobotStats StatsOf(const ExportAggregate& aggregate, idx_t dimension) {
   return stats;
 }
 
-LerobotStats BookkeepingStats(const std::string& name, const LerobotBindData& bind, idx_t count) {
+LerobotStats BookkeepingStats(const std::string& name, const LerobotBindData& bind,
+                              duckdb::idx_t count) {
   LerobotStats stats;
   stats.count = static_cast<uint64_t>(count);
   const auto frames = static_cast<double>(count);
@@ -172,7 +173,7 @@ std::string StatsJson(const std::vector<LerobotFeature>& features,
                       const std::vector<LerobotStats>& stats) {
   std::string json = "{";
   bool first = true;
-  for (idx_t index = 0; index < features.size(); index++) {
+  for (duckdb::idx_t index = 0; index < features.size(); index++) {
     if (!features[index].numeric) {
       continue;
     }
@@ -191,7 +192,7 @@ std::string StatsJson(const std::vector<LerobotFeature>& features,
 }
 
 std::string InfoJson(const LerobotBindData& bind, const std::vector<LerobotFeature>& features,
-                     idx_t rows) {
+                     duckdb::idx_t rows) {
   const auto fps = static_cast<int64_t>(bind.fps);
   std::string features_json = "{";
   bool first_feature = true;
@@ -225,14 +226,14 @@ std::string ParquetCopySql(const LerobotBindData& bind, const ExportRowBuffer& r
   const std::string frame =
       "row_number() OVER (ORDER BY " + bind.order_column.Expression() + ") - 1";
   std::string numbered;
-  for (idx_t column = 0; column < bind.names.size(); column++) {
+  for (duckdb::idx_t column = 0; column < bind.names.size(); column++) {
     numbered += rows.QuotedColumn(column) + ", ";
   }
   numbered += "CAST(" + std::to_string(bind.episode_index) + " AS BIGINT) AS \"episode_index\", ";
   numbered += "CAST(" + frame + " AS BIGINT) AS \"frame_index\"";
 
   std::string columns;
-  for (idx_t column = 0; column < bind.names.size(); column++) {
+  for (duckdb::idx_t column = 0; column < bind.names.size(); column++) {
     columns += rows.QuotedColumn(column) + ", ";
   }
   columns += R"("episode_index", "frame_index", )";
@@ -265,10 +266,10 @@ std::string DoubleListSql(const std::vector<double>& values) {
   return sql;
 }
 
-std::string EpisodesCopySql(const LerobotBindData& bind, idx_t rows,
+std::string EpisodesCopySql(const LerobotBindData& bind, duckdb::idx_t rows,
                             const std::vector<LerobotFeature>& features,
                             const std::vector<LerobotStats>& stats, const std::string& path) {
-  if (rows > static_cast<idx_t>(std::numeric_limits<int64_t>::max() - bind.index_offset)) {
+  if (rows > static_cast<duckdb::idx_t>(std::numeric_limits<int64_t>::max() - bind.index_offset)) {
     throw InvalidInputException(
         "COPY FORMAT lerobot cannot place %llu rows at INDEX_OFFSET %lld: the frame index "
         "overflows",
@@ -285,7 +286,7 @@ std::string EpisodesCopySql(const LerobotBindData& bind, idx_t rows,
   select += "CAST(0 AS BIGINT) AS \"meta/episodes/file_index\", ";
   select += "list_value(" + SQLString::ToString(bind.task) + ") AS \"tasks\", ";
   select += "CAST(" + std::to_string(rows) + " AS BIGINT) AS \"length\"";
-  for (idx_t index = 0; index < features.size(); index++) {
+  for (duckdb::idx_t index = 0; index < features.size(); index++) {
     if (!features[index].numeric) {
       continue;
     }
@@ -336,7 +337,7 @@ unique_ptr<FunctionData> LerobotBind([[maybe_unused]] ClientContext& context,
         "features of the dataset");
   }
   auto bind = make_uniq<LerobotBindData>();
-  for (idx_t column = 0; column < names.size(); column++) {
+  for (duckdb::idx_t column = 0; column < names.size(); column++) {
     const auto& name = names[column].GetIdentifierName();
     if (IsBookkeepingName(name)) {
       throw InvalidInputException(
@@ -356,7 +357,7 @@ unique_ptr<FunctionData> LerobotBind([[maybe_unused]] ClientContext& context,
   }
   const auto episode_index =
       BoundedIntegerOption(input.info, "episode_index", 0, 0, kMaxOptionValue);
-  bind->episode_index = static_cast<idx_t>(episode_index);
+  bind->episode_index = static_cast<duckdb::idx_t>(episode_index);
   bind->fps = BoundedDoubleOption(input.info, "fps", 30, 1, static_cast<double>(kMaxOptionValue));
   if (bind->fps != std::floor(bind->fps)) {
     throw InvalidInputException("FPS must be a positive whole number");
@@ -416,13 +417,13 @@ void LerobotFinalize(ClientContext& context, FunctionData& data, GlobalFunctionD
   std::vector<LerobotStats> stats;
   features.reserve(bind.names.size() + 5);
   stats.reserve(bind.names.size() + 5);
-  for (idx_t column = 0; column < bind.names.size(); column++) {
+  for (duckdb::idx_t column = 0; column < bind.names.size(); column++) {
     LerobotFeature feature;
     feature.name = bind.names[column].GetIdentifierName();
     const auto& value_type = ValueType(bind.types[column]);
     feature.dtype = LeRobotDType(value_type);
     feature.numeric = value_type.id() != LogicalTypeId::VARCHAR;
-    idx_t dimension = 1;
+    duckdb::idx_t dimension = 1;
     if (IsListType(bind.types[column])) {
       dimension = ListLengthOf(profile[column], feature.name, "lerobot");
       feature.shape = {static_cast<int64_t>(dimension)};

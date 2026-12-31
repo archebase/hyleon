@@ -45,16 +45,13 @@
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/transaction/transaction.hpp"
-#include "hyleon/auth/access_control.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/common/text/uri.hpp"
 #include "hyleon/common/text/whitespace.hpp"
-#include "hyleon/extension/session_option.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/ffi/exception_runner.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/index/column_stats.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
@@ -86,8 +83,6 @@
 #include "detail/namespace_create_seam.hpp"
 
 using namespace hyleon::storage;
-using namespace hyleon::auth;
-using namespace hyleon::extension;
 using namespace ::hyleon::metadata;
 
 using namespace ::duckdb;

@@ -15,7 +15,6 @@
 #include "hyleon/extension/named_arguments.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/sql/operators/filter_ir.hpp"
-#include "hyleon/sql/optimizer/pushdown_guard.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"

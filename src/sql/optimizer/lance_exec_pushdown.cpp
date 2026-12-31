@@ -1,7 +1,5 @@
 #include "duckdb.hpp"
 
-#include "hyleon/storage/dataset/partition_scan.hpp"
-
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/arrow/arrow.hpp"
@@ -56,10 +54,6 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/table_filter.hpp"
 
-#include "hyleon/extension/integer_value.hpp"
-#include "hyleon/extension/named_arguments.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
-#include "hyleon/extension/session_option.hpp"
 #include "hyleon/sql/operators/exec_ir.hpp"
 #include "hyleon/sql/operators/filter_ir.hpp"
 #include "hyleon/sql/operators/logical_exec.hpp"
@@ -70,7 +64,6 @@
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"
-#include "hyleon/storage/ffi/exception_runner.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/ffi/probe_guard.hpp"
 #include "hyleon/storage/lance_common.hpp"

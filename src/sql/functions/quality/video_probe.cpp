@@ -1,5 +1,9 @@
 #include "hyleon/sql/functions/video_probe.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
+#include "hyleon/media/ffmpeg_format.hpp"
+#include "hyleon/media/ffmpeg_frame.hpp"
+#include "hyleon/media/ffmpeg_guard.hpp"
+#include "hyleon/media/ffmpeg_io.hpp"
 using namespace ::duckdb;
 extern "C" {
 #include <libavcodec/codec_id.h>
@@ -9,7 +13,6 @@ extern "C" {
 #include <libavutil/rational.h>
 }
 
-#include "hyleon/media/ffmpeg_support.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 
 #include <cstddef>
@@ -71,14 +74,14 @@ FrameCountOutcome CountPacketFrames(AVFormatContext* format, std::vector<VideoPr
   bool counted = false;
   bool rewound = true;
   try {
-    SeekFormatStart(format, "video_probe cannot rewind the container");
+    hyleon::media::SeekFormatStart(format, "video_probe cannot rewind the container");
   } catch (const InvalidInputException&) {
     rewound = false;
   }
   if (rewound) {
-    AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "video_probe packet"));
-    while (NextPacket(format, packet.get(), "video_probe cannot count the frames") ==
-           AvReadStatus::PACKET) {
+    hyleon::media::AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "video_probe packet"));
+    while (hyleon::media::NextPacket(format, packet.get(), "video_probe cannot count the frames") ==
+           hyleon::media::AvReadStatus::PACKET) {
       for (size_t i = 0; i < pending.size(); i++) {
         if (rows[pending[i]].stream_index == packet->stream_index) {
           counts[i]++;
@@ -108,14 +111,14 @@ std::vector<VideoProbeStream> ProbeVideoStreams(ClientContext& context, FileSyst
   if (size == 0) {
     throw InvalidInputException("video_probe needs a non-empty file, %s is empty", path);
   }
-  AvioFile input;
+  hyleon::media::AvioFile input;
   input.file = file.get();
   input.size = size;
 
-  FormatContextState format_state;
-  auto* format = OpenFormatContext({&input, ReadAvioFile, SeekAvioFile}, format_state,
-                                   "video_probe cannot open " + path,
-                                   "video_probe cannot read stream info from " + path);
+  hyleon::media::FormatContextState format_state;
+  auto* format = hyleon::media::OpenFormatContext(
+      {&input, hyleon::media::ReadAvioFile, hyleon::media::SeekAvioFile}, format_state,
+      "video_probe cannot open " + path, "video_probe cannot read stream info from " + path);
 
   std::vector<VideoProbeStream> rows;
   std::vector<size_t> pending;
@@ -156,7 +159,7 @@ std::vector<VideoProbeStream> ProbeVideoStreams(ClientContext& context, FileSyst
   if (!pending.empty() && outcome.status != AVERROR_EOF) {
     DUCKDB_LOG_WARNING(context,
                        "video_probe: cannot count the frames of %s: FFmpeg returned %d (%s)", path,
-                       outcome.status, FormatFFmpegError(outcome.status));
+                       outcome.status, hyleon::media::FormatFFmpegError(outcome.status));
   }
   if (rows.empty()) {
     throw InvalidInputException("video_probe found no video stream in %s", path);

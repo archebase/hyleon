@@ -20,7 +20,6 @@
 #include "hyleon/sql/functions/mcap_container.hpp"
 #include "hyleon/sql/functions/mcap_function_common.hpp"
 #include "hyleon/sql/functions/mcap_options.hpp"
-#include "hyleon/storage/lance_common.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 
 #include "duckdb.hpp"
@@ -33,6 +32,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "hyleon/storage/io/io_transfer.hpp"
+#include "hyleon/storage/lance_storage.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::storage;
@@ -59,15 +59,15 @@ struct McapCopyBindData : public FunctionData {
   idx_t publish_time_column = DConstants::INVALID_INDEX;
   idx_t sequence_column = DConstants::INVALID_INDEX;
   idx_t metadata_column = DConstants::INVALID_INDEX;
-  string schema_name;
-  string schema_encoding;
-  string schema_data;
-  string message_encoding;
-  string profile;
-  string library;
-  string channels_query;
+  std::string schema_name;
+  std::string schema_encoding;
+  std::string schema_data;
+  std::string message_encoding;
+  std::string profile;
+  std::string library;
+  std::string channels_query;
   std::map<std::string, std::string> topic_map;
-  string target_path;
+  std::string target_path;
   bool append = false;
 
   [[nodiscard]] unique_ptr<FunctionData> Copy() const override {
@@ -164,13 +164,13 @@ private:
   std::string ParseString() {
     SkipSpace();
     if (Peek() != '"') {
-      Fail("expected a quoted string");
+      Fail("expected a quoted std::string");
     }
     position_++;
     std::string value;
     while (true) {
       if (AtEnd()) {
-        Fail("a string does not end");
+        Fail("a std::string does not end");
       }
       const auto byte = text_[position_++];
       if (byte == '"') {
@@ -211,7 +211,7 @@ std::string MappedTopic(const McapCopyBindData& bind, const std::string& topic,
   return found->second;
 }
 
-string BytesOf(const DataChunk& chunk, idx_t column, idx_t row) {
+std::string BytesOf(const DataChunk& chunk, idx_t column, idx_t row) {
   if (hyleon::types::RowIsNull(chunk, column, row)) {
     return {};
   }
@@ -370,11 +370,16 @@ void DeclareChannels(ClientContext& context, const McapCopyBindData& bind,
 
 const CopyOptionTable& kMcapCopyOptions() {
   static const CopyOptionTable table = {
-      {"schema", LogicalType::VARCHAR},      {"schema_encoding", LogicalType::VARCHAR},
-      {"schema_data", LogicalType::VARCHAR}, {"message_encoding", LogicalType::VARCHAR},
-      {"profile", LogicalType::VARCHAR},     {"library", LogicalType::VARCHAR},
-      {"channels", LogicalType::VARCHAR},    {"topic_map", LogicalType::VARCHAR},
-      {"source", LogicalType::VARCHAR},      {"mcap_append", LogicalType::BOOLEAN},
+      {"schema", duckdb::LogicalType::VARCHAR},
+      {"schema_encoding", duckdb::LogicalType::VARCHAR},
+      {"schema_data", duckdb::LogicalType::VARCHAR},
+      {"message_encoding", duckdb::LogicalType::VARCHAR},
+      {"profile", duckdb::LogicalType::VARCHAR},
+      {"library", duckdb::LogicalType::VARCHAR},
+      {"channels", duckdb::LogicalType::VARCHAR},
+      {"topic_map", duckdb::LogicalType::VARCHAR},
+      {"source", duckdb::LogicalType::VARCHAR},
+      {"mcap_append", duckdb::LogicalType::BOOLEAN},
   };
   return table;
 }
@@ -383,9 +388,9 @@ void McapCopyOptions([[maybe_unused]] ClientContext& context, CopyOptionsInput& 
   kMcapCopyOptions().Register(input);
 }
 
-unique_ptr<FunctionData> McapCopyBind(ClientContext& context, CopyFunctionBindInput& input,
-                                      const vector<Identifier>& names,
-                                      [[maybe_unused]] const vector<LogicalType>& sql_types) {
+unique_ptr<FunctionData> McapCopyBind(
+    ClientContext& context, CopyFunctionBindInput& input, const vector<Identifier>& names,
+    [[maybe_unused]] const vector<duckdb::LogicalType>& sql_types) {
   auto bind = make_uniq<McapCopyBindData>();
   bind->topic_column = FindColumn(names, "topic");
   bind->data_column = FindColumn(names, "data");
@@ -421,7 +426,7 @@ unique_ptr<FunctionData> McapCopyBind(ClientContext& context, CopyFunctionBindIn
   }
   const auto source = StringOption(input.info, "source", "");
   if (!source.empty()) {
-    const auto location = ResolveLanceObjectLocation(context, source);
+    const auto location = hyleon::storage::ResolveLanceObjectLocation(context, source);
     hyleon::sql::RequireWritableContainer(*hyleon::sql::OpenEpisodeSummary(location),
                                           "COPY FORMAT mcap");
   }
@@ -430,7 +435,8 @@ unique_ptr<FunctionData> McapCopyBind(ClientContext& context, CopyFunctionBindIn
   return bind;
 }
 
-void SeedAppendStagingFile(FileSystem& fs, const McapCopyBindData& bind, const string& file_path) {
+void SeedAppendStagingFile(FileSystem& fs, const McapCopyBindData& bind,
+                           const std::string& file_path) {
   if (!bind.append || file_path == bind.target_path || !fs.FileExists(bind.target_path)) {
     return;
   }
@@ -441,7 +447,7 @@ void SeedAppendStagingFile(FileSystem& fs, const McapCopyBindData& bind, const s
 }
 
 unique_ptr<GlobalFunctionData> McapCopyInitGlobal(ClientContext& context, FunctionData& data,
-                                                  const string& file_path) {
+                                                  const std::string& file_path) {
   auto& bind = data.Cast<McapCopyBindData>();
   auto state = make_uniq<McapCopyGlobalState>();
   auto& fs = FileSystem::GetFileSystem(context);
@@ -571,7 +577,8 @@ void McapCopyFinalize(ClientContext& context, FunctionData& data, GlobalFunction
   state.writer.Finish();
   auto& bind = data.Cast<McapCopyBindData>();
   if (!bind.target_path.empty()) {
-    hyleon::sql::InvalidateMcapObjectCaches(ResolveLanceObjectLocation(context, bind.target_path));
+    hyleon::sql::InvalidateMcapObjectCaches(
+        hyleon::storage::ResolveLanceObjectLocation(context, bind.target_path));
   }
 }
 

@@ -47,7 +47,6 @@
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/transaction/transaction.hpp"
-#include "hyleon/auth/access_control.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/uri.hpp"
 #include "hyleon/extension/session_option.hpp"
@@ -57,9 +56,7 @@
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/ffi/exception_runner.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/index/column_stats.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/io/storage_path.hpp"
 #include "hyleon/storage/lance_common.hpp"
@@ -87,9 +84,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "hyleon/storage/ffi/arrow_compat.hpp"
 
 using namespace hyleon::storage;
-using namespace hyleon::auth;
 using namespace hyleon::extension;
 using namespace ::hyleon::metadata;
 
@@ -284,7 +281,7 @@ namespace {
 void PopulateLanceTableColumnsFromJsonSchema(ClientContext& context, const string& schema_json,
                                              ColumnList& out_columns,
                                              vector<string>* out_coerced_columns = nullptr) {
-  OwnedArrowSchema schema_root;
+  hyleon::storage::OwnedArrowSchema schema_root;
   if (lance_json_arrow_schema_to_c(schema_json.c_str(), &schema_root.arrow_schema) != 0) {
     throw IOException(
         "Failed to convert JSON Arrow schema to C Data "

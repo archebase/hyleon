@@ -21,7 +21,6 @@
 #include "hyleon/extension/integer_value.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 

@@ -30,15 +30,12 @@
 #include "hyleon/common/json/json_reader.hpp"
 #include "hyleon/common/text/sql_quote.hpp"
 #include "hyleon/common/text/whitespace.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/index/index_list.hpp"
 #include "hyleon/storage/lance_common.hpp"
@@ -53,7 +50,6 @@
 
 using namespace ::duckdb;
 using namespace hyleon::storage;
-using namespace hyleon::extension;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 

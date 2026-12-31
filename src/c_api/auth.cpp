@@ -6,8 +6,10 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
 
+#include <atomic>
+#include <cstdint>
+#include <exception>
 #include "detail/hyleon_abi_internal.hpp"
 #include "duckdb.h"
 #include "duckdb.hpp"

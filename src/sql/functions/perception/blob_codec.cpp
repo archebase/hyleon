@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-#include "hyleon/media/ffmpeg_support.hpp"
+#include "hyleon/media/ffmpeg_guard.hpp"
 #include "hyleon/media/zstd_codec.hpp"
 using namespace ::duckdb;
 using namespace hyleon::media;
@@ -22,7 +22,7 @@ std::string ZstdCompress(const std::string& input, int32_t level) {
 
 std::string ZstdDecompress(const std::string& input) {
   const auto declared = DeclaredZstdFrameSize(input);
-  return GuardFailedAllocation(
+  return hyleon::media::GuardFailedAllocation(
       kBlobCodecContext, [&] { return ZstdDecompressStream(input, declared, kBlobCodecContext); });
 }
 

@@ -5,7 +5,6 @@
 #include "hyleon/sql/operators/filter_ir.hpp"
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/sql/optimizer/pushdown_guard.hpp"
-#include "hyleon/storage/ffi/probe_guard.hpp"
 
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/enums/order_type.hpp"
@@ -34,7 +33,6 @@
 #include <utility>
 #include "detail/exec_ir_internal.hpp"
 using namespace ::duckdb;
-using namespace hyleon::storage;
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {

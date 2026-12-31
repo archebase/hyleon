@@ -1,5 +1,7 @@
 #include "hyleon/sql/functions/depth_image.hpp"
 #include <array>
+#include "hyleon/media/ffmpeg_frame.hpp"
+#include "hyleon/media/ffmpeg_guard.hpp"
 using namespace ::duckdb;
 extern "C" {
 #include <libavcodec/codec.h>
@@ -14,7 +16,6 @@ extern "C" {
 #include <string>
 #include <utility>
 
-#include "hyleon/media/ffmpeg_support.hpp"
 #include "hyleon/sql/functions/depth_compression.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -196,7 +197,8 @@ string EncodeGray16(const string& depth, DepthSize size, AVCodecID codec_id, AVP
   if (codec == nullptr) {
     throw InvalidInputException("FFmpeg encoder is not available");
   }
-  AvCodecContextPtr context(AllocOrThrow(avcodec_alloc_context3(codec), "FFmpeg codec context"));
+  hyleon::media::AvCodecContextPtr context(
+      AllocOrThrow(avcodec_alloc_context3(codec), "FFmpeg codec context"));
   context->codec_type = AVMEDIA_TYPE_VIDEO;
   context->codec_id = codec_id;
   context->pix_fmt = pix_fmt;
@@ -204,13 +206,15 @@ string EncodeGray16(const string& depth, DepthSize size, AVCodecID codec_id, AVP
   context->height = static_cast<int>(height);
   context->time_base = AVRational{1, 1};
   context->gop_size = 1;
-  CheckAvCodec(avcodec_open2(context.get(), codec, nullptr), "failed to open FFmpeg encoder");
+  hyleon::media::CheckAvCodec(avcodec_open2(context.get(), codec, nullptr),
+                              "failed to open FFmpeg encoder");
 
-  AvFramePtr frame(AllocOrThrow(av_frame_alloc(), "FFmpeg frame"));
+  hyleon::media::AvFramePtr frame(AllocOrThrow(av_frame_alloc(), "FFmpeg frame"));
   frame->format = pix_fmt;
   frame->width = static_cast<int>(width);
   frame->height = static_cast<int>(height);
-  CheckAv(av_frame_get_buffer(frame.get(), 0), "failed to allocate FFmpeg frame buffer");
+  hyleon::media::CheckAv(av_frame_get_buffer(frame.get(), 0),
+                         "failed to allocate FFmpeg frame buffer");
   if (static_cast<size_t>(frame->linesize[0]) < static_cast<size_t>(width) * 2) {
     throw InvalidInputException("FFmpeg frame buffer is too small");
   }
@@ -231,11 +235,12 @@ string EncodeGray16(const string& depth, DepthSize size, AVCodecID codec_id, AVP
              height);
   }
 
-  AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "FFmpeg packet"));
-  CheckAvCodec(avcodec_send_frame(context.get(), frame.get()),
-               "failed to send frame to FFmpeg encoder");
-  if (ReceivePacket(context.get(), packet.get(), "failed to receive packet from FFmpeg encoder") !=
-      AvReceiveStatus::DATA) {
+  hyleon::media::AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "FFmpeg packet"));
+  hyleon::media::CheckAvCodec(avcodec_send_frame(context.get(), frame.get()),
+                              "failed to send frame to FFmpeg encoder");
+  if (hyleon::media::ReceivePacket(context.get(), packet.get(),
+                                   "failed to receive packet from FFmpeg encoder") !=
+      hyleon::media::AvReceiveStatus::DATA) {
     throw InternalException(
         "failed to receive packet from FFmpeg encoder: the encoder produced no packet");
   }
@@ -251,7 +256,7 @@ void CheckDeclaredDepthSize(DepthSize size) {
 }
 
 void CheckDecodedDepthFrame(const AVFrame& frame) {
-  CheckDecodedPixelBudget({frame.width, frame.height}, "decoded depth frame");
+  hyleon::media::CheckDecodedPixelBudget({frame.width, frame.height}, "decoded depth frame");
 }
 
 DepthImage DecodeGray16(const string& data, const string& extradata, DepthSize size,
@@ -270,7 +275,8 @@ DepthImage DecodeGray16(const string& data, const string& extradata, DepthSize s
   if (codec == nullptr) {
     throw InvalidInputException("FFmpeg decoder is not available");
   }
-  AvCodecContextPtr context(AllocOrThrow(avcodec_alloc_context3(codec), "FFmpeg codec context"));
+  hyleon::media::AvCodecContextPtr context(
+      AllocOrThrow(avcodec_alloc_context3(codec), "FFmpeg codec context"));
   const ScopedFfmpegErrorCapture captured_errors(context.get());
   context->codec_type = AVMEDIA_TYPE_VIDEO;
   context->codec_id = codec_id;
@@ -286,19 +292,21 @@ DepthImage DecodeGray16(const string& data, const string& extradata, DepthSize s
     std::memcpy(context->extradata, extradata.data(), extradata.size());
     context->extradata_size = static_cast<int>(extradata.size());
   }
-  CheckAvCodec(avcodec_open2(context.get(), codec, nullptr), "failed to open FFmpeg decoder");
+  hyleon::media::CheckAvCodec(avcodec_open2(context.get(), codec, nullptr),
+                              "failed to open FFmpeg decoder");
 
-  AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "FFmpeg packet"));
-  AvFramePtr frame(AllocOrThrow(av_frame_alloc(), "FFmpeg frame"));
-  CheckAv(av_new_packet(packet.get(), static_cast<int>(data.size())),
-          "failed to allocate FFmpeg packet");
+  hyleon::media::AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "FFmpeg packet"));
+  hyleon::media::AvFramePtr frame(AllocOrThrow(av_frame_alloc(), "FFmpeg frame"));
+  hyleon::media::CheckAv(av_new_packet(packet.get(), static_cast<int>(data.size())),
+                         "failed to allocate FFmpeg packet");
   if (!data.empty()) {
     std::memcpy(packet->data, data.data(), data.size());
   }
-  CheckAvCodec(avcodec_send_packet(context.get(), packet.get()),
-               "failed to send packet to FFmpeg decoder");
-  if (ReceiveFrame(context.get(), frame.get(), "failed to receive frame from FFmpeg decoder") !=
-      AvReceiveStatus::DATA) {
+  hyleon::media::CheckAvCodec(avcodec_send_packet(context.get(), packet.get()),
+                              "failed to send packet to FFmpeg decoder");
+  if (hyleon::media::ReceiveFrame(context.get(), frame.get(),
+                                  "failed to receive frame from FFmpeg decoder") !=
+      hyleon::media::AvReceiveStatus::DATA) {
     throw InvalidInputException(
         "failed to receive frame from FFmpeg decoder: the payload carries no complete frame");
   }
@@ -392,12 +400,12 @@ Abdepth1Header ParseAbdepth1(const string& data, string* extradata, string* payl
 }
 
 string CompressDepthPng(const string& depth, DepthSize size) {
-  ConfigureFFmpegLogging();
+  hyleon::media::ConfigureFFmpegLogging();
   return EncodeGray16(depth, size, AV_CODEC_ID_PNG, AV_PIX_FMT_GRAY16BE, nullptr, true);
 }
 
 DepthImage DecompressDepthPng(const string& png) {
-  ConfigureFFmpegLogging();
+  hyleon::media::ConfigureFFmpegLogging();
   if (png.empty()) {
     throw InvalidInputException("PNG data must not be empty");
   }
@@ -410,7 +418,7 @@ DepthImage DecompressDepthPng(const string& png) {
 }
 
 string CompressDepthFfv1(const string& depth, DepthSize size) {
-  ConfigureFFmpegLogging();
+  hyleon::media::ConfigureFFmpegLogging();
   string extradata;
   string const payload =
       EncodeGray16(depth, size, AV_CODEC_ID_FFV1, AV_PIX_FMT_GRAY16LE, &extradata);
@@ -418,7 +426,7 @@ string CompressDepthFfv1(const string& depth, DepthSize size) {
 }
 
 DepthImage DecompressDepthFfv1(const string& abdepth1) {
-  ConfigureFFmpegLogging();
+  hyleon::media::ConfigureFFmpegLogging();
   string extradata;
   string payload;
   auto header = ParseAbdepth1(abdepth1, &extradata, &payload);

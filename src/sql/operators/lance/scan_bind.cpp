@@ -1,8 +1,6 @@
 #include <cstdint>
 #include "duckdb.hpp"
 
-#include "hyleon/storage/dataset/partition_scan.hpp"
-
 #include <algorithm>
 
 #include "duckdb/catalog/catalog.hpp"
@@ -69,13 +67,10 @@
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/sql/optimizer/pushdown_guard.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
-#include "hyleon/storage/catalog/authorization.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"
-#include "hyleon/storage/ffi/exception_runner.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/ffi/probe_guard.hpp"
 #include "hyleon/storage/lance_common.hpp"
 
 #include <cmath>

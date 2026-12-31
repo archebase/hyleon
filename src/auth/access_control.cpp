@@ -35,7 +35,6 @@
 #include "duckdb/planner/operator/logical_update_extensions.hpp"
 #include "duckdb/planner/operator/logical_vacuum.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 
@@ -56,7 +55,6 @@
 
 using namespace hyleon::storage;
 using namespace ::duckdb;
-using namespace hyleon::sql;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 #include "detail/access_control_detail.hpp"

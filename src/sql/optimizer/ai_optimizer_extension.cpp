@@ -7,6 +7,7 @@
 #include "hyleon/sql/operators/logical_ai_projection.hpp"
 #include "sql/functions/ai/ai_internal.hpp"
 
+#include <string>
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -33,7 +34,7 @@ bool IsAIEvalExpression(const unique_ptr<Expression>& expr) {
   return IsAIEvalName(func.Function().GetName().GetIdentifierName());
 }
 
-bool ContainsFunctionMatching(const Expression& expr, bool (*matches)(const string&)) {
+bool ContainsFunctionMatching(const Expression& expr, bool (*matches)(const std::string&)) {
   if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
     const auto& func = expr.Cast<BoundFunctionExpression>();
     if (matches(func.Function().GetName().GetIdentifierName())) {
@@ -193,7 +194,7 @@ void AIOptimizerExtension::RewriteProjection(OptimizerExtensionInput& input,
     auto& children = ai_eval.GetChildrenMutable();
     auto json_output = IsAIEvalJSONName(function_name);
     auto with_image = IsAIWithImgName(function_name);
-    idx_t const min_children = (json_output ? 2 : 1) + (with_image ? 1 : 0);
+    duckdb::idx_t const min_children = (json_output ? 2 : 1) + (with_image ? 1 : 0);
     if (children.size() < min_children) {
       throw BinderException("%s expects %s%s%s", function_name, json_output ? "schema and " : "",
                             "prompt_template",
@@ -201,13 +202,13 @@ void AIOptimizerExtension::RewriteProjection(OptimizerExtensionInput& input,
     }
 
     vector<unique_ptr<Expression>> ai_children;
-    idx_t prompt_child_idx = 0;
+    duckdb::idx_t prompt_child_idx = 0;
     if (json_output) {
       ai_children.push_back(reference_child(std::move(children[0])));
       prompt_child_idx = 1;
     }
     ai_children.push_back(reference_child(std::move(children[prompt_child_idx])));
-    for (idx_t child_idx = prompt_child_idx + 1; child_idx < children.size(); child_idx++) {
+    for (duckdb::idx_t child_idx = prompt_child_idx + 1; child_idx < children.size(); child_idx++) {
       ai_children.push_back(reference_child(std::move(children[child_idx])));
     }
     children = std::move(ai_children);

@@ -16,7 +16,7 @@
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/failure/exception_classify.hpp"
-#include "hyleon/media/ffmpeg_support.hpp"
+#include "hyleon/media/ffmpeg_guard.hpp"
 #include "hyleon/media/zstd_codec.hpp"
 #include "hyleon/sql/functions/mcap_format.hpp"
 #include "hyleon/sql/functions/mcap_payload_reader.hpp"
@@ -155,7 +155,8 @@ void DecodeLz4Frame(std::string_view source, size_t& pos, std::string& out, size
       throw InvalidInputException("lz4: truncated block of %zu bytes", size);
     }
     if (uncompressed) {
-      CheckDecodedBytes(size, limit - out.size(), "lz4: chunk expands past the declared size");
+      hyleon::media::CheckDecodedBytes(size, limit - out.size(),
+                                       "lz4: chunk expands past the declared size");
       out.append(source.data() + pos, size);
     } else {
       DecodeLz4Block(source.substr(pos, size), out, {.start = window_start, .limit = limit});
@@ -182,7 +183,7 @@ void DecompressLz4(std::string_view source, size_t uncompressed_size, std::strin
 
 std::string DecompressChunk(std::string_view compression, std::string_view compressed,
                             uint64_t uncompressed_size) {
-  return GuardFailedAllocation("mcap: cannot decompress the chunk", [&] {
+  return hyleon::media::GuardFailedAllocation("mcap: cannot decompress the chunk", [&] {
     if (compression.empty()) {
       if (compressed.size() != uncompressed_size) {
         throw InvalidInputException("mcap: uncompressed chunk carries %zu bytes, expected %llu",

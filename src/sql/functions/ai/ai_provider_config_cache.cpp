@@ -36,7 +36,7 @@ uint64_t AIProviderConfigCache::Resolutions() const {
   return resolutions;
 }
 
-AIProviderConfigCache& GetAIProviderConfigCache(ClientContext& context) {
+AIProviderConfigCache& GetAIProviderConfigCache(duckdb::ClientContext& context) {
   return *context.registered_state->GetOrCreate<AIProviderConfigCache>(kAiProviderConfigCacheKey);
 }
 

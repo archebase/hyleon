@@ -46,16 +46,12 @@
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/transaction/transaction.hpp"
-#include "hyleon/auth/access_control.hpp"
-#include "hyleon/extension/session_option.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/exception_runner.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/index/column_stats.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/io/storage_path.hpp"
 #include "hyleon/storage/lance_common.hpp"
@@ -82,8 +78,6 @@
 #include <utility>
 
 using namespace hyleon::storage;
-using namespace hyleon::auth;
-using namespace hyleon::extension;
 using namespace ::hyleon::metadata;
 
 using namespace ::duckdb;

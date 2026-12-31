@@ -15,6 +15,7 @@
 #include "hyleon/common/failure/exception_classify.hpp"
 #include "hyleon/sql/functions/mcap_format.hpp"
 #include "hyleon/sql/functions/mcap_payload_reader.hpp"
+#include "hyleon/sql/functions/mcap_writer.hpp"
 #include "hyleon/storage/io/io_transfer.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;
@@ -81,7 +82,7 @@ std::string SchemaKey(const SchemaFields& schema) {
   return identity;
 }
 
-std::string SchemaId(const McapMessage& message) {
+std::string SchemaId(const hyleon::sql::McapMessage& message) {
   return SchemaKey({.name = message.schema_name,
                     .encoding = message.schema_encoding,
                     .data = message.schema_data});
@@ -102,7 +103,7 @@ std::string ChannelKey(const ChannelFields& channel) {
   return key;
 }
 
-std::string ChannelId(const McapMessage& message) {
+std::string ChannelId(const hyleon::sql::McapMessage& message) {
   return ChannelKey({.topic = message.topic,
                      .message_encoding = message.message_encoding,
                      .schema_key = SchemaId(message),
@@ -118,7 +119,7 @@ std::string SchemaPayload(uint16_t id, const SchemaFields& schema) {
   return payload;
 }
 
-std::string SchemaPayload(uint16_t id, const McapMessage& message) {
+std::string SchemaPayload(uint16_t id, const hyleon::sql::McapMessage& message) {
   return SchemaPayload(id, {.name = message.schema_name,
                             .encoding = message.schema_encoding,
                             .data = message.schema_data});
@@ -141,7 +142,8 @@ std::string ChannelPayload(uint16_t id, uint16_t schema_id, const std::string& t
   return payload;
 }
 
-std::string ChannelPayload(uint16_t id, uint16_t schema_id, const McapMessage& message) {
+std::string ChannelPayload(uint16_t id, uint16_t schema_id,
+                           const hyleon::sql::McapMessage& message) {
   return ChannelPayload(id, schema_id, message.topic, message.message_encoding,
                         message.channel_metadata);
 }
@@ -229,18 +231,20 @@ std::string MetadataIndexPayload(uint64_t offset, uint64_t length, const std::st
   return payload;
 }
 
-unique_ptr<FileHandle> OpenForWrite(FileSystem& fs, const std::string& path) {
-  unique_ptr<FileHandle> file;
+duckdb::unique_ptr<duckdb::FileHandle> OpenForWrite(duckdb::FileSystem& fs,
+                                                    const std::string& path) {
+  duckdb::unique_ptr<duckdb::FileHandle> file;
   HyleonRunOrTranslateFailure("cannot write " + path,
                               [&] { file = hyleon::storage::OpenExclusiveFile(fs, path); });
   return file;
 }
-constexpr idx_t kCopyBytes = 64ULL * 1024ULL;
+constexpr duckdb::idx_t kCopyBytes = 64ULL * 1024ULL;
 
-void TransferBytes(FileHandle& file, idx_t size, FileHandle* target, uint32_t* crc) {
+void TransferBytes(duckdb::FileHandle& file, duckdb::idx_t size, duckdb::FileHandle* target,
+                   uint32_t* crc) {
   std::array<char, kCopyBytes> buffer{};
   while (size > 0) {
-    const auto block = std::min<idx_t>(size, kCopyBytes);
+    const auto block = std::min<duckdb::idx_t>(size, kCopyBytes);
     ReadBlock(file, buffer.data(), block, "the mcap container");
     if (target != nullptr) {
       WriteAll(*target, std::string_view(buffer.data(), static_cast<size_t>(block)),
@@ -253,7 +257,7 @@ void TransferBytes(FileHandle& file, idx_t size, FileHandle* target, uint32_t* c
   }
 }
 
-std::string ReadPayload(FileHandle& file, idx_t size, FileHandle* target) {
+std::string ReadPayload(duckdb::FileHandle& file, duckdb::idx_t size, duckdb::FileHandle* target) {
   std::string payload(static_cast<size_t>(size), '\0');
   if (size > 0) {
     ReadBlock(file, payload.data(), size, "the mcap container");
@@ -265,19 +269,20 @@ std::string ReadPayload(FileHandle& file, idx_t size, FileHandle* target) {
   return payload;
 }
 
-void CheckMcapMagic(FileHandle& source, size_t size, const std::string& path) {
+void CheckMcapMagic(duckdb::FileHandle& source, size_t size, const std::string& path) {
   if (size < kMcapMagic.size() * 2) {
     throw InvalidInputException("the file at %s is not an MCAP container", path);
   }
   std::string magic(kMcapMagic.size(), '\0');
-  ReadBlock(source, magic.data(), static_cast<idx_t>(kMcapMagic.size()), "the mcap container");
+  ReadBlock(source, magic.data(), static_cast<duckdb::idx_t>(kMcapMagic.size()),
+            "the mcap container");
   if (!HasPrefix(magic, std::string_view(kMcapMagic.data(), kMcapMagic.size()))) {
     throw InvalidInputException("the file at %s is not an MCAP container", path);
   }
 }
 
-std::string WriteMcap(const std::vector<McapMessage>& messages, const std::string& profile,
-                      const std::string& library) {
+std::string WriteMcap(const std::vector<hyleon::sql::McapMessage>& messages,
+                      const std::string& profile, const std::string& library) {
   MakeU32(profile.size(), "header profile");
   MakeU32(library.size(), "header library");
   for (const auto& message : messages) {
@@ -303,14 +308,14 @@ std::string WriteMcap(const std::vector<McapMessage>& messages, const std::strin
         message.publish_time_ns == 0 ? message.log_time_ns : message.publish_time_ns);
     const auto schema_key = SchemaId(message);
     if (schema_ids.find(schema_key) == schema_ids.end()) {
-      const auto id = McapRecordId(schema_ids.size() + 1, "schema");
+      const auto id = hyleon::sql::McapRecordId(schema_ids.size() + 1, "schema");
       schema_ids.emplace(schema_key, id);
       schema_payloads.push_back(SchemaPayload(id, message));
       out.append(FrameRecord(kMcapOpSchema, schema_payloads.back()));
     }
     const auto channel_key = ChannelId(message);
     if (channel_ids.find(channel_key) == channel_ids.end()) {
-      const auto id = McapRecordId(channel_ids.size() + 1, "channel");
+      const auto id = hyleon::sql::McapRecordId(channel_ids.size() + 1, "channel");
       channel_ids.emplace(channel_key, id);
       channel_payloads.push_back(ChannelPayload(id, schema_ids.at(schema_key), message));
       out.append(FrameRecord(kMcapOpChannel, channel_payloads.back()));

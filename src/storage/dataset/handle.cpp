@@ -3,7 +3,6 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
-#include "hyleon/storage/location/uri_scheme.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 #include "duckdb/catalog/catalog.hpp"

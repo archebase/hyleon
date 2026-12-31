@@ -33,7 +33,8 @@ void Session::SyncEngineSessionSetting(std::string_view name, const std::string&
   if (connection_.context == nullptr) {
     return;
   }
-  if (EqualFold(name, "TimeZone") || EqualFold(name, "search_path")) {
+  if (hyleon::common::EqualFold(name, "TimeZone") ||
+      hyleon::common::EqualFold(name, "search_path")) {
     return;
   }
   auto& context = *connection_.context;
@@ -70,7 +71,7 @@ std::string Session::DisplayedSessionSetting(std::string_view name) const {
 }
 
 bool Session::SessionIsSuperuser() const {
-  return EqualFold(SessionSetting("is_superuser"), "on");
+  return hyleon::common::EqualFold(SessionSetting("is_superuser"), "on");
 }
 
 namespace {
@@ -113,7 +114,7 @@ bool Session::ValidateAndStoreSessionSetting(std::string_view setting, const std
           return false;
         }
         const std::string in_effect = FirstValue(*current).ToString();
-        if (!EqualFold(in_effect, value)) {
+        if (!hyleon::common::EqualFold(in_effect, value)) {
           failure_sqlstate = std::string(hyleon::common::kInvalidParameterValue);
           failure_message = R"(invalid value for parameter "TimeZone": ")" + value + "\"";
           return false;
@@ -134,7 +135,8 @@ bool Session::ValidateAndStoreSessionSetting(std::string_view setting, const std
       break;
     }
     case SettingValidation::ClientEncoding:
-      if (!EqualFold(value, "UTF8") && !EqualFold(value, "UNICODE")) {
+      if (!hyleon::common::EqualFold(value, "UTF8") &&
+          !hyleon::common::EqualFold(value, "UNICODE")) {
         failure_sqlstate = std::string(hyleon::common::kFeatureNotSupported);
         failure_message = "only the UTF8 client encoding is supported by this server";
         return false;
@@ -142,7 +144,8 @@ bool Session::ValidateAndStoreSessionSetting(std::string_view setting, const std
       stored = "UTF8";
       break;
     case SettingValidation::DateStyle:
-      if (!EqualFold(value, "ISO") && !EqualFold(value, "ISO, MDY")) {
+      if (!hyleon::common::EqualFold(value, "ISO") &&
+          !hyleon::common::EqualFold(value, "ISO, MDY")) {
         failure_sqlstate = std::string(hyleon::common::kFeatureNotSupported);
         failure_message = "only the ISO date style is supported by this server";
         return false;
@@ -150,7 +153,7 @@ bool Session::ValidateAndStoreSessionSetting(std::string_view setting, const std
       stored = value;
       break;
     case SettingValidation::IntervalStyle:
-      if (!EqualFold(value, "postgres")) {
+      if (!hyleon::common::EqualFold(value, "postgres")) {
         failure_sqlstate = std::string(hyleon::common::kFeatureNotSupported);
         failure_message = "only the postgres interval style is supported by this server";
         return false;

@@ -3,6 +3,7 @@
 
 #include "hyleon/sql/operators/ai_projection.hpp"
 
+#include <string>
 #include "duckdb/execution/physical_plan_generator.hpp"
 
 using namespace ::duckdb;
@@ -10,16 +11,16 @@ namespace hyleon::sql {
 
 LogicalAIProjection::LogicalAIProjection(TableIndex table_index,
                                          vector<unique_ptr<Expression>> expressions,
-                                         idx_t estimated_cardinality)
+                                         duckdb::idx_t estimated_cardinality)
     : LogicalExtensionOperator(std::move(expressions)), table_index(table_index) {
   SetEstimatedCardinality(estimated_cardinality);
 }
 
-InsertionOrderPreservingMap<string> LogicalAIProjection::ParamsToString() const {
-  InsertionOrderPreservingMap<string> result;
-  string projections;
-  idx_t ai_count = 0;
-  for (idx_t i = 0; i < expressions.size(); i++) {
+InsertionOrderPreservingMap<std::string> LogicalAIProjection::ParamsToString() const {
+  InsertionOrderPreservingMap<std::string> result;
+  std::string projections;
+  duckdb::idx_t ai_count = 0;
+  for (duckdb::idx_t i = 0; i < expressions.size(); i++) {
     if (i > 0) {
       projections += "\n";
     }
@@ -34,7 +35,7 @@ InsertionOrderPreservingMap<string> LogicalAIProjection::ParamsToString() const 
   return result;
 }
 
-PhysicalOperator& LogicalAIProjection::CreatePlan(ClientContext& context,
+PhysicalOperator& LogicalAIProjection::CreatePlan(duckdb::ClientContext& context,
                                                   PhysicalPlanGenerator& planner) {
   auto& child = planner.CreatePlan(*children[0]);
   auto& projection =

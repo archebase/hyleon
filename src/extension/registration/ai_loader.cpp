@@ -3,7 +3,6 @@
 #include "duckdb.hpp"
 #include "hyleon/sql/functions/ai_image_arguments.hpp"
 #include "hyleon/sql/functions/ai_options.hpp"
-#include "hyleon/sql/functions/ai_provider_config_cache.hpp"
 #include "hyleon/sql/optimizer/ai_optimizer_extension.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 #include "sql/functions/ai/ai_internal.hpp"
@@ -14,9 +13,7 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "hyleon/extension/scalar_function_factory.hpp"
 #include "hyleon/sql/functions/ai_provider_secrets.hpp"
-#include "hyleon/storage/location/secrets.hpp"
 
-using namespace hyleon::storage;
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::sql;
@@ -66,7 +63,8 @@ bool ReadWithImageArguments(idx_t max_images, DataChunk& args, idx_t row, idx_t 
                             idx_t last_argument_column, vector<string>& arguments,
                             vector<ImagePayload>& images) {
   if (last_argument_column <= first_text_column) {
-    throw InvalidInputException("AI image functions expect an image BLOB or BLOB[] argument");
+    throw duckdb::InvalidInputException(
+        "AI image functions expect an image BLOB or BLOB[] argument");
   }
   auto image_value = args.GetValue(last_argument_column - 1, row);
   if (image_value.IsNull()) {
@@ -79,16 +77,16 @@ bool ReadWithImageArguments(idx_t max_images, DataChunk& args, idx_t row, idx_t 
   return true;
 }
 
-Value NullAIResult(AIResultKind kind) {
+duckdb::Value NullAIResult(AIResultKind kind) {
   switch (kind) {
     case AIResultKind::JSON:
-      return Value(LogicalType::JSON());
+      return duckdb::Value(LogicalType::JSON());
     case AIResultKind::BOOL:
-      return Value(LogicalType::BOOLEAN);
+      return duckdb::Value(LogicalType::BOOLEAN);
     case AIResultKind::TEXT:
       break;
   }
-  return Value(LogicalType::VARCHAR);
+  return duckdb::Value(LogicalType::VARCHAR);
 }
 
 void RunAIPredBatch(DataChunk& args, ExpressionState& state, Vector& result) {
@@ -106,11 +104,11 @@ void RunAIPredBatch(DataChunk& args, ExpressionState& state, Vector& result) {
   for (idx_t row = 0; row < args.size(); row++) {
     const auto system_prompt = ReadRowSystemPrompt(args, row, has_options);
     if (hyleon::types::RowIsNull(args, 0, row)) {
-      result.SetValue(row, Value(LogicalType::BOOLEAN));
+      result.SetValue(row, duckdb::Value(LogicalType::BOOLEAN));
       continue;
     }
     if (!ReadPromptArguments(args, row, arguments, 1, arguments_end)) {
-      result.SetValue(row, Value(LogicalType::BOOLEAN));
+      result.SetValue(row, duckdb::Value(LogicalType::BOOLEAN));
       continue;
     }
     if (!prompts.empty() && system_prompt != system_prompts.front()) {
@@ -127,14 +125,14 @@ void RunAIPredBatch(DataChunk& args, ExpressionState& state, Vector& result) {
   if (!shared_system) {
     const vector<ImagePayload> images;
     for (idx_t i = 0; i < prompts.size(); i++) {
-      result.SetValue(rows[i], Value::BOOLEAN(ExecuteAIPred(context, *config, prompts[i], images,
-                                                            system_prompts[i])));
+      result.SetValue(rows[i], duckdb::Value::BOOLEAN(ExecuteAIPred(context, *config, prompts[i],
+                                                                    images, system_prompts[i])));
     }
     return;
   }
   auto answers = ExecuteAIPredBatch(context, *config, prompts, system_prompts.front());
   for (idx_t i = 0; i < answers.size(); i++) {
-    result.SetValue(rows[i], Value::BOOLEAN(answers[i]));
+    result.SetValue(rows[i], duckdb::Value::BOOLEAN(answers[i]));
   }
 }
 
@@ -178,11 +176,11 @@ void RunAIScalar(DataChunk& args, ExpressionState& state, Vector& result, AIResu
 
     auto prompt = RenderAIPrompt(hyleon::types::ReadString(args, prompt_column, row), arguments);
     if (kind == AIResultKind::BOOL) {
-      result.SetValue(
-          row, Value::BOOLEAN(ExecuteAIPred(context, *config, prompt, images, system_prompt)));
+      result.SetValue(row, duckdb::Value::BOOLEAN(
+                               ExecuteAIPred(context, *config, prompt, images, system_prompt)));
     } else {
-      result.SetValue(
-          row, Value(ExecuteAIEval(context, *config, kind, schema, prompt, images, system_prompt)));
+      result.SetValue(row, duckdb::Value(ExecuteAIEval(context, *config, kind, schema, prompt,
+                                                       images, system_prompt)));
     }
   }
 }
@@ -203,7 +201,7 @@ void RunAIRefreshConfig(DataChunk& args, ExpressionState& state, Vector& result)
   (void)args;
   InvalidateAIConfig(state.GetContext());
   result.SetVectorType(VectorType::CONSTANT_VECTOR);
-  result.SetValue(0, Value::BOOLEAN(true));
+  result.SetValue(0, duckdb::Value::BOOLEAN(true));
 }
 
 ScalarFunction MakeAiRefreshConfigFunction() {
@@ -236,7 +234,7 @@ void RegisterAIFunctions(ExtensionLoader& loader) {
 
 }
 
-void InvalidateAIConfig(ClientContext& context, SetScope scope, Value& parameter) {
+void InvalidateAIConfig(duckdb::ClientContext& context, SetScope scope, duckdb::Value& parameter) {
   (void)scope;
   (void)parameter;
   ::hyleon::sql::InvalidateAIConfig(context);

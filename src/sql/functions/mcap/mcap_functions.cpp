@@ -149,10 +149,12 @@ unique_ptr<FunctionData> BindSummary(ClientContext& context, TableFunctionBindIn
 }
 
 unique_ptr<FunctionData> TopicsBind(ClientContext& context, TableFunctionBindInput& input,
-                                    vector<LogicalType>& return_types, vector<Identifier>& names) {
-  return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-                  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,
-                  LogicalType::INTEGER, LogicalType::INTEGER};
+                                    vector<duckdb::LogicalType>& return_types,
+                                    vector<Identifier>& names) {
+  return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
+                  duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::INTEGER, duckdb::LogicalType::INTEGER};
   names = {"topic",         "schema_name",       "message_encoding",
            "message_count", "first_log_time_ns", "last_log_time_ns",
            "channel_id",    "schema_id"};
@@ -184,9 +186,10 @@ void TopicsExec([[maybe_unused]] ClientContext& context, TableFunctionInput& inp
 }
 
 unique_ptr<FunctionData> SummaryBind(ClientContext& context, TableFunctionBindInput& input,
-                                     vector<LogicalType>& return_types, vector<Identifier>& names) {
-  return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,
-                  LogicalType::BIGINT};
+                                     vector<duckdb::LogicalType>& return_types,
+                                     vector<Identifier>& names) {
+  return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
+                  duckdb::LogicalType::BIGINT, duckdb::LogicalType::BIGINT};
   names = {"mcap_profile", "mcap_library", "recording_start_time_ns", "recording_end_time_ns"};
   return BindSummary(context, input, "mcap_episode");
 }
@@ -239,9 +242,11 @@ struct TrackState : public LocalTableFunctionState {
 };
 
 unique_ptr<FunctionData> TracksBind(ClientContext& context, TableFunctionBindInput& input,
-                                    vector<LogicalType>& return_types, vector<Identifier>& names) {
-  return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER,
-                  LogicalType::INTEGER, LogicalType::DOUBLE};
+                                    vector<duckdb::LogicalType>& return_types,
+                                    vector<Identifier>& names) {
+  return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::VARCHAR,
+                  duckdb::LogicalType::INTEGER, duckdb::LogicalType::INTEGER,
+                  duckdb::LogicalType::DOUBLE};
   names = {"source_topic", "frame_id", "image_width", "image_height", "nominal_fps"};
   const auto location = ResolveEpisodeLocation(context, input, "mcap_video_tracks", true);
   auto source = make_uniq<TrackSource>();
@@ -329,11 +334,13 @@ struct GopSource : public McapReaderSource<McapGopReader> {
 };
 
 unique_ptr<FunctionData> GopsBind(ClientContext& context, TableFunctionBindInput& input,
-                                  vector<LogicalType>& return_types, vector<Identifier>& names) {
-  return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BIGINT,
-                  LogicalType::INTEGER, LogicalType::BOOLEAN, LogicalType::BIGINT,
-                  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,
-                  LogicalType::BLOB};
+                                  vector<duckdb::LogicalType>& return_types,
+                                  vector<Identifier>& names) {
+  return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER,
+                  duckdb::LogicalType::BIGINT,  duckdb::LogicalType::INTEGER,
+                  duckdb::LogicalType::BOOLEAN, duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BLOB};
   names = {"source_topic",         "gop_index",         "first_frame_index", "frame_count",
            "starts_with_keyframe", "gop_start_time_ns", "gop_end_time_ns",   "segment_bytes",
            "prefix_bytes",         "segment_data"};
@@ -391,12 +398,14 @@ struct FrameState : public LocalTableFunctionState {
 };
 
 unique_ptr<FunctionData> FramesBind(ClientContext& context, TableFunctionBindInput& input,
-                                    vector<LogicalType>& return_types, vector<Identifier>& names) {
-  return_types = {LogicalType::VARCHAR, LogicalType::BIGINT,  LogicalType::INTEGER,
-                  LogicalType::INTEGER, LogicalType::BOOLEAN, LogicalType::BIGINT,
-                  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,
-                  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BLOB,
-                  LogicalType::BLOB};
+                                    vector<duckdb::LogicalType>& return_types,
+                                    vector<Identifier>& names) {
+  return_types = {
+      duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,  duckdb::LogicalType::INTEGER,
+      duckdb::LogicalType::INTEGER, duckdb::LogicalType::BOOLEAN, duckdb::LogicalType::BIGINT,
+      duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT,
+      duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BLOB,
+      duckdb::LogicalType::BLOB};
   names = {"source_topic",    "frame_index",      "gop_index",      "frame_index_in_gop",
            "is_keyframe",     "mcap_log_time_ns", "frame_time_ns",  "frame_bytes",
            "publish_time_ns", "sequence",         "segment_offset", "payload_prefix",
@@ -465,15 +474,16 @@ struct AccessUnitState : public LocalTableFunctionState {
 };
 
 unique_ptr<FunctionData> AccessUnitsBind(ClientContext& context, TableFunctionBindInput& input,
-                                         vector<LogicalType>& return_types,
+                                         vector<duckdb::LogicalType>& return_types,
                                          vector<Identifier>& names) {
   const auto location = ResolveEpisodeLocation(context, input, "mcap_access_units", true);
   auto source = make_uniq<AccessUnitSource>();
   source->location = location;
   source->summary = OpenEpisodeSummary(location);
-  return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BOOLEAN,
-                  LogicalType::BIGINT,  LogicalType::BLOB,   LogicalType::BIGINT,
-                  LogicalType::BIGINT};
+  return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BOOLEAN, duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BLOB,    duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BIGINT};
   names = {"source_topic", "frame_index",     "is_keyframe", "log_time_ns",
            "data",         "publish_time_ns", "sequence"};
   return source;
@@ -531,7 +541,7 @@ void EncodeCompressedVideoWithHeaderScalar(DataChunk& args, [[maybe_unused]] Exp
                                            Vector& result) {
   const std::span<string_t> entries(FlatVector::GetDataMutable<string_t>(result), args.size());
   hyleon::extension::ForEachNonNullScalarRow(args, 3, result, [&](idx_t row) {
-    string frame_id;
+    std::string frame_id;
     if (!hyleon::types::RowIsNull(args, 3, row)) {
       frame_id = hyleon::types::ReadString(args, 3, row);
     }
@@ -551,30 +561,34 @@ void RegisterMcapFunctions(ExtensionLoader& loader) {
   RegisterMcapRecordFunctions(loader);
   RegisterMcapFamilyFunctions(loader);
   RegisterMcapBlobFunctions(loader);
-  loader.RegisterFunction(TableFunction("mcap_topics", {LogicalType::VARCHAR}, TopicsExec,
+  loader.RegisterFunction(TableFunction("mcap_topics", {duckdb::LogicalType::VARCHAR}, TopicsExec,
                                         TopicsBind, nullptr, InitFamily));
-  loader.RegisterFunction(TableFunction("mcap_episode", {LogicalType::VARCHAR}, SummaryExec,
+  loader.RegisterFunction(TableFunction("mcap_episode", {duckdb::LogicalType::VARCHAR}, SummaryExec,
                                         SummaryBind, nullptr, InitFamily));
-  const TableFunction tracks("mcap_video_tracks", {LogicalType::VARCHAR, LogicalType::INTEGER},
+  const TableFunction tracks("mcap_video_tracks",
+                             {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER},
                              TracksExec, TracksBind, nullptr, InitTrackState);
   loader.RegisterFunction(tracks);
-  TableFunction gops("mcap_video_gops", {LogicalType::VARCHAR, LogicalType::INTEGER}, GopsExec,
+  TableFunction gops("mcap_video_gops",
+                     {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER}, GopsExec,
                      GopsBind, nullptr, InitFamily);
   gops.pushdown_complex_filter = TimeWindowPushdown<GopSource, 5>;
   loader.RegisterFunction(gops);
-  const TableFunction frames("mcap_video_frames", {LogicalType::VARCHAR, LogicalType::INTEGER},
+  const TableFunction frames("mcap_video_frames",
+                             {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER},
                              FramesExec, FramesBind, nullptr, InitFrameState);
   loader.RegisterFunction(frames);
-  const TableFunction access_units("mcap_access_units", {LogicalType::VARCHAR}, AccessUnitsScan,
-                                   AccessUnitsBind, nullptr, AccessUnitsInit);
+  const TableFunction access_units("mcap_access_units", {duckdb::LogicalType::VARCHAR},
+                                   AccessUnitsScan, AccessUnitsBind, nullptr, AccessUnitsInit);
   loader.RegisterFunction(access_units);
-  loader.RegisterFunction(MakeScalarFunction("encode_compressed_video",
-                                             {LogicalType::VARCHAR, LogicalType::BLOB},
-                                             LogicalType::BLOB, EncodeCompressedVideoScalar));
   loader.RegisterFunction(MakeScalarFunction(
-      "encode_compressed_video",
-      {LogicalType::VARCHAR, LogicalType::BLOB, LogicalType::BIGINT, LogicalType::VARCHAR},
-      LogicalType::BLOB, EncodeCompressedVideoWithHeaderScalar));
+      "encode_compressed_video", {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BLOB},
+      duckdb::LogicalType::BLOB, EncodeCompressedVideoScalar));
+  loader.RegisterFunction(
+      MakeScalarFunction("encode_compressed_video",
+                         {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BLOB,
+                          duckdb::LogicalType::BIGINT, duckdb::LogicalType::VARCHAR},
+                         duckdb::LogicalType::BLOB, EncodeCompressedVideoWithHeaderScalar));
 }
 
 }

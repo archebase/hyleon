@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <utility>
 using namespace ::duckdb;
 using namespace hyleon::extension;
@@ -30,8 +31,8 @@ void RegisterAlgorithmFunctions(ExtensionLoader& loader);
 namespace {
 
 struct AlgorithmBindData : TableFunctionData {
-  string job;
-  string params;
+  std::string job;
+  std::string params;
   const AlgorithmJobSpec* spec = nullptr;
   idx_t batch_rows = kDefaultAlgorithmBatchRows;
 };
@@ -43,13 +44,13 @@ struct AlgorithmLocalState : LocalTableFunctionState {
   bool draining = false;
 };
 
-string InputColumnsOf(const AlgorithmJobSpec& spec) {
-  string text;
+std::string InputColumnsOf(const AlgorithmJobSpec& spec) {
+  std::string text;
   for (const auto& column : spec.inputs) {
     if (!text.empty()) {
       text += ", ";
     }
-    text += string(column.name) + " " + column.type.ToString();
+    text += std::string(column.name) + " " + column.type.ToString();
   }
   return text;
 }
@@ -96,7 +97,7 @@ Value ValueOfField(const AlgorithmField& field, idx_t row, const AlgorithmColumn
   switch (field.type) {
     case AlgorithmFieldType::INT64: {
       const auto value = field.integers[row];
-      if (column.type.id() == LogicalTypeId::INTEGER) {
+      if (column.type.id() == duckdb::LogicalTypeId::INTEGER) {
         if (value < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
             value > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
           throw InvalidInputException("execute_job: '%s' value %lld does not fit an INTEGER",
@@ -121,7 +122,8 @@ Value ValueOfField(const AlgorithmField& field, idx_t row, const AlgorithmColumn
   }
 }
 
-void SendBatch(ClientContext& context, const AlgorithmBindData& bind, AlgorithmLocalState& state) {
+void SendBatch(duckdb::ClientContext& context, const AlgorithmBindData& bind,
+               AlgorithmLocalState& state) {
   AlgorithmMessage request;
   request.params = bind.params;
   request.frame = std::move(state.buffer);
@@ -169,8 +171,9 @@ bool EmitRows(AlgorithmLocalState& state, DataChunk& output) {
   return state.pending_offset < state.pending.size();
 }
 
-unique_ptr<FunctionData> BindRun(ClientContext& context, TableFunctionBindInput& input,
-                                 vector<LogicalType>& return_types, vector<Identifier>& names) {
+unique_ptr<FunctionData> BindRun(duckdb::ClientContext& context, TableFunctionBindInput& input,
+                                 vector<LogicalType>& return_types,
+                                 vector<duckdb::Identifier>& names) {
   if (input.inputs.size() != 3 || Argument(input, 0, "BindRun").IsNull() ||
       Argument(input, 1, "BindRun").IsNull()) {
     throw InvalidInputException(
@@ -203,7 +206,7 @@ unique_ptr<FunctionData> BindRun(ClientContext& context, TableFunctionBindInput&
   return bind;
 }
 
-unique_ptr<GlobalTableFunctionState> InitGlobal([[maybe_unused]] ClientContext& context,
+unique_ptr<GlobalTableFunctionState> InitGlobal([[maybe_unused]] duckdb::ClientContext& context,
                                                 [[maybe_unused]] TableFunctionInitInput& input) {
   return make_uniq<GlobalTableFunctionState>();
 }
@@ -253,7 +256,7 @@ OperatorFinalizeResultType RunFinal(ExecutionContext& context, TableFunctionInpu
 }
 
 void RegisterAlgorithmFunctions(ExtensionLoader& loader) {
-  TableFunction run(Identifier("execute_job"),
+  TableFunction run(duckdb::Identifier("execute_job"),
                     {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::TABLE}, nullptr,
                     BindRun, InitGlobal, InitLocal);
   run.in_out_function = RunInOut;

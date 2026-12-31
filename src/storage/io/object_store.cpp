@@ -20,6 +20,7 @@
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/common/text/uri.hpp"
 #include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/io/storage_path.hpp"
 using namespace ::duckdb;
 namespace hyleon::storage {

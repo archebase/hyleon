@@ -1,13 +1,8 @@
 #include "hyleon/auth/role_statements.hpp"
 
 #include <cctype>
-#include <cstddef>
-#include <cstdint>
 #include <optional>
-#include <stdexcept>
 #include <string>
-#include <string_view>
-#include <utility>
 #include <vector>
 
 #include "duckdb/catalog/catalog.hpp"
@@ -18,21 +13,8 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/planner_extension.hpp"
-#include "hyleon/auth/access_control.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
-#include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
-#include "hyleon/pgwire/scram.hpp"
-#include "hyleon/pgwire/security_observability.hpp"
-#include "hyleon/pgwire/session_identity.hpp"
 #include "hyleon/sql/parser/parser_extension_plan.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 using namespace ::duckdb;
-using namespace hyleon::storage;
-using namespace hyleon::extension;
-using namespace ::hyleon::metadata;
-using namespace ::hyleon::pgwire;
 #include "auth/detail/role_statements_internal.hpp"
 
 namespace hyleon::auth {

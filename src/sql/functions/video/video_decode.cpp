@@ -1,4 +1,8 @@
 #include "hyleon/sql/functions/video_decode.hpp"
+#include "hyleon/media/ffmpeg_format.hpp"
+#include "hyleon/media/ffmpeg_frame.hpp"
+#include "hyleon/media/ffmpeg_guard.hpp"
+#include "hyleon/media/ffmpeg_io.hpp"
 using namespace ::duckdb;
 extern "C" {
 #include <libavcodec/packet.h>
@@ -52,14 +56,15 @@ string EncodeFrame(const AVFrame* frame, const string& encoding,
   const auto target = hyleon::media::FitWithin({frame->width, frame->height}, options.max_dim);
   hyleon::media::CheckDecodedPixelBudget(target, "failed to encode video frame");
   if (encoding == "jpeg") {
-    return EncodeFrameToMjpeg(frame, target, hyleon::media::MjpegQScaleFor(options.quality));
+    return hyleon::media::EncodeFrameToMjpeg(frame, target,
+                                             hyleon::media::MjpegQScaleFor(options.quality));
   }
-  const auto plane_format = PlaneFormat(encoding);
+  const auto plane_format = hyleon::media::PlaneFormat(encoding);
   if (plane_format == AV_PIX_FMT_NONE) {
     throw InvalidInputException("frame format %s is not one of jpeg, gray8, rgb8, mono16",
                                 encoding);
   }
-  return ConvertFrameToPackedPlane(frame, target, plane_format);
+  return hyleon::media::ConvertFrameToPackedPlane(frame, target, plane_format);
 }
 
 void MaybeCaptureFrame(const AVFrame* frame, int64_t decoded_frame_index,
@@ -86,7 +91,8 @@ struct FrameCaptureRequest {
 void DrainDecoder(AVCodecContext* decoder, AVFrame* frame, const FrameCaptureRequest& request,
                   int64_t& decoded_frame_index, unordered_map<int64_t, string>& decoded_frames) {
   while (true) {
-    if (ReceiveFrame(decoder, frame, "failed to decode video frame") != AvReceiveStatus::DATA) {
+    if (hyleon::media::ReceiveFrame(decoder, frame, "failed to decode video frame") !=
+        hyleon::media::AvReceiveStatus::DATA) {
       return;
     }
 
@@ -121,11 +127,11 @@ unordered_map<int64_t, string> DecodeFrameMap(const string& data,
     target_lookup.insert(frame_index);
   }
 
-  AvioBytes input{const_data_ptr_cast(data.data()), data.size(), 0};
-  FormatContextState format_state;
-  auto* format_context = OpenFormatContext({&input, ReadAvioBytes, SeekAvioBytes}, format_state,
-                                           "failed to open fMP4 init segment and media fragment",
-                                           "failed to read fMP4 stream info");
+  hyleon::media::AvioBytes input{const_data_ptr_cast(data.data()), data.size(), 0};
+  hyleon::media::FormatContextState format_state;
+  auto* format_context = hyleon::media::OpenFormatContext(
+      {&input, hyleon::media::ReadAvioBytes, hyleon::media::SeekAvioBytes}, format_state,
+      "failed to open fMP4 init segment and media fragment", "failed to read fMP4 stream info");
 
   int video_stream_index = -1;
   auto decoder_context =
@@ -135,8 +141,8 @@ unordered_map<int64_t, string> DecodeFrameMap(const string& data,
                    "failed to copy video codec parameters", "failed to open video decoder"});
   auto* decoder = decoder_context.get();
 
-  AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "FFmpeg packet"));
-  AvFramePtr const frame(AllocOrThrow(av_frame_alloc(), "FFmpeg video frame"));
+  hyleon::media::AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "FFmpeg packet"));
+  hyleon::media::AvFramePtr const frame(AllocOrThrow(av_frame_alloc(), "FFmpeg video frame"));
 
   const FrameCaptureRequest request{&target_lookup, &unique_indices, capture_all, &encoding,
                                     options};
@@ -146,9 +152,11 @@ unordered_map<int64_t, string> DecodeFrameMap(const string& data,
   int64_t decoded_frame_index = 0;
 
   while (!AllTargetsDecoded(decoded_frames, unique_indices, capture_all)) {
-    if (NextPacket(format_context, packet.get(), "failed to read a " + container + " packet") ==
-        AvReadStatus::EndOfStream) {
-      CheckAvCodec(avcodec_send_packet(decoder, nullptr), "failed to flush video decoder");
+    if (hyleon::media::NextPacket(format_context, packet.get(),
+                                  "failed to read a " + container + " packet") ==
+        hyleon::media::AvReadStatus::EndOfStream) {
+      hyleon::media::CheckAvCodec(avcodec_send_packet(decoder, nullptr),
+                                  "failed to flush video decoder");
       DrainDecoder(decoder, frame.get(), request, decoded_frame_index, decoded_frames);
       break;
     }
@@ -158,7 +166,7 @@ unordered_map<int64_t, string> DecodeFrameMap(const string& data,
       if (ret < 0) {
         av_packet_unref(packet.get());
         throw InvalidInputException("failed to send packet to video decoder: %s",
-                                    FormatFFmpegError(ret));
+                                    hyleon::media::FormatFFmpegError(ret));
       }
       DrainDecoder(decoder, frame.get(), request, decoded_frame_index, decoded_frames);
     }
@@ -202,7 +210,7 @@ vector<string> DecodeFmp4FramesToFormat(const string& init, const string& fragme
                                         const string& encoding, int64_t max_dim, int32_t quality) {
   const hyleon::media::ResizeOptions options{max_dim, quality};
   hyleon::media::ValidateResizeOptions(options, true);
-  ConfigureFFmpegLogging();
+  hyleon::media::ConfigureFFmpegLogging();
   const auto data = JoinContainer(init, fragment);
   if (frame_indices.empty()) {
     return {};
@@ -220,7 +228,7 @@ vector<string> DecodeH264FramesToFormat(const string& annexb, const vector<int64
                                         const string& encoding, int64_t max_dim, int32_t quality) {
   const hyleon::media::ResizeOptions options{max_dim, quality};
   hyleon::media::ValidateResizeOptions(options, true);
-  ConfigureFFmpegLogging();
+  hyleon::media::ConfigureFFmpegLogging();
   if (annexb.empty()) {
     throw InvalidInputException("H.264 data must not be empty");
   }
@@ -241,7 +249,7 @@ vector<string> DecodeH264FramesToJpeg(const string& annexb, const vector<int64_t
 }
 
 vector<DecodedVideoFrame> DecodeH264AllFrames(const string& annexb, const string& encoding) {
-  ConfigureFFmpegLogging();
+  hyleon::media::ConfigureFFmpegLogging();
   if (annexb.empty()) {
     throw InvalidInputException("H.264 data must not be empty");
   }

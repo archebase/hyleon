@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <utility>
+#include "hyleon/auth/access_control.hpp"
 #include "hyleon/sql/operators/filter_ir.hpp"
 #include "hyleon/storage/catalog/authorization.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"

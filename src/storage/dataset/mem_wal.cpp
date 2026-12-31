@@ -1,3 +1,4 @@
+#include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
 
 using namespace ::duckdb;

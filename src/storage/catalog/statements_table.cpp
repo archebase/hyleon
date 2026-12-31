@@ -2,8 +2,6 @@
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/ffi/exception_runner.hpp"
-#include "hyleon/storage/index/column_stats.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/location/dataset_name.hpp"
@@ -36,7 +34,6 @@
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/metadata/metadata_write_policy.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
 
 #include <cstdint>
 #include <cstring>

@@ -1,15 +1,7 @@
 #include "hyleon/sql/functions/function_statements.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
 
-#include <algorithm>
 #include <cctype>
-#include <cstddef>
-#include <exception>
-#include <mutex>
 #include <string>
-#include <unordered_map>
-#include <utility>
-#include <vector>
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
@@ -18,23 +10,9 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
-#include "hyleon/common/failure/errors.hpp"
-#include "hyleon/common/failure/exception_classify.hpp"
-#include "hyleon/extension/session_option.hpp"
-#include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
-#include "hyleon/metadata/metadata_write_policy.hpp"
-#include "hyleon/pgwire/server_diagnostics.hpp"
-#include "hyleon/sql/functions/function_type_list.hpp"
 #include "hyleon/sql/functions/library_path.hpp"
 #include "hyleon/sql/parser/parser_extension_plan.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 using namespace ::duckdb;
-using namespace hyleon::storage;
-using namespace hyleon::extension;
-using namespace ::hyleon::common;
-using namespace ::hyleon::metadata;
-using namespace ::hyleon::pgwire;
 
 namespace hyleon::sql {
 

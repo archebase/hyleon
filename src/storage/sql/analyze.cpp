@@ -4,8 +4,6 @@
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/metadata/metadata_write_policy.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
-#include "hyleon/sql/parser/statement_grammar.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
@@ -31,7 +29,6 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
-#include <utility>
 using namespace ::duckdb;
 using namespace hyleon::sql;
 using namespace hyleon::storage;

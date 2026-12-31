@@ -1,4 +1,8 @@
 #include "hyleon/sql/functions/image_decode.hpp"
+#include "hyleon/media/ffmpeg_format.hpp"
+#include "hyleon/media/ffmpeg_frame.hpp"
+#include "hyleon/media/ffmpeg_guard.hpp"
+#include "hyleon/media/ffmpeg_io.hpp"
 using namespace ::duckdb;
 extern "C" {
 #include <libavcodec/packet.h>
@@ -29,12 +33,12 @@ bool IsCompressed(const string& encoding) {
          encoding == "mjpeg";
 }
 
-AvFramePtr DecodeFirstFrame(const string& data) {
-  AvioBytes reader{const_data_ptr_cast(data.data()), data.size(), 0};
-  FormatContextState format_state;
-  auto* format = OpenFormatContext({&reader, ReadAvioBytes, nullptr}, format_state,
-                                   "cannot decode the image: open the stream",
-                                   "cannot decode the image: read the stream");
+hyleon::media::AvFramePtr DecodeFirstFrame(const string& data) {
+  hyleon::media::AvioBytes reader{const_data_ptr_cast(data.data()), data.size(), 0};
+  hyleon::media::FormatContextState format_state;
+  auto* format = hyleon::media::OpenFormatContext(
+      {&reader, hyleon::media::ReadAvioBytes, nullptr}, format_state,
+      "cannot decode the image: open the stream", "cannot decode the image: read the stream");
 
   int stream_index = -1;
   auto codec_context = OpenDecoder(format, stream_index,
@@ -43,24 +47,26 @@ AvFramePtr DecodeFirstFrame(const string& data) {
                                     "cannot decode the image: configure the decoder",
                                     "cannot decode the image: open the decoder"});
 
-  AvFramePtr frame(AllocOrThrow(av_frame_alloc(), "FFmpeg frame"));
-  AvPacketPtr packet(AllocOrThrow(av_packet_alloc(), "FFmpeg packet"));
+  hyleon::media::AvFramePtr frame(hyleon::media::AllocOrThrow(av_frame_alloc(), "FFmpeg frame"));
+  hyleon::media::AvPacketPtr packet(
+      hyleon::media::AllocOrThrow(av_packet_alloc(), "FFmpeg packet"));
 
-  while (NextPacket(format, packet.get(), "cannot decode the image: read the packet") ==
-         AvReadStatus::PACKET) {
+  while (
+      hyleon::media::NextPacket(format, packet.get(), "cannot decode the image: read the packet") ==
+      hyleon::media::AvReadStatus::PACKET) {
     if (packet->stream_index != stream_index) {
       av_packet_unref(packet.get());
       continue;
     }
-    CheckAvCodec(avcodec_send_packet(codec_context.get(), packet.get()),
-                 "cannot decode the image: feed the packet");
+    hyleon::media::CheckAvCodec(avcodec_send_packet(codec_context.get(), packet.get()),
+                                "cannot decode the image: feed the packet");
     av_packet_unref(packet.get());
-    const auto received =
-        ReceiveFrame(codec_context.get(), frame.get(), "cannot decode the image: read the frame");
-    if (received == AvReceiveStatus::NeedInput) {
+    const auto received = hyleon::media::ReceiveFrame(codec_context.get(), frame.get(),
+                                                      "cannot decode the image: read the frame");
+    if (received == hyleon::media::AvReceiveStatus::NeedInput) {
       continue;
     }
-    if (received == AvReceiveStatus::EndOfStream) {
+    if (received == hyleon::media::AvReceiveStatus::EndOfStream) {
       break;
     }
     return frame;
@@ -78,15 +84,15 @@ string DecodeCompressedToGray(const ImageValue& source, int32_t& width, int32_t&
   }
   width = frame->width;
   height = frame->height;
-  CheckDecodedPixelBudget({width, height}, "cannot decode the image");
-  return ConvertFrameToPackedPlane(frame.get(), {width, height}, AV_PIX_FMT_GRAY8);
+  hyleon::media::CheckDecodedPixelBudget({width, height}, "cannot decode the image");
+  return hyleon::media::ConvertFrameToPackedPlane(frame.get(), {width, height}, AV_PIX_FMT_GRAY8);
 }
 
 string GrayToPlane(const string& gray, const string& encoding) {
   if (encoding == "gray8") {
     return gray;
   }
-  if (encoding == kMono16Encoding) {
+  if (encoding == hyleon::types::kMono16Encoding) {
     string widened(gray.size() * 2, '\0');
     for (size_t index = 0; index < gray.size(); index++) {
       const auto value = static_cast<uint16_t>(static_cast<unsigned char>(gray[index]) * 257U);
@@ -111,7 +117,7 @@ string PackedToGray(const ImageValue& source) {
   if (source.encoding == "gray8") {
     return plane;
   }
-  if (source.encoding == kMono16Encoding) {
+  if (source.encoding == hyleon::types::kMono16Encoding) {
     string gray(plane.size() / 2, '\0');
     for (size_t index = 0; index < gray.size(); index++) {
       gray[index] = plane[index * 2 + 1];
@@ -137,7 +143,7 @@ string DecodeImageToPlane(const ImageValue& source, const string& encoding) {
     }
     return ImagePlane(source);
   }
-  if (PlaneFormat(encoding) == AV_PIX_FMT_NONE) {
+  if (hyleon::media::PlaneFormat(encoding) == AV_PIX_FMT_NONE) {
     throw InvalidInputException("encoding %s is not a packed pixel plane", encoding);
   }
   int32_t width = source.width;
@@ -169,11 +175,11 @@ string ResizeEncodedImage(const string& image, const ResizeOptions& options) {
   CheckEncodedImageFormat(image);
   auto frame = DecodeFirstFrame(image);
   const auto target = FitWithin({frame->width, frame->height}, options.max_dim);
-  CheckDecodedPixelBudget(target, "cannot resize the image");
+  hyleon::media::CheckDecodedPixelBudget(target, "cannot resize the image");
   if (target.width == frame->width && target.height == frame->height) {
     return image;
   }
-  return EncodeFrameToMjpeg(frame.get(), target, MjpegQScaleFor(options.quality));
+  return hyleon::media::EncodeFrameToMjpeg(frame.get(), target, MjpegQScaleFor(options.quality));
 }
 
 }

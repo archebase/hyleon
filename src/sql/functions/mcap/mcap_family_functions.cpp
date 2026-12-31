@@ -17,9 +17,7 @@
 #include "hyleon/sql/functions/mcap_family_reader.hpp"
 #include "hyleon/sql/functions/mcap_function_common.hpp"
 #include "hyleon/sql/functions/mcap_row_writer.hpp"
-#include "hyleon/storage/lance_common.hpp"
 using namespace ::duckdb;
-using namespace hyleon::storage;
 
 namespace hyleon::sql {
 namespace {
@@ -87,21 +85,22 @@ void ScanTracks(McapFamilyReader& reader, const std::vector<McapTrack<SAMPLE>>& 
 }
 
 unique_ptr<FunctionData> ImuBind(ClientContext& context, TableFunctionBindInput& input,
-                                 vector<LogicalType>& return_types, vector<Identifier>& names) {
-  const auto list = LogicalType::LIST(LogicalType::DOUBLE);
-  return_types = {LogicalType::VARCHAR,
-                  LogicalType::BIGINT,
-                  LogicalType::BIGINT,
-                  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,
+                                 vector<duckdb::LogicalType>& return_types,
+                                 vector<Identifier>& names) {
+  const auto list = duckdb::LogicalType::LIST(duckdb::LogicalType::DOUBLE);
+  return_types = {duckdb::LogicalType::VARCHAR,
+                  duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::DOUBLE,
+                  duckdb::LogicalType::DOUBLE,
+                  duckdb::LogicalType::DOUBLE,
+                  duckdb::LogicalType::DOUBLE,
+                  duckdb::LogicalType::DOUBLE,
+                  duckdb::LogicalType::DOUBLE,
+                  duckdb::LogicalType::DOUBLE,
+                  duckdb::LogicalType::DOUBLE,
+                  duckdb::LogicalType::DOUBLE,
+                  duckdb::LogicalType::DOUBLE,
                   list,
                   list,
                   list};
@@ -153,11 +152,13 @@ void ImuExec([[maybe_unused]] ClientContext& context, TableFunctionInput& input,
 }
 
 unique_ptr<FunctionData> ImagesBind(ClientContext& context, TableFunctionBindInput& input,
-                                    vector<LogicalType>& return_types, vector<Identifier>& names) {
-  return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BIGINT,
-                  LogicalType::BIGINT,  LogicalType::INTEGER, LogicalType::INTEGER,
-                  LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::BOOLEAN,
-                  LogicalType::BIGINT,  LogicalType::BLOB};
+                                    vector<duckdb::LogicalType>& return_types,
+                                    vector<Identifier>& names) {
+  return_types = {
+      duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER, duckdb::LogicalType::BIGINT,
+      duckdb::LogicalType::BIGINT,  duckdb::LogicalType::INTEGER, duckdb::LogicalType::INTEGER,
+      duckdb::LogicalType::INTEGER, duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BOOLEAN,
+      duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BLOB};
   names = {"source_topic", "image_index", "sample_index", "log_time_ns", "width", "height",
            "step",         "encoding",    "is_bigendian", "data_bytes",  "data"};
   return BindFamily(context, input, McapFamily::Images, "mcap_images");
@@ -189,17 +190,17 @@ void ImagesExec([[maybe_unused]] ClientContext& context, TableFunctionInput& inp
 }
 
 unique_ptr<FunctionData> CameraInfosBind(ClientContext& context, TableFunctionBindInput& input,
-                                         vector<LogicalType>& return_types,
+                                         vector<duckdb::LogicalType>& return_types,
                                          vector<Identifier>& names) {
-  const auto list = LogicalType::LIST(LogicalType::DOUBLE);
-  return_types = {LogicalType::VARCHAR,
-                  LogicalType::INTEGER,
-                  LogicalType::BIGINT,
-                  LogicalType::BIGINT,
-                  LogicalType::INTEGER,
-                  LogicalType::INTEGER,
-                  LogicalType::VARCHAR,
-                  LogicalType::VARCHAR,
+  const auto list = duckdb::LogicalType::LIST(duckdb::LogicalType::DOUBLE);
+  return_types = {duckdb::LogicalType::VARCHAR,
+                  duckdb::LogicalType::INTEGER,
+                  duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::INTEGER,
+                  duckdb::LogicalType::INTEGER,
+                  duckdb::LogicalType::VARCHAR,
+                  duckdb::LogicalType::VARCHAR,
                   list,
                   list,
                   list,
@@ -246,11 +247,12 @@ void CameraInfosExec([[maybe_unused]] ClientContext& context, TableFunctionInput
 }
 
 unique_ptr<FunctionData> CompressedBind(ClientContext& context, TableFunctionBindInput& input,
-                                        vector<LogicalType>& return_types,
+                                        vector<duckdb::LogicalType>& return_types,
                                         vector<Identifier>& names) {
-  return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BIGINT,
-                  LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::BIGINT,
-                  LogicalType::BLOB};
+  return_types = {duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER,
+                  duckdb::LogicalType::BIGINT,  duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT,
+                  duckdb::LogicalType::BLOB};
   names = {"source_topic", "image_index", "sample_index", "log_time_ns",
            "format",       "data_bytes",  "data"};
   return BindFamily(context, input, McapFamily::CompressedImages, "mcap_compressed_images");
@@ -279,11 +281,13 @@ void CompressedExec([[maybe_unused]] ClientContext& context, TableFunctionInput&
 }
 
 unique_ptr<FunctionData> PosesBind(ClientContext& context, TableFunctionBindInput& input,
-                                   vector<LogicalType>& return_types, vector<Identifier>& names) {
-  return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BIGINT,
-                  LogicalType::INTEGER, LogicalType::BIGINT,  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,  LogicalType::DOUBLE,  LogicalType::DOUBLE,
-                  LogicalType::DOUBLE,  LogicalType::DOUBLE,  LogicalType::DOUBLE};
+                                   vector<duckdb::LogicalType>& return_types,
+                                   vector<Identifier>& names) {
+  return_types = {
+      duckdb::LogicalType::VARCHAR, duckdb::LogicalType::INTEGER, duckdb::LogicalType::BIGINT,
+      duckdb::LogicalType::INTEGER, duckdb::LogicalType::BIGINT,  duckdb::LogicalType::DOUBLE,
+      duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::DOUBLE,
+      duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::DOUBLE,  duckdb::LogicalType::DOUBLE};
   names = {"source_topic", "pose_index", "sample_index", "element_index",
            "log_time_ns",  "px",         "py",           "pz",
            "qx",           "qy",         "qz",           "qw"};
@@ -318,23 +322,23 @@ void PosesExec([[maybe_unused]] ClientContext& context, TableFunctionInput& inpu
 }
 
 void RegisterMcapFamilyFunctions(ExtensionLoader& loader) {
-  TableFunction const imu("mcap_imu_samples", {LogicalType::VARCHAR}, ImuExec, ImuBind,
+  TableFunction const imu("mcap_imu_samples", {duckdb::LogicalType::VARCHAR}, ImuExec, ImuBind,
                           InitFamilyScan);
   loader.RegisterFunction(imu);
 
-  TableFunction const images("mcap_images", {LogicalType::VARCHAR}, ImagesExec, ImagesBind,
+  TableFunction const images("mcap_images", {duckdb::LogicalType::VARCHAR}, ImagesExec, ImagesBind,
                              InitFamilyScan);
   loader.RegisterFunction(images);
 
-  TableFunction const camera_infos("mcap_camera_infos", {LogicalType::VARCHAR}, CameraInfosExec,
-                                   CameraInfosBind, InitFamilyScan);
+  TableFunction const camera_infos("mcap_camera_infos", {duckdb::LogicalType::VARCHAR},
+                                   CameraInfosExec, CameraInfosBind, InitFamilyScan);
   loader.RegisterFunction(camera_infos);
 
-  TableFunction const compressed("mcap_compressed_images", {LogicalType::VARCHAR}, CompressedExec,
-                                 CompressedBind, InitFamilyScan);
+  TableFunction const compressed("mcap_compressed_images", {duckdb::LogicalType::VARCHAR},
+                                 CompressedExec, CompressedBind, InitFamilyScan);
   loader.RegisterFunction(compressed);
 
-  TableFunction const poses("mcap_poses", {LogicalType::VARCHAR}, PosesExec, PosesBind,
+  TableFunction const poses("mcap_poses", {duckdb::LogicalType::VARCHAR}, PosesExec, PosesBind,
                             InitFamilyScan);
   loader.RegisterFunction(poses);
 }

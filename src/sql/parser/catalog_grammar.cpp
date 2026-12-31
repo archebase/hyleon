@@ -1,7 +1,6 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
-#include <string>
 #include <utility>
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/enums/access_mode.hpp"
@@ -22,19 +21,13 @@
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/storage/storage_extension.hpp"
-#include "hyleon/auth/access_control.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/bool_text.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
-#include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/sql/parser/parser_extension_plan.hpp"
 #include "hyleon/sql/parser/statement_grammar.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/ffi/exception_runner.hpp"
-#include "hyleon/storage/index/column_stats.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
@@ -47,8 +40,6 @@
 using namespace hyleon::storage;
 using namespace ::duckdb;
 using namespace hyleon::sql;
-using namespace hyleon::auth;
-using namespace hyleon::extension;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 

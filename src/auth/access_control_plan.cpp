@@ -37,7 +37,6 @@
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 #include <cctype>
 #include <cstdint>

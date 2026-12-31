@@ -120,30 +120,34 @@ bool IsBareTransactionControl(std::string_view sql) {
   const std::string_view keyword = NextWord(sql, pos);
   const size_t after_keyword = pos;
   const std::string_view scope = NextWord(sql, pos);
-  const bool scoped = EqualFold(scope, "WORK") || EqualFold(scope, "TRANSACTION");
+  const bool scoped =
+      hyleon::common::EqualFold(scope, "WORK") || hyleon::common::EqualFold(scope, "TRANSACTION");
   if (!scoped) {
     pos = after_keyword;
   }
-  if (EqualFold(keyword, "START") && !(scoped && EqualFold(scope, "TRANSACTION"))) {
+  if (hyleon::common::EqualFold(keyword, "START") &&
+      !(scoped && hyleon::common::EqualFold(scope, "TRANSACTION"))) {
     return false;
   }
   size_t probe = pos;
   if (NextLexeme(sql, probe).kind == SqlLexemeKind::End) {
     return true;
   }
-  const bool begin = EqualFold(keyword, "BEGIN") || EqualFold(keyword, "START");
+  const bool begin =
+      hyleon::common::EqualFold(keyword, "BEGIN") || hyleon::common::EqualFold(keyword, "START");
   if (begin) {
     return false;
   }
   size_t chain_pos = pos;
-  if (!EqualFold(NextLexeme(sql, chain_pos).text, "AND")) {
+  if (!hyleon::common::EqualFold(NextLexeme(sql, chain_pos).text, "AND")) {
     return false;
   }
   std::string_view suffix = NextWord(sql, chain_pos);
-  if (EqualFold(suffix, "NO")) {
+  if (hyleon::common::EqualFold(suffix, "NO")) {
     suffix = NextWord(sql, chain_pos);
   }
-  return EqualFold(suffix, "CHAIN") && NextLexeme(sql, chain_pos).kind == SqlLexemeKind::End;
+  return hyleon::common::EqualFold(suffix, "CHAIN") &&
+         NextLexeme(sql, chain_pos).kind == SqlLexemeKind::End;
 }
 
 bool IsWriteStatement(duckdb::StatementType type) {
@@ -314,7 +318,7 @@ bool Session::ReadOnlyTransaction() const {
            (connection_.context != nullptr && connection_.context->HasActiveTransaction() &&
             connection_.context->ActiveTransaction().IsReadOnly());
   }
-  return EqualFold(SessionSetting("default_transaction_read_only"), "on");
+  return hyleon::common::EqualFold(SessionSetting("default_transaction_read_only"), "on");
 }
 
 bool Session::RefuseWriteInReadOnlyTransaction(duckdb::StatementType type, bool writes,
@@ -363,7 +367,8 @@ void Session::NoteStatement(duckdb::StatementType type, const StatementText& tex
       state_ == TransactionState::InTransaction &&
       (previous == TransactionState::Idle || (transaction_end && !rollback_end));
   if (begins_transaction) {
-    transaction_read_only_ = EqualFold(SessionSetting("default_transaction_read_only"), "on");
+    transaction_read_only_ =
+        hyleon::common::EqualFold(SessionSetting("default_transaction_read_only"), "on");
   }
   if (previous != TransactionState::Idle && state_ == TransactionState::Idle) {
     portals_.clear();

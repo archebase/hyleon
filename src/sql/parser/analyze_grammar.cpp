@@ -1,6 +1,4 @@
-#include <cstdint>
 #include <cstring>
-#include <string>
 #include <utility>
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -15,15 +13,9 @@
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "hyleon/common/text/string_util.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
-#include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
-#include "hyleon/metadata/metadata_write_policy.hpp"
 #include "hyleon/sql/parser/parser_extension_plan.hpp"
 #include "hyleon/sql/parser/statement_grammar.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
@@ -33,8 +25,6 @@
 using namespace ::duckdb;
 using namespace hyleon::sql;
 using namespace hyleon::storage;
-using namespace hyleon::extension;
-using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 
 namespace hyleon::storage {

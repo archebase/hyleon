@@ -8,7 +8,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "hyleon/sql/functions/mcap_container.hpp"
-#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_storage.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;
 
@@ -25,7 +25,7 @@ namespace {
 
 std::string ReadMcapObject(const LanceObjectLocation& location) {
   try {
-    return ReadLanceObject(location);
+    return hyleon::storage::ReadLanceObject(location);
   } catch (const IOException& error) {
     ThrowUnreadable(location, error);
   }
@@ -34,7 +34,7 @@ std::string ReadMcapObject(const LanceObjectLocation& location) {
 std::string ReadMcapObjectRange(const LanceObjectLocation& location, uint64_t offset,
                                 uint64_t length) {
   try {
-    return ReadLanceObjectRange(location, offset, length);
+    return hyleon::storage::ReadLanceObjectRange(location, offset, length);
   } catch (const IOException& error) {
     ThrowUnreadable(location, error);
   }
@@ -42,7 +42,7 @@ std::string ReadMcapObjectRange(const LanceObjectLocation& location, uint64_t of
 
 uint64_t McapObjectSize(const LanceObjectLocation& location) {
   try {
-    return LanceObjectSize(location);
+    return hyleon::storage::LanceObjectSize(location);
   } catch (const IOException& error) {
     ThrowUnreadable(location, error);
   }

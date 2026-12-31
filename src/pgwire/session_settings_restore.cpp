@@ -148,7 +148,7 @@ void Session::ApplyRestoredTransactionSetting(std::string_view setting, const st
   if (entry != settings_.end() && entry->second == value) {
     return;
   }
-  if (EqualFold(setting, "TimeZone")) {
+  if (hyleon::common::EqualFold(setting, "TimeZone")) {
     auto result = connection_.Query(SetTimeZoneSql(value));
     if (Failed(result.get())) {
       const FailureReport report =
@@ -171,7 +171,7 @@ void Session::RestoreDefaultSetting(std::string_view setting, MessageSink& sink)
   if (settings_[key] == value) {
     return;
   }
-  if (EqualFold(setting, "TimeZone")) {
+  if (hyleon::common::EqualFold(setting, "TimeZone")) {
     auto result = connection_.Query(SetTimeZoneSql(value));
     if (Failed(result.get())) {
       ReportError(DescribeFailure(result.get(), "the setting could not be restored"), sink);
