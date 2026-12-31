@@ -752,4 +752,4 @@ PhysicalOperator& LanceCatalog::PlanDelete(ClientContext& context, PhysicalPlanG
   CheckWritable("DELETE");
   return PlanLanceDelete(context, planner, op, &plan);
 }
-}  // namespace hyleon::storage
+}

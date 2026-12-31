@@ -279,7 +279,7 @@ void RemoveDirectoryNamespaceTable(ClientContext& context, const LanceDirectoryN
   DropDirectoryNamespaceTable(ns, dataset.table_name);
 }
 
-}  // namespace hyleon::storage
+}
 
 namespace hyleon::storage {
 
@@ -297,4 +297,4 @@ LanceRestNamespaceCreatedTable LanceCreateRestNamespaceTableSeam(
   result.option_values = std::move(created.description.option_values);
   return result;
 }
-}  // namespace hyleon::storage
+}

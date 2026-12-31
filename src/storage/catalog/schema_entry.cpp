@@ -540,9 +540,6 @@ optional_ptr<CatalogEntry> LanceSchemaEntry::LookupRegistryTable(ClientContext& 
     unreadable->SetRegistryMetadata(registry_catalog->store, row.id);
     unreadable->SetUnreadableDataset(LanceErrorText(LanceConsumeLastError()));
     lock_guard<mutex> const guard(snapshot_entries_lock);
-    // Concurrent scans can both miss the cache and build the same entry. The
-    // loser must return the stored entry; returning its local unique_ptr after
-    // emplace failed used to leave a dangling CatalogEntry in the scan result.
     auto [it, inserted] = snapshot_entries.emplace(key, std::move(unreadable));
     if (!inserted) {
       return it->second.get();
@@ -569,10 +566,6 @@ optional_ptr<CatalogEntry> LanceSchemaEntry::LookupRegistryTable(ClientContext& 
   entry->SetCoercedColumnNames(std::move(coerced));
   LanceApplyTableCommentMetadata(dataset.Handle(), *entry);
   lock_guard<mutex> const guard(snapshot_entries_lock);
-  // Two concurrent duckdb_tables() scans (for example from the two calls in the
-  // pg_class view) can both miss the registry snapshot cache for the same table.
-  // Keep the existing entry on insertion failure and return its pointer; never
-  // return the local unique_ptr that emplace has just destroyed.
   auto [it, inserted] = snapshot_entries.emplace(key, std::move(entry));
   if (!inserted) {
     return it->second.get();
@@ -738,4 +731,4 @@ bool LanceSchemaEntry::PrepareRegistryCreateTable(ClientContext& context,
   }
   return true;
 }
-}  // namespace hyleon::storage
+}

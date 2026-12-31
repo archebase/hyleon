@@ -421,4 +421,4 @@ void EncodeUpdateExprNode(const LogicalGet& scan_get, const LanceScanBindData& s
   }
 }
 
-}  // namespace hyleon::sql
+}

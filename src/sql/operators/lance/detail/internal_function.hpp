@@ -15,4 +15,4 @@ inline std::string LanceInternalCatalogName(DatabaseInstance& db) {
   return ::hyleon::common::CatalogName(db);
 }
 
-}  // namespace duckdb
+}

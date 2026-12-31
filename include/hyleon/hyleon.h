@@ -100,4 +100,4 @@ HYLEON_SDK_EXPORT void hyleon_string_free(char* text);
 }
 #endif
 
-#endif  // HYLEON_SDK_H
+#endif

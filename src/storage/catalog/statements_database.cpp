@@ -696,4 +696,4 @@ TableFunction HyleonInternalDropDatabaseTableFunction() {
                        HyleonDropDatabaseFunc, HyleonDropDatabaseBind, HyleonCatalogStatementInit);
 }
 
-}  // namespace hyleon::storage
+}

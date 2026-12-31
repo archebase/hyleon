@@ -151,7 +151,7 @@ void RegisterLanceScan(ExtensionLoader& loader) {
   catalog.CreateFunction(transaction, scan_info);
 }
 
-}  // namespace hyleon::sql
+}
 
 namespace hyleon::testing {
 

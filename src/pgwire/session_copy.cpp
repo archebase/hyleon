@@ -71,8 +71,9 @@ Session::CopyOutcome Session::TryStartCopyIn(std::string_view sql, bool extended
   return StartCopyIn(statement, extended, sink);
 }
 
-Session::CopyOutcome Session::TryStartCopy(const CopyRequest& parsed, std::string_view /*sql*/,
-                                           bool extended, MessageSink& sink) {
+Session::CopyOutcome Session::TryStartCopy(const CopyRequest& parsed,
+                                           [[maybe_unused]] std::string_view sql, bool extended,
+                                           MessageSink& sink) {
   if (parsed.direction == CopyDirection::FromStdin || parsed.direction == CopyDirection::FromFile) {
     return StartCopyIn(parsed, extended, sink);
   }

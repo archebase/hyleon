@@ -46,4 +46,4 @@ bool TryMapAggName(const Identifier& raw_name, const vector<unique_ptr<Expressio
 bool TryEncodeExecExpr(const ExecIrExprScope& scope, const Expression& expr, int64_t depth,
                        const ExecIrExprSink& sink);
 
-}  // namespace hyleon::sql
+}

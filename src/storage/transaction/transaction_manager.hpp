@@ -313,4 +313,4 @@ LanceTransactionManager* TryLanceManager(Transaction& transaction);
 LanceTransactionManager& RequireLanceManager(ClientContext& context, Catalog& catalog,
                                              const char* requirement);
 
-}  // namespace hyleon::storage
+}

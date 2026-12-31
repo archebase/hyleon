@@ -757,4 +757,4 @@ TEST_CASE("SHOW ALL and hidden parameters expose the PostgreSQL session surface"
   }
 }
 
-}  // namespace
+}

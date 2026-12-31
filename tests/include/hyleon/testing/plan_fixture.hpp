@@ -105,7 +105,6 @@ public:
     Execute(Db(), create_table_sql);
   }
 
-  // Test-only views for unit tests; product code never installs them.
   void InstallIndexListViews() {
     Execute(
         Db(),

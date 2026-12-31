@@ -642,4 +642,4 @@ void RegisterLanceScanOptimizer(DBConfig& config) {
   OptimizerExtension::Register(config, std::move(cardinality_ext));
 }
 
-}  // namespace hyleon::sql
+}

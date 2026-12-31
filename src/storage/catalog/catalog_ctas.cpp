@@ -399,4 +399,4 @@ LanceCreateTableAsOutcome LanceCatalog::PrepareCreateTableAsTarget(
   }
   return ResolveDirectoryTarget(context, op, create_info, target, *target_ns, table_name);
 }
-}  // namespace hyleon::storage
+}

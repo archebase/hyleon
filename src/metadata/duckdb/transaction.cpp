@@ -223,29 +223,18 @@ void DuckdbMetadataStore::CommitSessionTransaction() {
     return;
   }
   const auto lease = Acquire();
-  std::string failure;
-  if (!TryExecuteCommit(failure)) {
-    session_transaction_ = false;
-    const ::hyleon::common::FailureReport cleanup = CleanupTransaction();
-    const ::hyleon::common::FailureReport merged = MergeTransactionFailure(
-        ::hyleon::common::FailureReport{
-            "metadata: cannot commit the session transaction: " + failure,
-            std::string(TransactionFailureSqlstate(failure))},
-        kDuckdbTransactionName, cleanup, cleanup.sqlstate);
-    throw MetadataError(merged.message, merged.sqlstate);
-  }
-  session_transaction_ = false;
+  CommitMetadataSessionTransaction(
+      [this](std::string& failure) { return TryExecuteCommit(failure); },
+      [this] { return CleanupTransaction(); }, [this] { session_transaction_ = false; },
+      kDuckdbTransactionName);
 }
 void DuckdbMetadataStore::RollbackSessionTransaction() {
   if (!session_transaction_) {
     return;
   }
   const auto lease = Acquire();
-  session_transaction_ = false;
-  const ::hyleon::common::FailureReport cleanup = CleanupTransaction();
-  if (!cleanup.message.empty()) {
-    throw MetadataError(cleanup.message, cleanup.sqlstate);
-  }
+  RollbackMetadataSessionTransaction([this] { return CleanupTransaction(); },
+                                     [this] { session_transaction_ = false; });
 }
 bool DuckdbMetadataStore::InSessionTransaction() const {
   return session_transaction_;

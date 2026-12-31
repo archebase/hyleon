@@ -352,4 +352,4 @@ void LanceExecPushdownOptimizer(OptimizerExtensionInput& input, unique_ptr<Logic
   plan = LanceExecPushdown(input.context, input.optimizer, std::move(plan));
 }
 
-}  // namespace hyleon::sql
+}

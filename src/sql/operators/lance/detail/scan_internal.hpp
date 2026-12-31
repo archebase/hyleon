@@ -207,4 +207,4 @@ LanceScanUnder FindLanceScanUnder(LogicalOperator& top, bool through_filters);
 TableFunction LanceExecFunction();
 void LanceExecPushdownOptimizer(OptimizerExtensionInput& input, unique_ptr<LogicalOperator>& plan);
 
-}  // namespace hyleon::sql
+}

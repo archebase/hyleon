@@ -222,4 +222,4 @@ TableFunction HyleonInternalPurgeDatabaseTableFunction();
 TableFunction HyleonInternalRestoreSchemaTableFunction();
 TableFunction HyleonInternalPurgeSchemaTableFunction();
 
-}  // namespace hyleon::storage
+}

@@ -245,4 +245,4 @@ TableFunction HyleonInternalAnalyzeTableFunction() {
                        AnalyzeTableExecute, AnalyzeTableBind, AnalyzeTableInit);
 }
 
-}  // namespace hyleon::storage
+}

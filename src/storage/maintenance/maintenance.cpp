@@ -635,8 +635,8 @@ unique_ptr<GlobalTableFunctionState> TransactionGcInit(
   return make_uniq<TransactionGcGlobalState>();
 }
 
-unique_ptr<FunctionData> TransactionGcBind(ClientContext& /*unused*/,
-                                           TableFunctionBindInput& /*unused*/,
+unique_ptr<FunctionData> TransactionGcBind([[maybe_unused]] ClientContext& context,
+                                           [[maybe_unused]] TableFunctionBindInput& input,
                                            vector<LogicalType>& return_types,
                                            vector<Identifier>& names) {
   return_types = {LogicalType::VARCHAR};

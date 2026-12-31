@@ -44,4 +44,4 @@ inline int64_t IntegerAt(const Vector& vector, const UnifiedVectorFormat& format
   }
 }
 
-}  // namespace hyleon::types::detail
+}

@@ -86,7 +86,8 @@ struct RoleMetadataSessionState final : public ClientContextState {
   RoleMetadataSessionState(RoleMetadataSessionState&&) = delete;
   RoleMetadataSessionState& operator=(RoleMetadataSessionState&&) = delete;
 
-  void TransactionCommit(MetaTransaction& /*unused*/, ClientContext& context) override {
+  void TransactionCommit([[maybe_unused]] MetaTransaction& transaction,
+                         ClientContext& context) override {
     if (!store && commit_actions.empty()) {
       return;
     }
@@ -115,12 +116,14 @@ struct RoleMetadataSessionState final : public ClientContextState {
     }
   }
 
-  void TransactionRollback(MetaTransaction& /*unused*/, ClientContext& /*unused*/) override {
+  void TransactionRollback([[maybe_unused]] MetaTransaction& transaction,
+                           [[maybe_unused]] ClientContext& context) override {
     RollbackQuietly();
   }
 
-  void TransactionRollback(MetaTransaction& /*unused*/, ClientContext& /*unused*/,
-                           optional_ptr<ErrorData> /*unused*/) override {
+  void TransactionRollback([[maybe_unused]] MetaTransaction& transaction,
+                           [[maybe_unused]] ClientContext& context,
+                           [[maybe_unused]] optional_ptr<ErrorData> error) override {
     RollbackQuietly();
   }
 

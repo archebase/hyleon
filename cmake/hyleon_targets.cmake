@@ -1,6 +1,3 @@
-# Targets are the single entry point for build, check, test, package and publish.
-# CI calls cmake --build ... --target <name> or ctest; it does not call the underlying tools.
-
 add_custom_target(hyleon_build_server DEPENDS hyleon_server)
 add_custom_target(hyleon_build_tests DEPENDS hyleon_tests)
 if(TARGET hyleon)
@@ -52,4 +49,3 @@ add_custom_target(
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   COMMENT "Checking include hygiene with the clang-tidy include cleaner"
   USES_TERMINAL)
-

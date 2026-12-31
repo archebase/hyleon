@@ -94,4 +94,4 @@ private:
   unordered_map<string, LanceTableEntry*> snapshot_name_entries;
 };
 
-}  // namespace hyleon::storage
+}

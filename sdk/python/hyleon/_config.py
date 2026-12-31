@@ -16,7 +16,7 @@ from ._errors import ConfigurationError
 
 try:
     import tomllib
-except ImportError:  # Python 3.9 and 3.10
+except ImportError:
     try:
         import tomli as tomllib
     except ImportError:  # pragma: no cover - requires a broken install

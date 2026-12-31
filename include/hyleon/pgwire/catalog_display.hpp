@@ -114,15 +114,14 @@ public:
 
   virtual std::vector<RelationDisplay> ListRelations(duckdb::ClientContext& context) = 0;
 
-  virtual std::vector<RoleDisplay> ListRoles(duckdb::ClientContext& /*unused*/) {
+  virtual std::vector<RoleDisplay> ListRoles(duckdb::ClientContext&) {
     return {};
   }
-  virtual std::vector<RoleMemberDisplay> ListRoleMembers(duckdb::ClientContext& /*unused*/) {
+  virtual std::vector<RoleMemberDisplay> ListRoleMembers(duckdb::ClientContext&) {
     return {};
   }
-  virtual std::vector<PrivilegeDisplay> ListObjectPrivileges(duckdb::ClientContext& /*unused*/,
-                                                             const std::string& /*unused*/,
-                                                             int64_t /*unused*/) {
+  virtual std::vector<PrivilegeDisplay> ListObjectPrivileges(duckdb::ClientContext&,
+                                                             const std::string&, int64_t) {
     return {};
   }
 

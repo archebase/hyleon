@@ -492,7 +492,7 @@ arena_ptr<TransformResultValue> FinalizeHyleonAlterTableSetOptions(
   throw ParserException("ALTER TABLE SET (...) is not supported");
 }
 
-}  // namespace hyleon::storage
+}
 
 namespace hyleon::sql {
 
@@ -577,4 +577,4 @@ vector<GrammarChange> HyleonCatalogGrammarChanges() {
   return changes;
 }
 
-}  // namespace hyleon::common
+}
