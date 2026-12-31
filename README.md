@@ -43,7 +43,7 @@ serverless computations; enabling it currently reports an unsupported error.
 
 ## Quick start
 
-Prerequisites: CMake 3.28+, Ninja, a C++20 compiler, Rust, Python 3.11+, and PostgreSQL 16 client tools. See [CONTRIBUTING.md](.github/CONTRIBUTING.md) for the Linux development environment and verification workflow, or [CONTRIBUTING_MACOS.md](docs/CONTRIBUTING_MACOS.md) for macOS.
+Prerequisites: CMake 3.28+, Ninja, a C++20 compiler, Rust, Python 3.11+, and PostgreSQL 16 client tools. See [CONTRIBUTING.md](.github/CONTRIBUTING.md) for the Linux development environment and verification workflow, or [CONTRIBUTING_MACOS.md](.github/CONTRIBUTING_MACOS.md) for macOS.
 
 ```bash
 git clone --recurse-submodules https://github.com/archebase/hyleon.git
@@ -76,7 +76,7 @@ SELECT vehicle, speed FROM telemetry ORDER BY speed DESC;
 - [Python SDK](sdk/python/README.md) — package overview and principles; usage lives in the reference manual.
 - [Glossary](docs/GLOSSARY.md) — repository terminology.
 - [CI principles and pipeline constraints](docs/CI.md) — verification and pipeline policy.
-- [macOS development](docs/CONTRIBUTING_MACOS.md) — host setup, build, run and verification on macOS.
+- [macOS development](.github/CONTRIBUTING_MACOS.md) — host setup, build, run and verification on macOS.
 
 ## Contributing
 

@@ -19,4 +19,4 @@ Correct client behavior, not internal protocol frames, is the compatibility requ
 
 ## Platform-specific output
 
-On macOS, `/tmp` and `/etc` resolve to `/private/tmp` and `/private/etc`. Cases that print resolved storage paths keep a Darwin transcript under `expected-darwin/expected/`; `scripts/run_integration.sh` uses it only when both `/private` resolutions are present and falls back to `expected/` otherwise. Build `pg_regress` and set `HYLEON_PG_REGRESS` as described in [CONTRIBUTING_MACOS.md](../docs/CONTRIBUTING_MACOS.md).
+On macOS, `/tmp` and `/etc` resolve to `/private/tmp` and `/private/etc`. Cases that print resolved storage paths keep a Darwin transcript under `expected-darwin/expected/`; `scripts/run_integration.sh` uses it only when both `/private` resolutions are present and falls back to `expected/` otherwise. Build `pg_regress` and set `HYLEON_PG_REGRESS` as described in [CONTRIBUTING_MACOS.md](../.github/CONTRIBUTING_MACOS.md).

@@ -1,6 +1,6 @@
 # Contributing on macOS
 
-Hyleon builds and runs on Apple Silicon macOS; the same `macos` preset is available on Intel, but local macOS is not covered by CI. This guide covers the macOS host path; shared conventions and CI policy live in [CONTRIBUTING.md](../.github/CONTRIBUTING.md) and [CI.md](CI.md).
+Hyleon builds and runs on Apple Silicon macOS; the same `macos` preset is available on Intel, but local macOS is not covered by CI. This guide covers the macOS host path; shared conventions and CI policy live in [CONTRIBUTING.md](CONTRIBUTING.md) and [CI.md](../docs/CI.md).
 
 ## Overview
 
@@ -180,4 +180,4 @@ If downloads are slow, configure mirrors before the first configure or tool inst
 - vcpkg: if a port stalls, the configure log names the URL. Fetch that archive, verify the SHA512 in the port, place it in `vendor/vcpkg/downloads/` under the expected filename and rerun configure; vcpkg resumes from the cache. Keep the manifest and port versions authoritative.
 - cppcheck: fetch the 2.13.0 archive through a GitHub mirror, or run the cppcheck gate in the Linux dev image.
 
-Before opening a pull request, run the tests and check targets relevant to your change and record the commands and results in the PR. Follow [CONTRIBUTING.md](../.github/CONTRIBUTING.md#conventions) for commit and review conventions.
+Before opening a pull request, run the tests and check targets relevant to your change and record the commands and results in the PR. Follow [CONTRIBUTING.md](CONTRIBUTING.md#conventions) for commit and review conventions.

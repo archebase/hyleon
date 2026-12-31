@@ -13,7 +13,7 @@ docker run --rm -it -v "$PWD:/work" -w /work \
   ghcr.io/archebase/hyleon-dev:YYYYMMDD-<short-image-hash> bash
 ```
 
-Build, test and verification commands follow the GitHub workflows in [.github/workflows/](../.github/workflows): use [pr-check.yml](../.github/workflows/pr-check.yml) for pull request checks and [full-check.yml](../.github/workflows/full-check.yml) with [reusable-postgres-test.yml](../.github/workflows/reusable-postgres-test.yml) for the full local checks. For the local server quick start, see [README.md](../README.md#quick-start). Keep platform-specific setup in separate documents; macOS setup is in [CONTRIBUTING_MACOS.md](../docs/CONTRIBUTING_MACOS.md).
+Build, test and verification commands follow the GitHub workflows in [.github/workflows/](../.github/workflows): use [pr-check.yml](../.github/workflows/pr-check.yml) for pull request checks and [full-check.yml](../.github/workflows/full-check.yml) with [reusable-postgres-test.yml](../.github/workflows/reusable-postgres-test.yml) for the full local checks. For the local server quick start, see [README.md](../README.md#quick-start). Keep platform-specific setup in separate documents; macOS setup is in [CONTRIBUTING_MACOS.md](CONTRIBUTING_MACOS.md).
 
 ## Conventions
 
