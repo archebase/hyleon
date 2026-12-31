@@ -1,11 +1,15 @@
 #include "hyleon/server/task_store.hpp"
 
+#include <libpq-fe.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "catch.hpp"
@@ -47,6 +51,102 @@ const ServerlessTaskRecord* FindTask(const std::vector<ServerlessTaskRecord>& ta
   return found == tasks.end() ? nullptr : &*found;
 }
 
+std::string QuoteConninfoValue(std::string_view value) {
+  std::string quoted = "'";
+  for (const char character : value) {
+    if (character == '\'' || character == '\\') {
+      quoted.push_back('\\');
+    }
+    quoted.push_back(character);
+  }
+  quoted.push_back('\'');
+  return quoted;
+}
+
+std::string WithSearchPath(const std::string& dsn, const std::string& schema) {
+  char* error = nullptr;
+  PQconninfoOption* parsed = PQconninfoParse(dsn.c_str(), &error);
+  if (parsed == nullptr) {
+    const std::string message = error != nullptr ? error : "unknown error";
+    if (error != nullptr) {
+      PQfreemem(error);
+    }
+    throw std::runtime_error("cannot parse the PostgreSQL test DSN: " + message);
+  }
+  std::string rewritten;
+  std::string existing_options;
+  for (PQconninfoOption* option = parsed; option->keyword != nullptr; ++option) {
+    if (option->val == nullptr) {
+      continue;
+    }
+    if (std::strcmp(option->keyword, "options") == 0) {
+      existing_options = option->val;
+      continue;
+    }
+    rewritten += option->keyword;
+    rewritten += '=';
+    rewritten += QuoteConninfoValue(option->val);
+    rewritten += ' ';
+  }
+  PQconninfoFree(parsed);
+  if (!existing_options.empty()) {
+    existing_options += ' ';
+  }
+  existing_options += "-c search_path=" + schema;
+  rewritten += "options=";
+  rewritten += QuoteConninfoValue(existing_options);
+  return rewritten;
+}
+
+class TaskStoreSchema {
+public:
+  TaskStoreSchema(const std::string& dsn, std::string schema)
+      : dsn_(dsn), schema_(std::move(schema)), task_dsn_(WithSearchPath(dsn_, schema_)) {
+    Execute("CREATE SCHEMA " + schema_);
+  }
+
+  ~TaskStoreSchema() {
+    try {
+      Execute("DROP SCHEMA " + schema_ + " CASCADE");
+    } catch (...) {
+    }
+  }
+
+  TaskStoreSchema(const TaskStoreSchema&) = delete;
+  TaskStoreSchema& operator=(const TaskStoreSchema&) = delete;
+
+  [[nodiscard]] const std::string& Dsn() const {
+    return task_dsn_;
+  }
+
+private:
+  void Execute(const std::string& sql) const {
+    PGconn* connection = PQconnectdb(dsn_.c_str());
+    if (connection == nullptr || PQstatus(connection) != CONNECTION_OK) {
+      const std::string message =
+          connection != nullptr ? PQerrorMessage(connection) : "PQconnectdb returned null";
+      if (connection != nullptr) {
+        PQfinish(connection);
+      }
+      throw std::runtime_error("cannot connect to the PostgreSQL test database: " + message);
+    }
+    PGresult* result = PQexec(connection, sql.c_str());
+    const bool ok = result != nullptr && PQresultStatus(result) == PGRES_COMMAND_OK;
+    const std::string message = ok ? std::string() : std::string(PQerrorMessage(connection));
+    if (result != nullptr) {
+      PQclear(result);
+    }
+    PQfinish(connection);
+    if (!ok) {
+      throw std::runtime_error("cannot prepare the task store test schema: " + message);
+    }
+  }
+
+  std::string dsn_;
+  std::string schema_;
+  std::string task_dsn_;
+};
+
 }
 
 TEST_CASE("the PostgreSQL task store keeps task state across its lifecycle", "[task_store]") {
@@ -58,10 +158,11 @@ TEST_CASE("the PostgreSQL task store keeps task state across its lifecycle", "[t
     WARN("set metadata.dsn in test-config.toml to exercise the postgres task store");
     return;
   }
-  ServerlessTaskStore store(*dsn);
-  store.Initialize();
   const std::string suffix =
       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  TaskStoreSchema schema(*dsn, "task_store_test_" + suffix);
+  ServerlessTaskStore store(schema.Dsn());
+  store.Initialize();
   ServerlessTaskRecord task;
   task.task_id = "task-store-" + suffix;
   task.task_type = "echo";
