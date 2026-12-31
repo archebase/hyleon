@@ -21,6 +21,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <exception>
 #include <filesystem>
@@ -49,10 +50,6 @@
 #include <unistd.h>
 #include "catch.hpp"
 
-#endif
-
-#if defined(__APPLE__)
-extern char** environ;
 #endif
 
 namespace {
@@ -85,21 +82,14 @@ using hyleon::metadata::TableInfo;
 using hyleon::metadata::TableUpdateResult;
 using hyleon::metadata::WriteResult;
 
-std::optional<std::string> EnvironmentValue(std::string_view name) {
-  for (char** entry = ::environ; entry != nullptr && *entry != nullptr; ++entry) {
-    const std::string_view assignment(*entry);
-    if (assignment.size() > name.size() && assignment.substr(0, name.size()) == name &&
-        assignment[name.size()] == '=') {
-      return std::string(assignment.substr(name.size() + 1));
-    }
-  }
-  return std::nullopt;
+const char* TestEnvironment(const char* name) {
+  return std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
 }
 
 std::filesystem::path ScratchDirectory() {
-  const auto directory = EnvironmentValue("HYLEON_METADATA_TEST_SCRATCH_DIR");
-  if (directory && !directory->empty()) {
-    const std::filesystem::path scratch(*directory);
+  const char* const directory = TestEnvironment("HYLEON_METADATA_TEST_SCRATCH_DIR");
+  if (directory != nullptr && *directory != '\0') {
+    const std::filesystem::path scratch(directory);
     std::error_code error;
     std::filesystem::create_directories(scratch, error);
     return scratch;
@@ -116,9 +106,9 @@ std::optional<std::string> MetadataTestDsn() {
   if (dsn && !dsn->empty()) {
     return dsn;
   }
-  const auto environment = EnvironmentValue("HYLEON_METADATA_TEST_DSN");
-  if (environment && !environment->empty()) {
-    return *environment;
+  const char* const environment = TestEnvironment("HYLEON_METADATA_TEST_DSN");
+  if (environment != nullptr && *environment != '\0') {
+    return std::string(environment);
   }
   return dsn;
 }
@@ -127,8 +117,8 @@ bool MetadataTestRequiresPostgres() {
   if (const auto required = hyleon::testing::TestConfigBool("metadata", "require_postgres")) {
     return *required;
   }
-  const auto environment = EnvironmentValue("HYLEON_METADATA_TEST_REQUIRE_POSTGRES");
-  return environment && *environment == "1";
+  const char* const environment = TestEnvironment("HYLEON_METADATA_TEST_REQUIRE_POSTGRES");
+  return environment != nullptr && std::string_view(environment) == "1";
 }
 
 IndexInfo IndexOn(int64_t table_id, const std::string& name, const std::string& index_type) {

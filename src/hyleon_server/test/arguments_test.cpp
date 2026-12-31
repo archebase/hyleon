@@ -1,6 +1,10 @@
 #include "hyleon_server/arguments.hpp"
 
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#else
 #include <unistd.h>
+#endif
 #include <array>
 #include <sstream>
 #include <string>
@@ -8,11 +12,15 @@
 
 #include "catch.hpp"
 
-#if defined(__APPLE__)
-extern char** environ;
-#endif
-
 namespace {
+
+char**& MutableEnvironment() {
+#if defined(__APPLE__)
+  return *_NSGetEnviron();
+#else
+  return ::environ;
+#endif
+}
 
 bool Parse(const std::vector<std::string>& raw, hyleon::Arguments& arguments,
            hyleon::ArgumentAction& action, std::string& out, std::string& err) {
@@ -80,14 +88,14 @@ TEST_CASE("the role option rejects unknown and missing roles", "[server_argument
 TEST_CASE("the server ignores environment configuration", "[server_arguments]") {
   std::string configuration_entry = "HYLEON_SERVER_CONFIG=/tmp/from-env.toml";
   std::array<char*, 2> override_environment{configuration_entry.data(), nullptr};
-  char** const previous_environment = ::environ;
-  ::environ = override_environment.data();
+  char** const previous_environment = MutableEnvironment();
+  MutableEnvironment() = override_environment.data();
   hyleon::Arguments arguments;
   hyleon::ArgumentAction action = hyleon::ArgumentAction::kExitUsage;
   std::string out;
   std::string err;
   const bool parsed = Parse({"hyleon-server"}, arguments, action, out, err);
-  ::environ = previous_environment;
+  MutableEnvironment() = previous_environment;
   REQUIRE(parsed);
   REQUIRE((arguments.config_path == "hyleon.toml"));
 }
