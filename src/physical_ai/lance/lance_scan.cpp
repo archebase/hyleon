@@ -528,7 +528,7 @@ struct LanceExecBindData : public TableFunctionData {
   vector<LogicalType> types;
   vector<string> pushed_predicates;
 
-  bool SupportStatementCache() const override {
+  [[nodiscard]] bool SupportStatementCache() const override {
     return false;
   }
 };

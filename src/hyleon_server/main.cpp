@@ -140,28 +140,42 @@ int RunWorker(hyleon::ServerConfig& config) {
 }
 
 int main(int argc, char** argv) {
-  hyleon::Arguments arguments;
-  const hyleon::ArgumentAction action =
-      hyleon::ParseArguments(argc, argv, arguments, HYLEON_SERVER_VERSION, std::cout, std::cerr);
-  if (action == hyleon::ArgumentAction::kExitOk) {
-    return 0;
-  }
-  if (action == hyleon::ArgumentAction::kExitUsage) {
-    return 2;
-  }
-  hyleon::ServerConfig config;
   try {
-    config = hyleon::LoadConfigFile(arguments.config_path);
+    hyleon::Arguments arguments;
+    const hyleon::ArgumentAction action =
+        hyleon::ParseArguments(argc, argv, arguments, HYLEON_SERVER_VERSION, std::cout, std::cerr);
+    if (action == hyleon::ArgumentAction::kExitOk) {
+      return 0;
+    }
+    if (action == hyleon::ArgumentAction::kExitUsage) {
+      return 2;
+    }
+    hyleon::ServerConfig config;
+    try {
+      config = hyleon::LoadConfigFile(arguments.config_path);
+    } catch (...) {
+      ReportStartupFailure("could not load the configuration");
+      return 2;
+    }
+    if (arguments.print_config) {
+      std::cout << hyleon::RenderConfig(config);
+      return 0;
+    }
+    if (arguments.role == hyleon::ServerRole::Worker) {
+      return RunWorker(config);
+    }
+    return RunCoordinator(config);
+  } catch (const std::exception& error) {
+    try {
+      hyleon::pgwire::LogServerDiagnostic(error.what());
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+    return 1;
   } catch (...) {
-    ReportStartupFailure("could not load the configuration");
-    return 2;
+    try {
+      hyleon::pgwire::LogServerDiagnostic("the server failed with an unknown exception");
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+    return 1;
   }
-  if (arguments.print_config) {
-    std::cout << hyleon::RenderConfig(config);
-    return 0;
-  }
-  if (arguments.role == hyleon::ServerRole::Worker) {
-    return RunWorker(config);
-  }
-  return RunCoordinator(config);
 }

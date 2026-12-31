@@ -43,6 +43,12 @@ set(HYLEON_DUCKDB_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/vendor/duckdb/src/include")
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  # A fully static DuckDB/Lance server exceeds the compact-unwind and repeated-library limits that
+  # Apple ld warns about. Both warnings are expected for this link shape and do not affect output.
+  add_link_options("-Wl,-no_warn_duplicate_libraries" "-Wl,-no_warn_eh_frame_too_large")
+endif()
+
 set(HYLEON_LINKER "" CACHE STRING "Linker driver to use (lld, gold, bfd); empty picks gold if it exists")
 if(HYLEON_LINKER)
   add_link_options("-fuse-ld=${HYLEON_LINKER}")

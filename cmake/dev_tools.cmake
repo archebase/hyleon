@@ -144,7 +144,8 @@ hyleon_record_targets(HYLEON_CHECK_TARGETS hyleon_check_tidy_options)
 
 add_custom_target(
   hyleon_check_cppcheck
-  COMMAND "${CMAKE_SOURCE_DIR}/scripts/check.sh" cppcheck
+  COMMAND "${CMAKE_COMMAND}" -E env "HYLEON_BUILD_PRESET=${HYLEON_BUILD_PRESET}"
+          "${CMAKE_SOURCE_DIR}/scripts/check.sh" cppcheck
   COMMENT "Running incremental cppcheck"
   VERBATIM)
 hyleon_record_targets(HYLEON_CHECK_TARGETS hyleon_check_cppcheck)

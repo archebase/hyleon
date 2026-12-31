@@ -25,7 +25,6 @@
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
-#include "exception_classify.hpp"
 #include "export_query.hpp"
 #include "export_vectors.hpp"
 #include "io_transfer.hpp"
@@ -74,8 +73,7 @@ const ExportTypeEntry* FindExportType(LogicalTypeId id) {
 ExportRowBuffer::~ExportRowBuffer() {
   try {
     Finish();
-  } catch (...) {
-    HyleonDescribeCaughtException("the export row buffer could not be finished");
+  } catch (...) {  // NOLINT(bugprone-empty-catch)
   }
 }
 

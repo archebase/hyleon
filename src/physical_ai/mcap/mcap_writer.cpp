@@ -511,12 +511,16 @@ void McapStreamWriter::ReplayChannel(const std::string& payload, bool in_summary
 
 void McapStreamWriter::ReplayAttachment(const std::string& payload, uint64_t record_offset) {
   attachment_index_payloads_.push_back(AttachmentIndexPayload(
-      record_offset, static_cast<uint64_t>(kMcapRecordPrefixBytes + payload.size()), payload));
+      record_offset,
+      static_cast<uint64_t>(kMcapRecordPrefixBytes) + static_cast<uint64_t>(payload.size()),
+      payload));
 }
 
 void McapStreamWriter::ReplayMetadata(const std::string& payload, uint64_t record_offset) {
   metadata_index_payloads_.push_back(MetadataIndexPayload(
-      record_offset, static_cast<uint64_t>(kMcapRecordPrefixBytes + payload.size()), payload));
+      record_offset,
+      static_cast<uint64_t>(kMcapRecordPrefixBytes) + static_cast<uint64_t>(payload.size()),
+      payload));
 }
 
 void McapStreamWriter::ReplayChunkIndex(const std::string& payload) {

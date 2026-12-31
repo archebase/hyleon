@@ -881,7 +881,8 @@ std::vector<hyleon::pgwire::FieldDescription> FieldDescriptions(size_t count) {
 }
 
 std::vector<uint32_t> ParameterOids(size_t count) {
-  return std::vector<uint32_t>(count, 25);
+  std::vector<uint32_t> oids(count, 25);
+  return oids;
 }
 
 void VerifyWireLengthCeiling(const char* what) {

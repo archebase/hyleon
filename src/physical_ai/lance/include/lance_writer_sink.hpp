@@ -85,7 +85,8 @@ public:
       const std::span<ArrowArray*> arrow_children(array.get()->children, column_types.size());
       for (idx_t column = 0; column < column_types.size(); column++) {
         auto* child = schema_children[column];
-        if (child == nullptr || (static_cast<uint64_t>(child->flags) & ARROW_FLAG_NULLABLE) != 0) {
+        if (child == nullptr || (static_cast<uint64_t>(child->flags) &
+                                 static_cast<uint64_t>(ARROW_FLAG_NULLABLE)) != 0) {
           continue;
         }
         auto* arrow_child = arrow_children[column];

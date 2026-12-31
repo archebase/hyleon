@@ -27,19 +27,74 @@ struct GateEntry {
   std::shared_ptr<AIProviderGate> gate;
 };
 
-struct FastEntry {
-  std::atomic<std::shared_ptr<GateEntry>> entry{nullptr};
+// libc++ does not provide the C++20 atomic<shared_ptr> specialization yet, so
+// keep the same interface with a mutex-protected shared_ptr where the
+// specialization is missing.
+class FastEntry {
+public:
+  [[nodiscard]] std::shared_ptr<GateEntry> Load() const {
+#if defined(__cpp_lib_atomic_shared_ptr)
+    return entry_.load(std::memory_order_acquire);
+#else
+    std::lock_guard<std::mutex> const guard(lock_);
+    return entry_;
+#endif
+  }
+
+  void Store(std::shared_ptr<GateEntry> entry) {
+#if defined(__cpp_lib_atomic_shared_ptr)
+    entry_.store(std::move(entry), std::memory_order_release);
+#else
+    std::lock_guard<std::mutex> const guard(lock_);
+    entry_ = std::move(entry);
+#endif
+  }
+
+private:
+#if defined(__cpp_lib_atomic_shared_ptr)
+  std::atomic<std::shared_ptr<GateEntry>> entry_{nullptr};
+#else
+  mutable std::mutex lock_;
+  std::shared_ptr<GateEntry> entry_;
+#endif
 };
 
 struct GateRegistryState {
   std::mutex lock;
   std::array<std::shared_ptr<GateEntry>, MAX_GATE_REGISTRY_SIZE> entries;
   std::array<FastEntry, GATE_FAST_SLOTS> fast{};
+#if !defined(__cpp_lib_atomic_shared_ptr)
+  std::atomic<uint64_t> epoch{0};
+#endif
 };
 
 GateRegistryState& GateRegistry() {
   static GateRegistryState state;
   return state;
+}
+
+#if !defined(__cpp_lib_atomic_shared_ptr)
+struct GateThreadCache {
+  uint64_t epoch = 0;
+  std::array<std::shared_ptr<GateEntry>, GATE_FAST_SLOTS> entries{};
+};
+
+GateThreadCache& CurrentGateThreadCache() {
+  thread_local GateThreadCache cache;
+  return cache;
+}
+#endif
+
+void PublishFastEntry(GateRegistryState& state, idx_t slot,
+                      const std::shared_ptr<GateEntry>& entry) {
+  state.fast.at(slot).Store(entry);
+#if !defined(__cpp_lib_atomic_shared_ptr)
+  const uint64_t epoch = state.epoch.fetch_add(1, std::memory_order_release) + 1;
+  auto& cache = CurrentGateThreadCache();
+  cache.entries.fill(nullptr);
+  cache.epoch = epoch;
+  cache.entries.at(slot) = entry;
+#endif
 }
 
 idx_t FastSlotOf(const string& provider) {
@@ -56,14 +111,29 @@ idx_t FastSlotOf(const string& provider) {
 std::shared_ptr<AIProviderGate> AIProviderGate::For(const string& provider) {
   auto& state = GateRegistry();
   const auto slot = FastSlotOf(provider);
-  const auto published = state.fast.at(slot).entry.load(std::memory_order_acquire);
+#if !defined(__cpp_lib_atomic_shared_ptr)
+  auto& cache = CurrentGateThreadCache();
+  const uint64_t epoch = state.epoch.load(std::memory_order_acquire);
+  if (cache.epoch != epoch) {
+    cache.entries.fill(nullptr);
+    cache.epoch = epoch;
+  }
+  const auto cached = cache.entries.at(slot);
+  if (cached != nullptr && cached->provider == provider) {
+    return cached->gate;
+  }
+#endif
+  const auto published = state.fast.at(slot).Load();
   if (published != nullptr && published->provider == provider) {
+#if !defined(__cpp_lib_atomic_shared_ptr)
+    cache.entries.at(slot) = published;
+#endif
     return published->gate;
   }
   std::lock_guard<std::mutex> const guard(state.lock);
   for (const auto& entry : state.entries) {
     if (entry && entry->provider == provider) {
-      state.fast.at(slot).entry.store(entry, std::memory_order_release);
+      PublishFastEntry(state, slot, entry);
       return entry->gate;
     }
   }
@@ -82,7 +152,7 @@ std::shared_ptr<AIProviderGate> AIProviderGate::For(const string& provider) {
     return fresh;
   }
   *target = std::make_shared<GateEntry>(GateEntry{provider, fresh});
-  state.fast.at(slot).entry.store(*target, std::memory_order_release);
+  PublishFastEntry(state, slot, *target);
   return fresh;
 }
 

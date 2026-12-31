@@ -28,7 +28,8 @@ hyleon_test_target(hyleon_test_deploy deploy)
 
 add_custom_target(
   hyleon_check_tidy_diff
-  COMMAND "${CMAKE_SOURCE_DIR}/scripts/check.sh" tidy --configure-build
+  COMMAND "${CMAKE_COMMAND}" -E env "HYLEON_BUILD_PRESET=${HYLEON_BUILD_PRESET}"
+          "${CMAKE_SOURCE_DIR}/scripts/check.sh" tidy --configure-build
   COMMENT "Running clang-tidy over the changed translation units"
   USES_TERMINAL)
 
@@ -46,7 +47,8 @@ add_custom_target(
 
 add_custom_target(
   hyleon_check_include_cleaner
-  COMMAND "${CMAKE_SOURCE_DIR}/scripts/check.sh" include-cleaner --configure-build
+  COMMAND "${CMAKE_COMMAND}" -E env "HYLEON_BUILD_PRESET=${HYLEON_BUILD_PRESET}"
+          "${CMAKE_SOURCE_DIR}/scripts/check.sh" include-cleaner --configure-build
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   COMMENT "Checking include hygiene with the clang-tidy include cleaner"
   USES_TERMINAL)

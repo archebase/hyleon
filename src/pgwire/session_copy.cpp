@@ -2,6 +2,7 @@
 #include "pgwire/session.hpp"
 #include "statement_text.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <duckdb/common/enums/statement_type.hpp>
 #include <duckdb/common/typedefs.hpp>
@@ -139,16 +140,22 @@ Session::CopyOutcome Session::CopyInFromFile(const CopyRequest& statement,
   std::string chunk(static_cast<size_t>(64) * 1024, '\0');
   CopyError message;
   for (;;) {
+    errno = 0;
     file.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
     const std::streamsize read = file.gcount();
+    const int read_error = errno;
+    const auto requested = static_cast<std::streamsize>(chunk.size());
+    // libc++ reports a directory read as EOF plus failbit, not badbit. errno is
+    // the only portable way to tell that read failure apart from a real end of
+    // file.
+    if (file.bad() || (file.fail() && !file.eof()) || (read < requested && read_error != 0)) {
+      ReportError(sqlstate::IO_ERROR,
+                  "could not read the COPY data from \"" + statement.path + "\"", sink);
+      return CopyOutcome::kFailed;
+    }
     if (read > 0 &&
         !writer->Write(std::string_view(chunk.data(), static_cast<size_t>(read)), message)) {
       ReportError(CopyErrorSqlState(message), message.message, sink);
-      return CopyOutcome::kFailed;
-    }
-    if (file.bad() || (file.fail() && !file.eof())) {
-      ReportError(sqlstate::IO_ERROR,
-                  "could not read the COPY data from \"" + statement.path + "\"", sink);
       return CopyOutcome::kFailed;
     }
     if (file.eof()) {

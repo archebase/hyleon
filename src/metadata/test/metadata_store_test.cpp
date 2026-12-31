@@ -34,6 +34,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -80,12 +81,50 @@ using hyleon::metadata::TableInfo;
 using hyleon::metadata::TableUpdateResult;
 using hyleon::metadata::WriteResult;
 
+std::optional<std::string> EnvironmentValue(std::string_view name) {
+  for (char** entry = ::environ; entry != nullptr && *entry != nullptr; ++entry) {
+    const std::string_view assignment(*entry);
+    if (assignment.size() > name.size() && assignment.substr(0, name.size()) == name &&
+        assignment[name.size()] == '=') {
+      return std::string(assignment.substr(name.size() + 1));
+    }
+  }
+  return std::nullopt;
+}
+
 std::filesystem::path ScratchDirectory() {
+  const auto directory = EnvironmentValue("HYLEON_METADATA_TEST_SCRATCH_DIR");
+  if (directory && !directory->empty()) {
+    const std::filesystem::path scratch(*directory);
+    std::error_code error;
+    std::filesystem::create_directories(scratch, error);
+    return scratch;
+  }
   return std::filesystem::temp_directory_path();
 }
 
 std::filesystem::path ScratchPath(const std::string& name) {
   return ScratchDirectory() / name;
+}
+
+std::optional<std::string> MetadataTestDsn() {
+  auto dsn = hyleon::testing::TestConfigString("metadata", "dsn");
+  if (dsn && !dsn->empty()) {
+    return dsn;
+  }
+  const auto environment = EnvironmentValue("HYLEON_METADATA_TEST_DSN");
+  if (environment && !environment->empty()) {
+    return *environment;
+  }
+  return dsn;
+}
+
+bool MetadataTestRequiresPostgres() {
+  if (const auto required = hyleon::testing::TestConfigBool("metadata", "require_postgres")) {
+    return *required;
+  }
+  const auto environment = EnvironmentValue("HYLEON_METADATA_TEST_REQUIRE_POSTGRES");
+  return environment && *environment == "1";
 }
 
 IndexInfo IndexOn(int64_t table_id, const std::string& name, const std::string& index_type) {
@@ -4811,9 +4850,8 @@ TEST_CASE("an interrupted cascade is completed by the next drop", "[metadata_sto
 }
 
 TEST_CASE("the contract holds on the postgres backend", "[metadata_store]") {
-  const std::optional<std::string> dsn = hyleon::testing::TestConfigString("metadata", "dsn");
-  const bool postgres_required =
-      hyleon::testing::TestConfigBool("metadata", "require_postgres").value_or(false);
+  const std::optional<std::string> dsn = MetadataTestDsn();
+  const bool postgres_required = MetadataTestRequiresPostgres();
   if (!dsn.has_value() || dsn->empty()) {
     if (postgres_required) {
       FAIL(
@@ -4841,7 +4879,7 @@ TEST_CASE("the batch listing answers a whole catalog in one round trip", "[metad
 }
 
 TEST_CASE("both backends read the same rows", "[metadata_store]") {
-  const std::optional<std::string> dsn = hyleon::testing::TestConfigString("metadata", "dsn");
+  const std::optional<std::string> dsn = MetadataTestDsn();
   if (!dsn.has_value() || dsn->empty()) {
     WARN("set metadata.dsn in test-config.toml to exercise the postgres backend");
     return;

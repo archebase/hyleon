@@ -28,7 +28,7 @@ namespace duckdb::physical_ai {
 namespace {
 
 struct RecordsBindData : TableFunctionData {
-  bool SupportStatementCache() const override {
+  [[nodiscard]] bool SupportStatementCache() const override {
     return false;
   }
 

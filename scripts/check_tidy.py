@@ -321,6 +321,11 @@ def resolve_jobs(requested: int) -> int:
 
 
 def trim(paths: list[Path]) -> int:
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        print(
+            "tidy_memory.py: page-cache trimming is not available on this platform", file=sys.stderr
+        )
+        return 0
     advised = 0
     freed = 0
     for root in paths:

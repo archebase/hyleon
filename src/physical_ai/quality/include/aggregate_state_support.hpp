@@ -2,6 +2,7 @@
 
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstring>
 #include <initializer_list>
 #include <span>
@@ -19,7 +20,7 @@ namespace duckdb {
 
 using physical_ai::AggregateField;
 
-template <idx_t FIELD_COUNT>
+template <size_t FIELD_COUNT>
 LogicalType AggregateStructType(const std::array<AggregateField, FIELD_COUNT>& fields) {
   child_list_t<LogicalType> children;
   children.reserve(FIELD_COUNT);
@@ -30,7 +31,7 @@ LogicalType AggregateStructType(const std::array<AggregateField, FIELD_COUNT>& f
   return LogicalType::STRUCT(std::move(children));
 }
 
-template <idx_t FIELD_COUNT>
+template <size_t FIELD_COUNT>
 Value AggregateStructValue(const std::array<AggregateField, FIELD_COUNT>& fields,
                            std::initializer_list<Value> values) {
   if (values.size() != FIELD_COUNT) {

@@ -2,6 +2,14 @@
 
 hyleon_vendor_reference_root="${HYLEON_SUBMODULE_REFERENCE_ROOT:-/opt/vendor}"
 
+hyleon_build_preset() {
+  printf '%s\n' "${HYLEON_BUILD_PRESET:-release}"
+}
+
+hyleon_build_dir() {
+  printf '%s\n' "build/$(hyleon_build_preset)"
+}
+
 rust_pinned_channel() {
   local repo_root="${1:-}"
   local toolchain_file="$repo_root/src/physical_ai/lance/rust-toolchain.toml"
