@@ -1,16 +1,16 @@
-# 手册内容
+# Manual content
 
-Hyleon 产品参考手册的正文，面向使用 Hyleon 的工程师，结构参照 PostgreSQL 手册。
+The body of the Hyleon product reference manual, written for engineers using Hyleon and structured after the PostgreSQL manual.
 
-## 为什么
+## Why
 
-读者按页面查一条语句或一个操作。内容要讲清实际行为，也要让中文和英文读者看到同样的信息。
+Readers look up a statement or an operation by page. Content must explain actual behavior and give Chinese and English readers the same information.
 
-## 原则
+## Principles
 
-- 公开页面只描述 Hyleon 的产品行为，不写内部实现、底层引擎名称或来源标记。
-- 中文和英文独立编写，页面路径与文件名一一对应。
-- 一条语句或一个主题一页，结构统一：语法 → 参数 → 描述 → 常见场景 → 限制 → 相关。
-- 示例覆盖正常路径、参数组合和错误分支，结果以实际执行为准。
-- 示例使用统一的 `analytics` 数据集命名，错误示例标明 `SQLSTATE`。
-- 导航、来源信息和人工注解放在 `_meta/`，生成内容放在 `_generated/`，两者随正文一起提交。
+- Public pages describe Hyleon product behavior only and never mention internal implementation, underlying engine names or provenance.
+- Chinese and English pages are written independently, with page paths and file names matching one to one.
+- One statement or topic per page, with a consistent structure: syntax, parameters, description, common scenarios, limitations, related pages.
+- Examples cover normal paths, parameter combinations and error branches, and results reflect actual execution.
+- Examples use the unified `analytics` dataset naming, and error examples state the `SQLSTATE`.
+- Navigation, provenance and human annotations live in `_meta/`, generated content in `_generated/`, and both are committed with the pages.
