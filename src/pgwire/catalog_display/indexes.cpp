@@ -1,4 +1,4 @@
-#include "hyleon/common/detail/internal_names.hpp"
+#include "common/detail/internal_names.hpp"
 #include "hyleon/pgwire/catalog_display.hpp"
 
 #include <algorithm>
@@ -30,13 +30,9 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "../detail/catalog_display_internal.hpp"
-#include "hyleon/pgwire/catalog_internal.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
-namespace detail {
 
 bool Probe(duckdb::Connection& connection, const std::string& sql) {
   auto result = connection.Query(sql);
@@ -177,8 +173,6 @@ duckdb::ScalarFunction MakeRelationHasIndexFunction() {
           result.SetValue(row, duckdb::Value::BOOLEAN(found));
         });
       });
-}
-
 }
 
 bool InstallCatalogDisplayIndexViews(duckdb::Connection& connection, std::string& error) {

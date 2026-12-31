@@ -7,8 +7,15 @@ class LogicalOperator;
 }
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::Expression;
+using duckdb::ExpressionType;
+using duckdb::LogicalGet;
+using duckdb::LogicalOperator;
+using duckdb::LogicalType;
+using duckdb::Value;
+using duckdb::vector;
+using std::string;
 struct LanceScanBindData;
 
 bool LanceExprIRSupportsLogicalType(const LogicalType& type);

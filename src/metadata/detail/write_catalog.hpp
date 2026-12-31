@@ -20,7 +20,7 @@ WriteResult MetadataWrites<Backend>::CreateCatalog(Backend& backend, const std::
                               ParamText(now),
                               ParamNumber(owner_id)};
   catalog = CatalogInfo();
-  switch (backend.ExecuteWrite("create catalog", detail::kInsertCatalog, params)) {
+  switch (backend.ExecuteWrite("create catalog", kInsertCatalog, params)) {
     case MetadataWriteOutcome::Duplicate:
       return WriteResult::Duplicate;
     case MetadataWriteOutcome::Changed:
@@ -38,22 +38,21 @@ WriteResult MetadataWrites<Backend>::DropCatalog(Backend& backend, const std::st
   const auto now = NowIso8601();
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    outcome = backend.ExecuteWrite("drop catalog", detail::kDeleteCatalog,
-                                   {ParamText(now), ParamText(name)});
-    backend.ExecuteWrite("drop catalog indexes", detail::kDeleteCatalogIndexes,
+    outcome =
+        backend.ExecuteWrite("drop catalog", kDeleteCatalog, {ParamText(now), ParamText(name)});
+    backend.ExecuteWrite("drop catalog indexes", kDeleteCatalogIndexes,
                          {ParamText(now), ParamText(name)});
-    backend.ExecuteWrite("drop catalog tables", detail::kDeleteCatalogTables,
+    backend.ExecuteWrite("drop catalog tables", kDeleteCatalogTables,
                          {ParamText(now), ParamText(name)});
-    backend.ExecuteWrite("drop catalog schemas", detail::kDeleteCatalogSchemas,
+    backend.ExecuteWrite("drop catalog schemas", kDeleteCatalogSchemas,
                          {ParamText(now), ParamText(name)});
     if (outcome == MetadataWriteOutcome::Changed) {
       const auto tsn = backend.NextCommitTsn();
       CloseIndexVersionsForCatalog(backend, name, tsn);
     }
   });
-  return ClassifyWriteOrAbsent(backend, outcome, "drop catalog '" + name + "'",
-                               detail::kProbeCatalog, detail::kProbeCatalogDropped,
-                               {ParamText(name)});
+  return ClassifyWriteOrAbsent(backend, outcome, "drop catalog '" + name + "'", kProbeCatalog,
+                               kProbeCatalogDropped, {ParamText(name)});
 }
 
 template <class Backend>
@@ -66,7 +65,7 @@ WriteResult MetadataWrites<Backend>::RestoreCatalog(Backend& backend, const std:
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   try {
     RunMetadataTransaction(backend, [&]() {
-      outcome = backend.ExecuteWrite("restore catalog", detail::kRestoreCatalog,
+      outcome = backend.ExecuteWrite("restore catalog", kRestoreCatalog,
                                      {ParamText(restored), ParamText(now), ParamText(name)});
       if (outcome == MetadataWriteOutcome::Duplicate) {
         throw MetadataRestoreNameClash{};
@@ -74,11 +73,11 @@ WriteResult MetadataWrites<Backend>::RestoreCatalog(Backend& backend, const std:
       if (outcome != MetadataWriteOutcome::Changed) {
         return;
       }
-      backend.ExecuteWrite("restore catalog schemas", detail::kRestoreCatalogSchemas,
+      backend.ExecuteWrite("restore catalog schemas", kRestoreCatalogSchemas,
                            {ParamText(now), ParamText(restored)});
-      backend.ExecuteWrite("restore catalog tables", detail::kRestoreCatalogTables,
+      backend.ExecuteWrite("restore catalog tables", kRestoreCatalogTables,
                            {ParamText(now), ParamText(restored)});
-      if (backend.ExecuteWrite("restore catalog indexes", detail::kRestoreCatalogIndexes,
+      if (backend.ExecuteWrite("restore catalog indexes", kRestoreCatalogIndexes,
                                {ParamText(now), ParamText(restored)}) ==
           MetadataWriteOutcome::Duplicate) {
         throw MetadataRestoreNameClash{};
@@ -94,7 +93,7 @@ WriteResult MetadataWrites<Backend>::RestoreCatalog(Backend& backend, const std:
     case MetadataWriteOutcome::Changed:
       break;
     case MetadataWriteOutcome::Unchanged:
-      return ClassifyNothingWritten(backend, detail::kProbeCatalog, detail::kProbeCatalogDropped,
+      return ClassifyNothingWritten(backend, kProbeCatalog, kProbeCatalogDropped,
                                     {ParamText(name)});
   }
   if (!backend.ReadCatalog(restored, catalog)) {
@@ -107,9 +106,9 @@ template <class Backend>
 WriteResult MetadataWrites<Backend>::BeginPurgeCatalog(Backend& backend, const std::string& name) {
   const auto now = NowIso8601();
   return ClassifyWrite(backend,
-                       backend.ExecuteWrite("begin purge catalog", detail::kBeginPurgeCatalog,
+                       backend.ExecuteWrite("begin purge catalog", kBeginPurgeCatalog,
                                             {ParamText(now), ParamText(now), ParamText(name)}),
-                       "begin purging catalog '" + name + "'", detail::kProbeCatalogDropped,
+                       "begin purging catalog '" + name + "'", kProbeCatalogDropped,
                        {ParamText(name)});
 }
 
@@ -117,17 +116,15 @@ template <class Backend>
 WriteResult MetadataWrites<Backend>::PurgeCatalog(Backend& backend, const std::string& name) {
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    backend.ExecuteWrite("purge catalog privileges", detail::kPurgeCatalogPrivileges,
-                         {ParamText(name)});
-    backend.ExecuteWrite("purge catalog statistics", detail::kPurgeCatalogStatistics,
-                         {ParamText(name)});
-    backend.ExecuteWrite("purge catalog indexes", detail::kPurgeCatalogIndexes, {ParamText(name)});
-    backend.ExecuteWrite("purge catalog tables", detail::kPurgeCatalogTables, {ParamText(name)});
-    backend.ExecuteWrite("purge catalog schemas", detail::kPurgeCatalogSchemas, {ParamText(name)});
-    outcome = backend.ExecuteWrite("purge catalog", detail::kPurgeCatalog, {ParamText(name)});
+    backend.ExecuteWrite("purge catalog privileges", kPurgeCatalogPrivileges, {ParamText(name)});
+    backend.ExecuteWrite("purge catalog statistics", kPurgeCatalogStatistics, {ParamText(name)});
+    backend.ExecuteWrite("purge catalog indexes", kPurgeCatalogIndexes, {ParamText(name)});
+    backend.ExecuteWrite("purge catalog tables", kPurgeCatalogTables, {ParamText(name)});
+    backend.ExecuteWrite("purge catalog schemas", kPurgeCatalogSchemas, {ParamText(name)});
+    outcome = backend.ExecuteWrite("purge catalog", kPurgeCatalog, {ParamText(name)});
   });
-  return ClassifyWrite(backend, outcome, "purge catalog '" + name + "'",
-                       detail::kProbeCatalogDropped, {ParamText(name)});
+  return ClassifyWrite(backend, outcome, "purge catalog '" + name + "'", kProbeCatalogDropped,
+                       {ParamText(name)});
 }
 
 template <class Backend>
@@ -141,7 +138,7 @@ WriteResult MetadataWrites<Backend>::CreateSchema(Backend& backend, int64_t cata
                               ParamText(now), ParamNumber(owner_id)};
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    outcome = backend.ExecuteWrite("create schema", detail::kInsertSchema, params);
+    outcome = backend.ExecuteWrite("create schema", kInsertSchema, params);
     if (outcome != MetadataWriteOutcome::Duplicate) {
       RecordSchemaVersion(backend, catalog_id, name, backend.NextCommitTsn());
     }
@@ -165,11 +162,11 @@ WriteResult MetadataWrites<Backend>::DropSchema(Backend& backend, int64_t catalo
   const auto now = NowIso8601();
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    outcome = backend.ExecuteWrite("drop schema", detail::kDeleteSchema,
+    outcome = backend.ExecuteWrite("drop schema", kDeleteSchema,
                                    {ParamText(now), ParamNumber(catalog_id), ParamText(name)});
-    backend.ExecuteWrite("drop schema indexes", detail::kDeleteSchemaIndexes,
+    backend.ExecuteWrite("drop schema indexes", kDeleteSchemaIndexes,
                          {ParamText(now), ParamNumber(catalog_id), ParamText(name)});
-    backend.ExecuteWrite("drop schema tables", detail::kDeleteSchemaTables,
+    backend.ExecuteWrite("drop schema tables", kDeleteSchemaTables,
                          {ParamText(now), ParamNumber(catalog_id), ParamText(name)});
     if (outcome == MetadataWriteOutcome::Changed) {
       const auto tsn = backend.NextCommitTsn();
@@ -177,9 +174,8 @@ WriteResult MetadataWrites<Backend>::DropSchema(Backend& backend, int64_t catalo
       CloseIndexVersionsForSchema(backend, catalog_id, name, tsn);
     }
   });
-  return ClassifyWriteOrAbsent(backend, outcome, "drop schema '" + name + "'", detail::kProbeSchema,
-                               detail::kProbeSchemaDropped,
-                               {ParamNumber(catalog_id), ParamText(name)});
+  return ClassifyWriteOrAbsent(backend, outcome, "drop schema '" + name + "'", kProbeSchema,
+                               kProbeSchemaDropped, {ParamNumber(catalog_id), ParamText(name)});
 }
 
 template <class Backend>
@@ -194,7 +190,7 @@ WriteResult MetadataWrites<Backend>::RestoreSchema(Backend& backend, int64_t cat
   try {
     RunMetadataTransaction(backend, [&]() {
       outcome = backend.ExecuteWrite(
-          "restore schema", detail::kRestoreSchema,
+          "restore schema", kRestoreSchema,
           {ParamText(restored), ParamText(now), ParamNumber(catalog_id), ParamText(name)});
       if (outcome == MetadataWriteOutcome::Duplicate) {
         throw MetadataRestoreNameClash{};
@@ -202,9 +198,9 @@ WriteResult MetadataWrites<Backend>::RestoreSchema(Backend& backend, int64_t cat
       if (outcome != MetadataWriteOutcome::Changed) {
         return;
       }
-      backend.ExecuteWrite("restore schema tables", detail::kRestoreSchemaTables,
+      backend.ExecuteWrite("restore schema tables", kRestoreSchemaTables,
                            {ParamText(now), ParamNumber(catalog_id), ParamText(restored)});
-      if (backend.ExecuteWrite("restore schema indexes", detail::kRestoreSchemaIndexes,
+      if (backend.ExecuteWrite("restore schema indexes", kRestoreSchemaIndexes,
                                {ParamText(now), ParamNumber(catalog_id), ParamText(restored)}) ==
           MetadataWriteOutcome::Duplicate) {
         throw MetadataRestoreNameClash{};
@@ -212,7 +208,7 @@ WriteResult MetadataWrites<Backend>::RestoreSchema(Backend& backend, int64_t cat
       const auto tsn = backend.NextCommitTsn();
       RecordSchemaVersion(backend, catalog_id, restored, tsn);
       (void)backend.ExecuteWrite("restore schema table versions",
-                                 detail::kObjectVersionInsertSchemaTablesByName,
+                                 kObjectVersionInsertSchemaTablesByName,
                                  {ParamNumber(tsn), ParamNumber(catalog_id), ParamText(restored)});
       RecordIndexVersionsForSchema(backend, catalog_id, restored, tsn);
     });
@@ -225,7 +221,7 @@ WriteResult MetadataWrites<Backend>::RestoreSchema(Backend& backend, int64_t cat
     case MetadataWriteOutcome::Changed:
       break;
     case MetadataWriteOutcome::Unchanged:
-      return ClassifyNothingWritten(backend, detail::kProbeSchema, detail::kProbeSchemaDropped,
+      return ClassifyNothingWritten(backend, kProbeSchema, kProbeSchemaDropped,
                                     {ParamNumber(catalog_id), ParamText(name)});
   }
   if (!backend.ReadSchema(catalog_id, restored, schema)) {
@@ -239,10 +235,10 @@ WriteResult MetadataWrites<Backend>::BeginPurgeSchema(Backend& backend, int64_t 
                                                       const std::string& name) {
   const auto now = NowIso8601();
   return ClassifyWrite(backend,
-                       backend.ExecuteWrite("begin purge schema", detail::kBeginPurgeSchema,
+                       backend.ExecuteWrite("begin purge schema", kBeginPurgeSchema,
                                             {ParamText(now), ParamText(now),
                                              ParamNumber(catalog_id), ParamText(name)}),
-                       "begin purging schema '" + name + "'", detail::kProbeSchemaDropped,
+                       "begin purging schema '" + name + "'", kProbeSchemaDropped,
                        {ParamNumber(catalog_id), ParamText(name)});
 }
 
@@ -251,18 +247,18 @@ WriteResult MetadataWrites<Backend>::PurgeSchema(Backend& backend, int64_t catal
                                                  const std::string& name) {
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    backend.ExecuteWrite("purge schema privileges", detail::kPurgeSchemaPrivileges,
+    backend.ExecuteWrite("purge schema privileges", kPurgeSchemaPrivileges,
                          {ParamNumber(catalog_id), ParamText(name)});
-    backend.ExecuteWrite("purge schema statistics", detail::kPurgeSchemaStatistics,
+    backend.ExecuteWrite("purge schema statistics", kPurgeSchemaStatistics,
                          {ParamNumber(catalog_id), ParamText(name)});
-    backend.ExecuteWrite("purge schema indexes", detail::kPurgeSchemaIndexes,
+    backend.ExecuteWrite("purge schema indexes", kPurgeSchemaIndexes,
                          {ParamNumber(catalog_id), ParamText(name)});
-    backend.ExecuteWrite("purge schema tables", detail::kPurgeSchemaTables,
+    backend.ExecuteWrite("purge schema tables", kPurgeSchemaTables,
                          {ParamNumber(catalog_id), ParamText(name)});
-    outcome = backend.ExecuteWrite("purge schema", detail::kPurgeSchema,
+    outcome = backend.ExecuteWrite("purge schema", kPurgeSchema,
                                    {ParamNumber(catalog_id), ParamText(name)});
   });
-  return ClassifyWrite(backend, outcome, "purge schema '" + name + "'", detail::kProbeSchemaDropped,
+  return ClassifyWrite(backend, outcome, "purge schema '" + name + "'", kProbeSchemaDropped,
                        {ParamNumber(catalog_id), ParamText(name)});
 }
 

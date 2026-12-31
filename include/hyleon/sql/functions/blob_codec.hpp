@@ -4,7 +4,6 @@
 #include <string>
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
 std::string ZstdCompress(const std::string& input, int32_t level);
 

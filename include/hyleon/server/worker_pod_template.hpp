@@ -8,9 +8,9 @@ namespace hyleon::server {
 
 std::string WorkerPodName(int slot);
 
-class WorkerPodTemplate {
+class ServerlessWorkerPodTemplate {
 public:
-  static WorkerPodTemplate Load(const std::string& path);
+  static ServerlessWorkerPodTemplate Load(const std::string& path);
 
   [[nodiscard]] const std::string& Raw() const {
     return raw_;
@@ -18,7 +18,7 @@ public:
   [[nodiscard]] std::string Render(const std::string& pod_name) const;
 
 private:
-  explicit WorkerPodTemplate(std::string raw) : raw_(std::move(raw)) {}
+  explicit ServerlessWorkerPodTemplate(std::string raw) : raw_(std::move(raw)) {}
 
   std::string raw_;
 };

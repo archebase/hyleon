@@ -9,8 +9,21 @@
 #include <vector>
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::arena_ptr;
+using duckdb::ExtensionStatement;
+using duckdb::FinalizeTransformProcess;
+using duckdb::make_uniq;
+using duckdb::ParseResult;
+using duckdb::ParserExtension;
+using duckdb::ParserExtensionParseData;
+using duckdb::PEGTransformer;
+using duckdb::SQLStatement;
+using duckdb::unique_ptr;
 
+using duckdb::GrammarChange;
+using duckdb::TransformProcess;
+using duckdb::TransformResultValue;
+using duckdb::vector;
 vector<GrammarChange> HyleonShowGrammarChanges();
 vector<GrammarChange> HyleonAnalyzeGrammarChanges();
 vector<GrammarChange> HyleonIndexGrammarChanges();

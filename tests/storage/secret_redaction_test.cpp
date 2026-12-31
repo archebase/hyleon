@@ -2,7 +2,7 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
-#include "hyleon/storage/sql/secrets.hpp"
+#include "hyleon/storage/location/secrets.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 

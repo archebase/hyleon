@@ -1,4 +1,4 @@
-#include "hyleon/storage/dataset/http_byte_count.hpp"
+#include "hyleon/storage/io/http_byte_count.hpp"
 
 #include <cstdint>
 #include <limits>

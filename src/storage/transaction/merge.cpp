@@ -19,9 +19,9 @@
 
 #include "hyleon/sql/operators/expr_ir.hpp"
 #include "hyleon/sql/operators/scan_bind_data.hpp"
+#include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/authorization.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"
 #include "hyleon/storage/ffi/exception_runner.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
@@ -31,7 +31,7 @@
 #include "hyleon/storage/sql/session_state.hpp"
 #include "hyleon/storage/transaction/insert.hpp"
 #include "hyleon/storage/transaction/merge.hpp"
-#include "hyleon/storage/transaction/merge_internal.hpp"
+#include "storage/transaction/merge_internal.hpp"
 
 #include <algorithm>
 #include <utility>

@@ -6,8 +6,11 @@
 #include "hyleon/sql/functions/algorithm_framing.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::Identifier;
+using duckdb::LogicalType;
+using duckdb::vector;
+using std::string;
 enum class AlgorithmJobKind : uint8_t {
   HandPose,
   StereoDepth,

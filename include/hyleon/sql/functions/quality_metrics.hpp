@@ -8,7 +8,6 @@
 #include <vector>
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
 inline constexpr double kMaxDt = 0.10;
 inline constexpr double kReversalSpeed = 0.3;

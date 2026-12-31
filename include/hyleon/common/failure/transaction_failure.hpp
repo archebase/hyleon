@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <string>
 #include <string_view>
-using namespace ::hyleon::common;
 
 namespace hyleon::common {
 

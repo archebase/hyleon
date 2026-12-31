@@ -9,9 +9,9 @@
 #include "hyleon/extension/session_option.hpp"
 #include "hyleon/storage/dataset/json_arrow.hpp"
 #include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/location/secrets.hpp"
 #include "hyleon/storage/sql/analyze.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
-#include "hyleon/storage/sql/secrets.hpp"
 #include "lance_grammar.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;

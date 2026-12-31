@@ -1,14 +1,13 @@
 #include "lance_grammar.hpp"
 
-#include "hyleon/auth/role_grammar.hpp"
-#include "hyleon/sql/functions/function_grammar.hpp"
+#include "hyleon/sql/parser/function_grammar.hpp"
+#include "hyleon/sql/parser/role_grammar.hpp"
 #include "hyleon/sql/parser/statement_grammar.hpp"
 
 #include "duckdb/parser/grammar_extension.hpp"
 
 #include <utility>
 using namespace ::duckdb;
-using namespace hyleon::auth;
 using namespace hyleon::sql;
 
 namespace hyleon::extension {

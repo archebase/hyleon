@@ -40,10 +40,10 @@ std::string ReadSleepMilliseconds(const std::string& payload) {
   return payload;
 }
 
-class DefaultTaskHandler final : public TaskHandler {
+class DefaultTaskHandler final : public ServerlessTaskHandler {
 public:
-  TaskResult Execute(const ::hyleon::server::TaskRecord& task,
-                     const std::function<bool()>& cancelled) override {
+  ServerlessTaskResult Execute(const ::hyleon::server::ServerlessTaskRecord& task,
+                               const std::function<bool()>& cancelled) override {
     try {
       if (task.task_type == "echo") {
         const std::filesystem::path directory = OutputDirectory(task.output_prefix);
@@ -54,8 +54,8 @@ public:
         }
         output.write(task.payload.data(), static_cast<std::streamsize>(task.payload.size()));
         output.close();
-        TaskResult response;
-        response.state = ::hyleon::server::TaskState::Succeeded;
+        ServerlessTaskResult response;
+        response.state = ::hyleon::server::ServerlessTaskState::Succeeded;
         response.result_uri = result.string();
         return response;
       }
@@ -65,8 +65,8 @@ public:
             std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
         while (std::chrono::steady_clock::now() < deadline) {
           if (cancelled()) {
-            TaskResult response;
-            response.state = ::hyleon::server::TaskState::Cancelled;
+            ServerlessTaskResult response;
+            response.state = ::hyleon::server::ServerlessTaskState::Cancelled;
             response.error_message = "task cancelled";
             return response;
           }
@@ -75,18 +75,18 @@ public:
           std::this_thread::sleep_for(std::min(remaining, std::chrono::milliseconds(50)));
         }
         const std::filesystem::path directory = OutputDirectory(task.output_prefix);
-        TaskResult response;
-        response.state = ::hyleon::server::TaskState::Succeeded;
+        ServerlessTaskResult response;
+        response.state = ::hyleon::server::ServerlessTaskState::Succeeded;
         response.result_uri = directory.string();
         return response;
       }
-      TaskResult response;
-      response.state = ::hyleon::server::TaskState::Failed;
+      ServerlessTaskResult response;
+      response.state = ::hyleon::server::ServerlessTaskState::Failed;
       response.error_message = "unsupported task_type: " + task.task_type;
       return response;
     } catch (const std::exception& error) {
-      TaskResult response;
-      response.state = ::hyleon::server::TaskState::Failed;
+      ServerlessTaskResult response;
+      response.state = ::hyleon::server::ServerlessTaskState::Failed;
       response.error_message = error.what();
       return response;
     }
@@ -95,7 +95,7 @@ public:
 
 }
 
-std::unique_ptr<TaskHandler> MakeDefaultTaskHandler() {
+std::unique_ptr<ServerlessTaskHandler> MakeDefaultTaskHandler() {
   return std::make_unique<DefaultTaskHandler>();
 }
 

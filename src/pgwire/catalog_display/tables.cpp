@@ -27,13 +27,9 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "../detail/catalog_display_internal.hpp"
-#include "hyleon/pgwire/catalog_internal.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
-namespace detail {
 
 std::string RelationRegistrySelect() {
   return "SELECT __hyleon_registry_text(index, 'object_type') AS object_type, "
@@ -454,8 +450,6 @@ duckdb::ScalarFunction MakeDroppedColumnBigintFunction() {
   return MakeFieldAccessorFunction("__hyleon_dropped_column_bigint",
                                    &CatalogDisplayQueryState::DroppedColumns,
                                    duckdb::LogicalType::BIGINT, DroppedColumnBigintValue);
-}
-
 }
 
 }

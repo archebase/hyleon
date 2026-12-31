@@ -1,11 +1,11 @@
 #include "ai_assertions.hpp"
 
 #include "hyleon/common/json/json_support.hpp"
-#include "hyleon/sql/functions/ai_internal.hpp"
 #include "hyleon/sql/functions/ai_provider_gate.hpp"
 #include "hyleon/testing/plan_assertions.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+#include "sql/functions/ai/ai_internal.hpp"
 
 #include <array>
 #include <atomic>

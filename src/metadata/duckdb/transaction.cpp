@@ -19,7 +19,7 @@
 #include <vector>
 
 using namespace ::hyleon::common;
-using namespace ::hyleon::metadata::detail;
+using namespace ::hyleon::metadata;
 
 namespace hyleon::metadata {
 
@@ -251,15 +251,15 @@ bool DuckdbMetadataStore::InSessionTransaction() const {
   return session_transaction_;
 }
 int64_t DuckdbMetadataStore::NextCommitTsn() {
-  (void)ExecuteWrite("ensure timestamp oracle", detail::kTimestampOracleEnsure, {});
-  (void)ExecuteWrite("increment timestamp oracle", detail::kTimestampOracleIncrement, {});
-  DuckStatement latest(Slot(), detail::kTimestampOracleSelect);
+  (void)ExecuteWrite("ensure timestamp oracle", kTimestampOracleEnsure, {});
+  (void)ExecuteWrite("increment timestamp oracle", kTimestampOracleIncrement, {});
+  DuckStatement latest(Slot(), kTimestampOracleSelect);
   Require(latest, "read the allocated commit tsn");
   if (latest.Rows() == 0) {
     throw MetadataError("metadata: timestamp oracle row is missing");
   }
   const auto value = latest.Int64At(0, 0, "the allocated commit tsn");
-  (void)ExecuteWrite("record commit timestamp", detail::kTransactionInsertCommit,
+  (void)ExecuteWrite("record commit timestamp", kTransactionInsertCommit,
                      {ParamNumber(value), ParamNumber(NowUnixSeconds())});
   return value;
 }
@@ -268,11 +268,11 @@ void DuckdbMetadataStore::PrepareTableWrite(const std::string& txid, int64_t sna
   const auto lease = Acquire();
   RunMetadataTransaction(*this, [&]() {
     const auto now = NowIso8601();
-    (void)ExecuteWrite("ensure transaction", detail::kTransactionEnsureTx,
+    (void)ExecuteWrite("ensure transaction", kTransactionEnsureTx,
                        {ParamText(txid), ParamNumber(snapshot_tsn), ParamText(now)});
     if (participant.write_mode == "base_write") {
       MetadataWrites<DuckdbMetadataStore>::RequireNoRow(
-          *this, detail::kTransactionActiveBaseParticipant,
+          *this, kTransactionActiveBaseParticipant,
           {ParamNumber(participant.table_id), ParamText(txid)}, "check active base participant");
     }
     if (!participant.memwal) {
@@ -281,8 +281,7 @@ void DuckdbMetadataStore::PrepareTableWrite(const std::string& txid, int64_t sna
           participant.path, txid);
     }
     MetadataWrites<DuckdbMetadataStore>::InsertTransactionParticipant(*this, txid, participant);
-    (void)ExecuteWrite("touch transaction", detail::kTransactionTouch,
-                       {ParamText(now), ParamText(txid)});
+    (void)ExecuteWrite("touch transaction", kTransactionTouch, {ParamText(now), ParamText(txid)});
   });
 }
 void DuckdbMetadataStore::SetParticipantWriteMode(const std::string& txid, int64_t table_id,
@@ -290,27 +289,26 @@ void DuckdbMetadataStore::SetParticipantWriteMode(const std::string& txid, int64
   const auto lease = Acquire();
   RunMetadataTransaction(*this, [&]() {
     if (write_mode == "base_write") {
-      MetadataWrites<DuckdbMetadataStore>::RequireNoRow(
-          *this, detail::kTransactionActiveBaseParticipant,
-          {ParamNumber(table_id), ParamText(txid)}, "check active base participant");
+      MetadataWrites<DuckdbMetadataStore>::RequireNoRow(*this, kTransactionActiveBaseParticipant,
+                                                        {ParamNumber(table_id), ParamText(txid)},
+                                                        "check active base participant");
     }
-    (void)ExecuteWrite("set participant conflict mode",
-                       detail::kTransactionUpdateParticipantWriteMode,
+    (void)ExecuteWrite("set participant conflict mode", kTransactionUpdateParticipantWriteMode,
                        {ParamText(write_mode), ParamText(txid), ParamNumber(table_id)});
-    (void)ExecuteWrite("touch transaction", detail::kTransactionTouch,
+    (void)ExecuteWrite("touch transaction", kTransactionTouch,
                        {ParamText(NowIso8601()), ParamText(txid)});
   });
 }
 int64_t DuckdbMetadataStore::AllocateTableId() {
   const auto lease = Acquire();
-  DuckStatement rows(Slot(), detail::kTransactionAllocateTableId);
+  DuckStatement rows(Slot(), kTransactionAllocateTableId);
   Require(rows, "allocate table id");
   const auto id = rows.Rows() > 0 ? rows.Int64At(0, 0, "allocated table id") : 0;
   return id;
 }
 int64_t DuckdbMetadataStore::AllocateSchemaId() {
   const auto lease = Acquire();
-  DuckStatement rows(Slot(), detail::kTransactionAllocateSchemaId);
+  DuckStatement rows(Slot(), kTransactionAllocateSchemaId);
   Require(rows, "allocate schema id");
   const auto id = rows.Rows() > 0 ? rows.Int64At(0, 0, "allocated schema id") : 0;
   return id;
@@ -320,7 +318,7 @@ void DuckdbMetadataStore::ClaimGcTasks(const std::string& owner, int64_t limit, 
   const auto lease = Acquire();
   RunMetadataTransaction(*this, [&]() {
     const auto now = NowUnixSeconds();
-    DuckStatement statement(Slot(), detail::kTransactionSelectClaimableGcTasks);
+    DuckStatement statement(Slot(), kTransactionSelectClaimableGcTasks);
     statement.BindInt64(1, now);
     statement.BindInt64(2, limit);
     Require(statement, "list claimable gc tasks");
@@ -330,7 +328,7 @@ void DuckdbMetadataStore::ClaimGcTasks(const std::string& owner, int64_t limit, 
       task.claim_expires_at_unix_seconds = now + ttl_seconds;
     }
     for (const auto& task : claimed) {
-      (void)ExecuteWrite("claim gc task", detail::kTransactionClaimGcTask,
+      (void)ExecuteWrite("claim gc task", kTransactionClaimGcTask,
                          {ParamText(owner), ParamNumber(task.claim_expires_at_unix_seconds),
                           ParamText(NowIso8601()), ParamNumber(task.task_id)});
     }

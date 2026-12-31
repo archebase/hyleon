@@ -38,13 +38,10 @@
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
-Server::Server(duckdb::shared_ptr<duckdb::DuckDB> database, ServerConfig config)
+PgWireServer::PgWireServer(duckdb::shared_ptr<duckdb::DuckDB> database, ServerConfig config)
     : state_(std::make_shared<SharedState>(std::move(database), std::move(config))) {}
 
-Server::~Server() {
+PgWireServer::~PgWireServer() {
   Stop();
   for (int& fd : wake_fds_) {
     if (fd >= 0) {
@@ -54,22 +51,22 @@ Server::~Server() {
   }
 }
 
-int Server::ActiveConnections() const {
+int PgWireServer::ActiveConnections() const {
   return state_->active_connections_.load();
 }
 
-void Server::SharedState::RegisterSession(const CancelKey& key,
-                                          const std::shared_ptr<Session>& session) {
+void PgWireServer::SharedState::RegisterSession(const CancelKey& key,
+                                                const std::shared_ptr<Session>& session) {
   std::lock_guard<std::mutex> const lock(cancel_mutex_);
   cancels_[key.process_id] = CancelEntry{key, session};
 }
 
-void Server::SharedState::UnregisterSession(int32_t process_id) {
+void PgWireServer::SharedState::UnregisterSession(int32_t process_id) {
   std::lock_guard<std::mutex> const lock(cancel_mutex_);
   cancels_.erase(process_id);
 }
 
-void Server::SharedState::UnregisterConnection(uint64_t connection_id) {
+void PgWireServer::SharedState::UnregisterConnection(uint64_t connection_id) {
   bool removed = false;
   {
     std::lock_guard<std::mutex> const lock(connections_mutex_);
@@ -83,7 +80,7 @@ void Server::SharedState::UnregisterConnection(uint64_t connection_id) {
   }
 }
 
-bool Server::SharedState::Cancel(const CancelKey& key) {
+bool PgWireServer::SharedState::Cancel(const CancelKey& key) {
   std::shared_ptr<Session> session;
   {
     std::lock_guard<std::mutex> const lock(cancel_mutex_);
@@ -100,7 +97,7 @@ bool Server::SharedState::Cancel(const CancelKey& key) {
   return true;
 }
 
-int32_t Server::SharedState::NextProcessId() {
+int32_t PgWireServer::SharedState::NextProcessId() {
   return next_process_id_.fetch_add(1);
 }
 
@@ -139,7 +136,7 @@ int ListenOn(const addrinfo& address, int backlog, std::string& error) {
 
 }
 
-bool Server::Start(std::string& error) {
+bool PgWireServer::Start(std::string& error) {
   if (!OpenWakePair(error) || !ListenOnConfiguredAddress(error)) {
     return false;
   }
@@ -148,7 +145,7 @@ bool Server::Start(std::string& error) {
   return true;
 }
 
-bool Server::OpenWakePair(std::string& error) {
+bool PgWireServer::OpenWakePair(std::string& error) {
   std::array<int, 2> wake = {-1, -1};
   if (::socketpair(AF_UNIX, SOCK_STREAM, 0, wake.data()) != 0) {
     error = std::string("could not create the wake socket pair: ") + ErrnoText();
@@ -158,7 +155,7 @@ bool Server::OpenWakePair(std::string& error) {
   return true;
 }
 
-bool Server::ListenOnConfiguredAddress(std::string& error) {
+bool PgWireServer::ListenOnConfiguredAddress(std::string& error) {
   const bool is_ipv4_wildcard = state_->config_.host.empty() || state_->config_.host == "0.0.0.0";
   const bool is_ipv6_wildcard = state_->config_.host == "::";
   const bool is_wildcard = is_ipv4_wildcard || is_ipv6_wildcard;
@@ -203,7 +200,7 @@ sockaddr* AsSockaddr(sockaddr_storage* storage) {
   return std::bit_cast<sockaddr*>(storage);
 }
 
-uint16_t Server::BoundPortOf(int listen_fd) {
+uint16_t PgWireServer::BoundPortOf(int listen_fd) {
   sockaddr_storage bound{};
   socklen_t bound_length = sizeof(bound);
   if (::getsockname(listen_fd, AsSockaddr(&bound), &bound_length) != 0) {
@@ -218,7 +215,7 @@ uint16_t Server::BoundPortOf(int listen_fd) {
   return 0;
 }
 
-void Server::WakeAcceptLoop() {
+void PgWireServer::WakeAcceptLoop() {
   if (wake_fds_[1] < 0) {
     return;
   }
@@ -227,7 +224,7 @@ void Server::WakeAcceptLoop() {
   (void)written;
 }
 
-Server::WaitOutcome Server::WaitForConnection() {
+PgWireServer::WaitOutcome PgWireServer::WaitForConnection() {
   const int listen_fd = listen_fd_;
   const int wake_fd = wake_fds_[0];
   constexpr size_t kListen = 0;
@@ -264,7 +261,7 @@ Server::WaitOutcome Server::WaitForConnection() {
   }
 }
 
-void Server::PrepareClientSocket(int client_fd) {
+void PgWireServer::PrepareClientSocket(int client_fd) {
   const int status_flags = ::fcntl(client_fd, F_GETFL, 0);
   if (status_flags >= 0 &&
       (static_cast<unsigned int>(status_flags) & static_cast<unsigned int>(O_NONBLOCK)) != 0 &&
@@ -279,7 +276,7 @@ void Server::PrepareClientSocket(int client_fd) {
   }
 }
 
-bool Server::RegisterConnection(int client_fd, uint64_t& connection_id) {
+bool PgWireServer::RegisterConnection(int client_fd, uint64_t& connection_id) {
   std::lock_guard<std::mutex> const lock(state_->connections_mutex_);
   if (!running_.load()) {
     return false;
@@ -290,7 +287,7 @@ bool Server::RegisterConnection(int client_fd, uint64_t& connection_id) {
   return true;
 }
 
-void Server::Serve() {
+void PgWireServer::Serve() {
   while (running_) {
     const WaitOutcome outcome = WaitForConnection();
     if (outcome != WaitOutcome::ConnectionPending) {
@@ -331,7 +328,7 @@ void Server::Serve() {
   }
 }
 
-bool Server::Stop() {
+bool PgWireServer::Stop() {
   if (stopping_.exchange(true)) {
     return state_->active_connections_.load() == 0;
   }
@@ -357,7 +354,7 @@ bool Server::Stop() {
   return drained;
 }
 
-void Server::SharedState::InterruptSessions() {
+void PgWireServer::SharedState::InterruptSessions() {
   std::vector<std::shared_ptr<Session>> sessions;
   {
     std::lock_guard<std::mutex> const lock(cancel_mutex_);

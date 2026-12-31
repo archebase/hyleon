@@ -18,8 +18,6 @@
 
 namespace hyleon::pgwire {
 
-using namespace detail;
-
 std::optional<std::string> DomainRegistry::Find(std::string_view catalog,
                                                 std::string_view name) const {
   for (const Entry& entry : entries_) {
@@ -76,8 +74,6 @@ void DomainRegistry::Revert(const DomainChange& change,
 size_t DomainRegistry::Size() const {
   return entries_.size();
 }
-
-namespace detail {
 
 struct TokenRange {
   size_t open = 0;
@@ -553,8 +549,6 @@ bool TryRewriteOnConflict(TokenView& tokens, const Words& words, const RewriteSc
   }
   tokens[0].word = false;
   return true;
-}
-
 }
 
 }

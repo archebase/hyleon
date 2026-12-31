@@ -10,7 +10,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "hyleon/sql/operators/expr_ir.hpp"
 #include "hyleon/sql/operators/filter_ir.hpp"
-#include "hyleon/sql/operators/pushdown_guard.hpp"
+#include "hyleon/sql/optimizer/pushdown_guard.hpp"
 
 #include <cstddef>
 #include <cstdint>

@@ -35,7 +35,7 @@ std::unique_ptr<CopyInWriter> StartCopyInWriter(duckdb::Connection& connection,
                                                 FailureReport& failure) {
   CopyError error;
   CopyTempFiles files;
-  if (!detail::CurrentTempDirectory(connection, files.directory, error)) {
+  if (!CurrentTempDirectory(connection, files.directory, error)) {
     failure = {.message = std::move(error.message), .sqlstate = std::move(error.sqlstate)};
     return nullptr;
   }
@@ -116,7 +116,7 @@ Session::CopyOutcome Session::StartCopyIn(const CopyRequest& parsed, bool extend
                                          ? CopyWireFormat::Binary
                                          : CopyWireFormat::Text;
   AppendCopyInResponse(out_, wire_format, copy->columns.size());
-  detail::SendReply(out_, sink);
+  SendReply(out_, sink);
   copy->extended = extended;
   copy_in_ = std::move(copy);
   return CopyOutcome::Handled;

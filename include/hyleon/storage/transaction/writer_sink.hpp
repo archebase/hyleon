@@ -11,11 +11,18 @@
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/sql/session_state.hpp"
-using namespace hyleon::storage;
 
 namespace hyleon::storage {
-using namespace ::duckdb;
+using duckdb::IOException;
 
+using duckdb::ArrowConverter;
+using duckdb::ClientContext;
+using duckdb::DataChunk;
+using duckdb::LogicalType;
+using duckdb::vector;
+using hyleon::storage::LanceFormatErrorSuffix;
+using hyleon::storage::LanceStorageClientProperties;
+using std::string;
 struct LanceWriterFormatOptions {
   const char* data_storage_version = nullptr;
   bool normalize_vectors = false;

@@ -11,15 +11,17 @@
 #include "hyleon/storage/lance_common.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
+using duckdb::ClientContext;
+using duckdb::named_argument_map_t;
+using duckdb::Value;
+using duckdb::vector;
+using std::string;
+using std::unordered_map;
 class LanceTableEntry;
 struct LanceNamespaceTableConfig;
 }
 
 namespace hyleon::storage {
-
-using ::hyleon::storage::LanceNamespaceTableConfig;
-using ::hyleon::storage::LanceTableEntry;
 
 string LanceNormalizeS3Scheme(const string& path);
 string LanceNormalizeObjectOpenScheme(const string& path);

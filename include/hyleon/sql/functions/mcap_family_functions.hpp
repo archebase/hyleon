@@ -6,8 +6,8 @@ class ExtensionLoader;
 }
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::ExtensionLoader;
 void RegisterMcapFamilyFunctions(ExtensionLoader& loader);
 
 }

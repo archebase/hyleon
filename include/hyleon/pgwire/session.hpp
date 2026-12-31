@@ -21,6 +21,7 @@
 
 namespace hyleon::pgwire {
 
+using hyleon::common::FailureReport;
 enum class TransactionState : uint8_t { Idle, InTransaction, Failed };
 
 enum class SkippedCreation : uint8_t { NotSkipped, Skipped, Failed };
@@ -58,11 +59,7 @@ public:
   virtual void Send(Buffer& messages) = 0;
 };
 
-namespace detail {
-
 void SendReply(Buffer& reply, MessageSink& sink);
-
-}
 
 std::string CheckpointRefusalMessage();
 

@@ -14,11 +14,11 @@
 #include <utility>
 #include <vector>
 
+#include "common/detail/internal_names.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parser_options.hpp"
 #include "duckdb/parser/sql_statement.hpp"
-#include "hyleon/common/detail/internal_names.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
 using namespace ::hyleon::common;
@@ -26,9 +26,6 @@ using namespace ::hyleon::common;
 #include "detail/numeric_decimal.hpp"
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
 namespace {
 
 using TokenType = duckdb::SimplifiedTokenType;

@@ -38,11 +38,11 @@ std::string WorkerPodName(int slot) {
   return "hyleon-worker-" + std::to_string(slot);
 }
 
-WorkerPodTemplate WorkerPodTemplate::Load(const std::string& path) {
-  return WorkerPodTemplate(ReadFile(path));
+ServerlessWorkerPodTemplate ServerlessWorkerPodTemplate::Load(const std::string& path) {
+  return ServerlessWorkerPodTemplate(ReadFile(path));
 }
 
-std::string WorkerPodTemplate::Render(const std::string& pod_name) const {
+std::string ServerlessWorkerPodTemplate::Render(const std::string& pod_name) const {
   std::string rendered = raw_;
   ReplaceAll(rendered, "{{WORKER_POD_NAME}}", pod_name);
   return rendered;

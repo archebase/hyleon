@@ -4,11 +4,16 @@
 
 #include "duckdb.hpp"
 #include "hyleon/extension/session_option.hpp"
-using namespace hyleon::extension;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using duckdb::DatabaseInstance;
+using duckdb::LogicalTypeId;
+using duckdb::Value;
+using hyleon::extension::kSessionOptionUnbounded;
+using hyleon::extension::SessionOptionSpec;
+using std::string;
 static constexpr const char* kAlgorithmOptionGatewayUrl = "algorithm_gateway_url";
 static constexpr const char* kAlgorithmOptionTimeoutMs = "algorithm_timeout_ms";
 static constexpr const char* kAlgorithmOptionConnectTimeoutMs = "algorithm_connect_timeout_ms";

@@ -8,7 +8,7 @@
 #include <limits>
 
 namespace hyleon::media {
-using namespace ::duckdb;
+using duckdb::InvalidInputException;
 
 struct ImageSize {
   int32_t width = 0;

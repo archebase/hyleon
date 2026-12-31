@@ -8,8 +8,10 @@
 #include "duckdb/common/types/value.hpp"
 
 namespace hyleon::extension {
-using namespace ::duckdb;
 
+using duckdb::LogicalTypeId;
+using duckdb::NumericCast;
+using duckdb::Value;
 [[nodiscard]] inline std::optional<int64_t> TryReadIntegerValue(const Value& value) {
   if (value.IsNull()) {
     return std::nullopt;

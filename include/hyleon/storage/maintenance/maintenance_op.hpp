@@ -6,7 +6,7 @@
 #include <cstdint>
 
 namespace hyleon::storage {
-using namespace ::duckdb;
+using duckdb::InternalException;
 
 enum class LanceMaintenanceOp : uint8_t {
   OPTIMIZE = 1,

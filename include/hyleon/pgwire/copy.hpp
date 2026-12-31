@@ -15,10 +15,10 @@
 
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/pgwire/temp_file.hpp"
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
+using hyleon::common::FailureReport;
 inline constexpr std::string_view kCopyBinarySignature = std::string_view("PGCOPY\n\377\r\n\0", 11);
 
 inline constexpr size_t kCopyMaxDataSize = 1073741824;
@@ -134,11 +134,7 @@ enum class CopyParseOutcome : uint8_t {
   Rejected,
 };
 
-namespace detail {
-
 bool CurrentTempDirectory(duckdb::Connection& connection, std::string& directory, CopyError& error);
-
-}
 
 enum class LoadTransactionStatement : std::uint8_t { Begin, Commit, Rollback };
 

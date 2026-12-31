@@ -11,7 +11,7 @@
 #include <duckdb/parser/simplified_token.hpp>
 #include <utility>
 
-namespace hyleon::pgwire::detail {
+namespace hyleon::pgwire {
 
 using TokenType = duckdb::SimplifiedTokenType;
 

@@ -35,7 +35,8 @@ target_compile_definitions(hyleon_server PRIVATE HYLEON_SERVER_VERSION="${HYLEON
 target_include_directories(hyleon_server PRIVATE
     "${CMAKE_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${CMAKE_SOURCE_DIR}/vendor/duckdb/third_party/fmt/include")
+    "${CMAKE_SOURCE_DIR}/vendor/duckdb/third_party/fmt/include"
+    "${CMAKE_SOURCE_DIR}/src")
 
 target_link_libraries(hyleon_server PRIVATE hyleon_pgwire hyleon_metadata hyleon_serverless
                                              hyleon_common tomlplusplus::tomlplusplus)

@@ -57,6 +57,7 @@ target_include_directories(hyleon_pgwire PUBLIC
 target_include_directories(hyleon_pgwire PRIVATE
                            "${CMAKE_CURRENT_LIST_DIR}"
                            "${CMAKE_CURRENT_LIST_DIR}/detail"
+    "${CMAKE_SOURCE_DIR}/src"
                            "${PROJECT_SOURCE_DIR}/vendor/duckdb/third_party/fmt/include"
                            "${PROJECT_SOURCE_DIR}/vendor/duckdb/third_party/yyjson/include")
 target_link_libraries(hyleon_pgwire PUBLIC hyleon_duckdb_headers hyleon_common)

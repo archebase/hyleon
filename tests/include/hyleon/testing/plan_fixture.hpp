@@ -1,11 +1,11 @@
 #pragma once
 
+#include "common/detail/internal_catalog.hpp"
 #include "duckdb.hpp"
 #include "duckdb/hyleon_extension.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/query_result.hpp"
-#include "hyleon/common/detail/internal_catalog.hpp"
 
 #include <filesystem>
 #include <memory>

@@ -19,7 +19,7 @@ struct TransactionLifecycle {
     RunMetadataTransaction(backend, [&]() {
       const auto now = NowIso8601();
       const auto inserted =
-          backend.ExecuteWrite("insert transaction", detail::kTransactionInsertTx,
+          backend.ExecuteWrite("insert transaction", kTransactionInsertTx,
                                {ParamText(txid), ParamNumber(snapshot_tsn), ParamText(now)});
       if (inserted != MetadataWriteOutcome::Changed) {
         throw MetadataTransactionDisappearedBeforePrepare();
@@ -36,21 +36,20 @@ struct TransactionLifecycle {
   static void Abort(Backend& backend, const std::string& txid) {
     RunMetadataTransaction(backend, [&]() {
       const auto now = NowIso8601();
-      const auto aborted =
-          backend.ExecuteWrite("mark transaction aborted", detail::kTransactionMarkAborted,
-                               {ParamText(now), ParamText(txid)});
+      const auto aborted = backend.ExecuteWrite("mark transaction aborted", kTransactionMarkAborted,
+                                                {ParamText(now), ParamText(txid)});
       if (aborted != MetadataWriteOutcome::Changed) {
         return;
       }
       {
-        auto participants = backend.Read(detail::kTransactionListParticipants, {ParamText(txid)},
+        auto participants = backend.Read(kTransactionListParticipants, {ParamText(txid)},
                                          "list transaction participants");
         for (decltype(participants.Rows()) row = 0; row < participants.Rows(); row++) {
           const auto base_version = participants.Int64At(row, 3, "participant base version");
           const auto new_version = participants.Int64At(row, 1, "participant new version");
           if (new_version > base_version) {
             (void)backend.ExecuteWrite(
-                "record hidden version gc task", detail::kTransactionRecordGcTask,
+                "record hidden version gc task", kTransactionRecordGcTask,
                 {ParamText("version"),
                  ParamNumber(participants.Int64At(row, 0, "participant table id")),
                  ParamText(participants.TextAt(row, 2)), ParamNumber(new_version), ParamText(""),
@@ -59,35 +58,33 @@ struct TransactionLifecycle {
         }
       }
       {
-        auto memwal = backend.Read(detail::kTransactionListMemWalParticipants, {ParamText(txid)},
+        auto memwal = backend.Read(kTransactionListMemWalParticipants, {ParamText(txid)},
                                    "list memwal participants");
         for (decltype(memwal.Rows()) row = 0; row < memwal.Rows(); row++) {
           (void)backend.ExecuteWrite(
-              "record memwal gc task", detail::kTransactionRecordGcTask,
+              "record memwal gc task", kTransactionRecordGcTask,
               {ParamText("memwal_tx:" + txid),
                ParamNumber(memwal.Int64At(row, 0, "memwal table id")),
                ParamText(memwal.TextAt(row, 1)), ParamNumber(0), ParamText(""), ParamText(now)});
         }
       }
       {
-        auto created = backend.Read(detail::kTransactionSelectTxBaselineVisibility,
-                                    {ParamText(txid)}, "list created table artifacts");
+        auto created = backend.Read(kTransactionSelectTxBaselineVisibility, {ParamText(txid)},
+                                    "list created table artifacts");
         for (decltype(created.Rows()) row = 0; row < created.Rows(); row++) {
           const auto table_id = created.Int64At(row, 0, "created table id");
-          auto live =
-              backend.Read(detail::kProbeTableById, {ParamNumber(table_id)}, "check live table");
+          auto live = backend.Read(kProbeTableById, {ParamNumber(table_id)}, "check live table");
           if (live.Rows() > 0) {
             continue;
           }
           const auto path = created.TextAt(row, 1);
           if (!path.empty()) {
             (void)backend.ExecuteWrite(
-                "record orphan dataset gc task", detail::kTransactionRecordGcTask,
+                "record orphan dataset gc task", kTransactionRecordGcTask,
                 {ParamText("dataset_path"), ParamNumber(table_id), ParamText(path), ParamNumber(0),
                  ParamText(""), ParamText(now)});
           }
-          (void)backend.ExecuteWrite("delete orphan visibility",
-                                     detail::kTransactionDeleteOrphanVisibility,
+          (void)backend.ExecuteWrite("delete orphan visibility", kTransactionDeleteOrphanVisibility,
                                      {ParamNumber(table_id)});
         }
       }
@@ -97,9 +94,9 @@ struct TransactionLifecycle {
   static void Ensure(Backend& backend, const std::string& txid, int64_t snapshot_tsn) {
     RunMetadataTransaction(backend, [&]() {
       const auto now = NowIso8601();
-      (void)backend.ExecuteWrite("ensure transaction", detail::kTransactionEnsureTx,
+      (void)backend.ExecuteWrite("ensure transaction", kTransactionEnsureTx,
                                  {ParamText(txid), ParamNumber(snapshot_tsn), ParamText(now)});
-      (void)backend.ExecuteWrite("touch transaction", detail::kTransactionTouch,
+      (void)backend.ExecuteWrite("touch transaction", kTransactionTouch,
                                  {ParamText(now), ParamText(txid)});
     });
   }
@@ -107,14 +104,14 @@ struct TransactionLifecycle {
   static int64_t GcWatermark(Backend& backend, int64_t retention_seconds) {
     int64_t watermark = 0;
     if (retention_seconds > 0) {
-      auto retained = backend.Read(detail::kTransactionRetentionFloor,
+      auto retained = backend.Read(kTransactionRetentionFloor,
                                    {ParamNumber(NowUnixSeconds() - retention_seconds)},
                                    "read the retention watermark");
       if (retained.Rows() > 0) {
         watermark = retained.Int64At(0, 0, "the retention watermark");
       }
     }
-    auto active = backend.Read(detail::kTransactionMinActiveWriteSnapshot, {},
+    auto active = backend.Read(kTransactionMinActiveWriteSnapshot, {},
                                "read the minimum active write snapshot");
     if (active.Rows() > 0) {
       const auto active_snapshot = active.Int64At(0, 0, "the minimum active write snapshot");
@@ -126,7 +123,7 @@ struct TransactionLifecycle {
   }
 
   static bool LatestVisibleCommitTsn(Backend& backend, int64_t table_id, int64_t& commit_tsn) {
-    auto latest = backend.Read(detail::kTransactionLatestVisibleCommit, {ParamNumber(table_id)},
+    auto latest = backend.Read(kTransactionLatestVisibleCommit, {ParamNumber(table_id)},
                                "read the latest visible commit tsn");
     if (latest.Rows() == 0) {
       return false;
@@ -136,7 +133,7 @@ struct TransactionLifecycle {
   }
 
   static int64_t CurrentCommitTsn(Backend& backend) {
-    auto latest = backend.Read(detail::kTimestampOracleSelect, {}, "read the current commit tsn");
+    auto latest = backend.Read(kTimestampOracleSelect, {}, "read the current commit tsn");
     return latest.Rows() == 0 ? 0 : latest.Int64At(0, 0, "the current commit tsn");
   }
 
@@ -163,7 +160,7 @@ struct TransactionLifecycle {
       int64_t snapshot_tsn = 0;
       if (implicit_transaction) {
         snapshot_tsn = implicit_snapshot_tsn;
-        (void)backend.ExecuteWrite("ensure transaction", detail::kTransactionEnsureTx,
+        (void)backend.ExecuteWrite("ensure transaction", kTransactionEnsureTx,
                                    {ParamText(txid), ParamNumber(snapshot_tsn), ParamText(now)});
         for (const auto& participant : participants) {
           if (participant.write_mode == "base_write") {
@@ -172,22 +169,22 @@ struct TransactionLifecycle {
           }
           if (!participant.memwal) {
             (void)backend.ExecuteWrite(
-                "insert baseline visibility", detail::kTransactionInsertVisibleBaseline,
+                "insert baseline visibility", kTransactionInsertVisibleBaseline,
                 {ParamNumber(participant.table_id), ParamNumber(participant.base_version),
                  ParamText(participant.path), ParamText(txid)});
           }
         }
       } else {
         {
-          auto state = backend.Read(detail::kTransactionReadState, {ParamText(txid)},
-                                    "read the transaction state");
+          auto state =
+              backend.Read(kTransactionReadState, {ParamText(txid)}, "read the transaction state");
           const bool prepared = state.Rows() > 0 && state.TextAt(0, 0) == "PREPARED";
           if (!prepared) {
             throw MetadataError("metadata: transaction is not prepared");
           }
         }
         {
-          auto snapshot = backend.Read(detail::kTransactionReadSnapshot, {ParamText(txid)},
+          auto snapshot = backend.Read(kTransactionReadSnapshot, {ParamText(txid)},
                                        "read the transaction snapshot tsn");
           if (snapshot.Rows() > 0) {
             snapshot_tsn = snapshot.Int64At(0, 0, "the transaction snapshot tsn");
@@ -195,7 +192,7 @@ struct TransactionLifecycle {
         }
       }
       auto require_table_unchanged = [&](int64_t table_id) {
-        auto latest = backend.Read(detail::kTransactionLatestVisibleCommit, {ParamNumber(table_id)},
+        auto latest = backend.Read(kTransactionLatestVisibleCommit, {ParamNumber(table_id)},
                                    "read the latest visible commit tsn");
         if (latest.Rows() > 0 &&
             latest.Int64At(0, 0, "the latest visible commit tsn") > snapshot_tsn) {
@@ -204,9 +201,8 @@ struct TransactionLifecycle {
       };
       std::vector<PlannedVisibility> planned_visibility;
       for (const auto& participant : participants) {
-        auto latest =
-            backend.Read(detail::kTransactionLatestVersion, {ParamNumber(participant.table_id)},
-                         "read the latest visible dataset version");
+        auto latest = backend.Read(kTransactionLatestVersion, {ParamNumber(participant.table_id)},
+                                   "read the latest visible dataset version");
         const bool has_latest = latest.Rows() > 0;
         const int64_t latest_version =
             has_latest ? latest.Int64At(0, 0, "the latest visible dataset version")
@@ -218,12 +214,12 @@ struct TransactionLifecycle {
           if (version_changed || participant.new_version <= participant.base_version) {
             conflict();
           }
-          Writes::RequireNoRow(backend, detail::kTransactionNonAppendWriteAfterSnapshot,
+          Writes::RequireNoRow(backend, kTransactionNonAppendWriteAfterSnapshot,
                                {ParamNumber(participant.table_id), ParamNumber(snapshot_tsn)},
                                "check non-append commits after snapshot");
         } else if (append_only || concurrent_memwal_write) {
           if (version_changed) {
-            Writes::RequireNoRow(backend, detail::kTransactionLogicalBasePublicationAfter,
+            Writes::RequireNoRow(backend, kTransactionLogicalBasePublicationAfter,
                                  {ParamNumber(participant.table_id), ParamNumber(snapshot_tsn)},
                                  "check logical base publications after snapshot");
           }
@@ -256,22 +252,20 @@ struct TransactionLifecycle {
       }
       if (implicit_transaction) {
         auto allocated =
-            backend.Read(detail::kTimestampOracleIncrementReturning, {}, "allocate the commit tsn");
+            backend.Read(kTimestampOracleIncrementReturning, {}, "allocate the commit tsn");
         if (allocated.Rows() == 0) {
           throw MetadataError("metadata: commit sequence row is missing");
         }
         commit_tsn = allocated.Int64At(0, 0, "the allocated commit tsn");
       } else {
-        (void)backend.ExecuteWrite("increment timestamp oracle", detail::kTimestampOracleIncrement,
-                                   {});
-        auto sequence =
-            backend.Read(detail::kTimestampOracleSelect, {}, "read the allocated commit tsn");
+        (void)backend.ExecuteWrite("increment timestamp oracle", kTimestampOracleIncrement, {});
+        auto sequence = backend.Read(kTimestampOracleSelect, {}, "read the allocated commit tsn");
         if (sequence.Rows() == 0) {
           throw MetadataError("metadata: commit sequence row is missing");
         }
         commit_tsn = sequence.Int64At(0, 0, "the allocated commit tsn");
       }
-      (void)backend.ExecuteWrite("record commit timestamp", detail::kTransactionInsertCommit,
+      (void)backend.ExecuteWrite("record commit timestamp", kTransactionInsertCommit,
                                  {ParamNumber(commit_tsn), ParamNumber(NowUnixSeconds())});
       for (const auto& operation : ddl_operations) {
         CommitDdlOperation(backend, txid, now, commit_tsn, snapshot_tsn, operation,
@@ -279,7 +273,7 @@ struct TransactionLifecycle {
       }
       for (const auto& planned : planned_visibility) {
         (void)backend.ExecuteWrite(
-            "record visible dataset version", detail::kTransactionInsertVisible,
+            "record visible dataset version", kTransactionInsertVisible,
             {ParamNumber(planned.table_id), ParamNumber(commit_tsn),
              ParamNumber(planned.visible_version), ParamText(planned.path), ParamText(txid),
              ParamText(planned.memwal_ranges), ParamText(planned.base_publication_kind),
@@ -295,7 +289,7 @@ struct TransactionLifecycle {
             }
           }
           (void)backend.ExecuteWrite(
-              "insert transaction participant", detail::kTransactionInsertParticipantWithRanges,
+              "insert transaction participant", kTransactionInsertParticipantWithRanges,
               {ParamText(txid), ParamNumber(participant.table_id),
                ParamNumber(participant.base_version), ParamNumber(participant.new_version),
                ParamText(participant.path), ParamText(participant.memwal ? "true" : "false"),
@@ -305,18 +299,17 @@ struct TransactionLifecycle {
         for (const auto& participant : participants) {
           if (participant.memwal && !participant.memwal_ranges.empty()) {
             (void)backend.ExecuteWrite("update participant memwal ranges",
-                                       detail::kTransactionUpdateParticipantMemWalRanges,
+                                       kTransactionUpdateParticipantMemWalRanges,
                                        {ParamText(participant.memwal_ranges), ParamText(txid),
                                         ParamNumber(participant.table_id)});
           }
-          (void)backend.ExecuteWrite("mark transaction participant",
-                                     detail::kTransactionMarkParticipant,
+          (void)backend.ExecuteWrite("mark transaction participant", kTransactionMarkParticipant,
                                      {ParamNumber(participant.new_version), ParamText(txid),
                                       ParamNumber(participant.table_id)});
         }
       }
       const auto committed =
-          backend.ExecuteWrite("mark transaction committed", detail::kTransactionMarkCommitted,
+          backend.ExecuteWrite("mark transaction committed", kTransactionMarkCommitted,
                                {ParamNumber(commit_tsn), ParamText(now), ParamText(txid)});
       if (committed != MetadataWriteOutcome::Changed) {
         throw MetadataError("metadata: transaction is not prepared");
@@ -348,51 +341,45 @@ private:
     const auto index_id = operation.index_id;
     const auto index_version = operation.index_version;
     if (action == "CREATE_TABLE") {
-      Writes::RequireRow(backend, detail::kTransactionLiveSchemaById, {ParamNumber(schema_id)},
+      Writes::RequireRow(backend, kTransactionLiveSchemaById, {ParamNumber(schema_id)},
                          "check schema");
-      Writes::RequireNoRow(backend, detail::kProbeTable, {ParamNumber(schema_id), ParamText(name)},
+      Writes::RequireNoRow(backend, kProbeTable, {ParamNumber(schema_id), ParamText(name)},
                            "check table name");
       (void)backend.ExecuteWrite(
-          "commit pending create table", detail::kTransactionCommitCreateTable,
+          "commit pending create table", kTransactionCommitCreateTable,
           {ParamNumber(table_id), ParamNumber(schema_id), ParamText(name), ParamText(location),
            ParamText(now), ParamNumber(dataset_version), ParamNumber(operation.owner_id)});
       Writes::InsertBaselineVisibility(backend, "insert pending table baseline", table_id,
                                        dataset_version, path, txid);
-      (void)backend.ExecuteWrite("record pending table version",
-                                 detail::kObjectVersionInsertTableById,
+      (void)backend.ExecuteWrite("record pending table version", kObjectVersionInsertTableById,
                                  {ParamNumber(commit_tsn), ParamNumber(table_id)});
     } else if (action == "RENAME_TABLE") {
-      Writes::RequireRow(backend, detail::kTransactionLiveTableByIdentity,
+      Writes::RequireRow(backend, kTransactionLiveTableByIdentity,
                          {ParamNumber(table_id), ParamNumber(schema_id), ParamText(name)},
                          "check live table");
       if (name != new_name) {
-        Writes::RequireNoRow(backend, detail::kProbeTable,
-                             {ParamNumber(schema_id), ParamText(new_name)},
+        Writes::RequireNoRow(backend, kProbeTable, {ParamNumber(schema_id), ParamText(new_name)},
                              "check target table name");
       }
       require_table_unchanged(table_id);
-      (void)backend.ExecuteWrite("close renamed table version",
-                                 detail::kObjectVersionCloseTableById,
+      (void)backend.ExecuteWrite("close renamed table version", kObjectVersionCloseTableById,
                                  {ParamNumber(commit_tsn), ParamNumber(table_id)});
-      (void)backend.ExecuteWrite("commit pending rename table",
-                                 detail::kTransactionCommitRenameTable,
+      (void)backend.ExecuteWrite("commit pending rename table", kTransactionCommitRenameTable,
                                  {ParamText(new_name), ParamText(now), ParamNumber(table_id)});
-      (void)backend.ExecuteWrite("record renamed table version",
-                                 detail::kObjectVersionInsertTableById,
+      (void)backend.ExecuteWrite("record renamed table version", kObjectVersionInsertTableById,
                                  {ParamNumber(commit_tsn), ParamNumber(table_id)});
     } else if (action == "CREATE_SCHEMA") {
-      Writes::RequireNoRow(backend, detail::kTransactionLiveSchemaByName,
+      Writes::RequireNoRow(backend, kTransactionLiveSchemaByName,
                            {ParamNumber(catalog_id), ParamText(name)}, "check schema name");
       (void)backend.ExecuteWrite(
-          "commit pending create schema", detail::kTransactionCommitCreateSchema,
+          "commit pending create schema", kTransactionCommitCreateSchema,
           {ParamNumber(schema_id), ParamNumber(catalog_id), ParamText(name), ParamText(location),
            ParamText(now), ParamNumber(operation.owner_id)});
-      (void)backend.ExecuteWrite("record pending schema version",
-                                 detail::kObjectVersionInsertSchemaById,
+      (void)backend.ExecuteWrite("record pending schema version", kObjectVersionInsertSchemaById,
                                  {ParamNumber(commit_tsn), ParamNumber(schema_id)});
     } else if (action == "DROP_SCHEMA") {
       {
-        auto live = backend.Read(detail::kTransactionLiveSchemaByName,
+        auto live = backend.Read(kTransactionLiveSchemaByName,
                                  {ParamNumber(catalog_id), ParamText(name)}, "check live schema");
         const bool missing =
             live.Rows() == 0 || live.Int64At(0, 0, "the live schema id") != schema_id;
@@ -401,61 +388,60 @@ private:
         }
       }
       Writes::RequireNoRow(
-          backend, detail::kTransactionObjectVersionChangedAfterSnapshot,
+          backend, kTransactionObjectVersionChangedAfterSnapshot,
           {ParamNumber(schema_id), ParamNumber(catalog_id), ParamNumber(snapshot_tsn)},
           "check schema changes");
       {
-        auto tables = backend.Read(detail::kTransactionSelectSchemaTableIds,
-                                   {ParamNumber(schema_id)}, "list schema tables");
+        auto tables = backend.Read(kTransactionSelectSchemaTableIds, {ParamNumber(schema_id)},
+                                   "list schema tables");
         const std::vector<int64_t> table_ids = ReadIdColumn(tables, "schema table id");
         for (const auto id : table_ids) {
           require_table_unchanged(id);
-          Writes::RequireNoRow(backend, detail::kTransactionActiveBaseParticipant,
+          Writes::RequireNoRow(backend, kTransactionActiveBaseParticipant,
                                {ParamNumber(id), ParamText(txid)}, "check active base participant");
         }
       }
-      (void)backend.ExecuteWrite("close dropped schema version",
-                                 detail::kObjectVersionCloseSchemaById,
+      (void)backend.ExecuteWrite("close dropped schema version", kObjectVersionCloseSchemaById,
                                  {ParamNumber(commit_tsn), ParamNumber(schema_id)});
       (void)backend.ExecuteWrite("close dropped schema table versions",
-                                 detail::kObjectVersionCloseSchemaTablesById,
+                                 kObjectVersionCloseSchemaTablesById,
                                  {ParamNumber(commit_tsn), ParamNumber(schema_id)});
       (void)backend.ExecuteWrite(
-          "close dropped schema index versions", detail::kCloseIndexVersionsForSchema,
+          "close dropped schema index versions", kCloseIndexVersionsForSchema,
           {ParamNumber(commit_tsn), ParamNumber(catalog_id), ParamText(name)});
-      (void)backend.ExecuteWrite("drop schema indexes", detail::kDeleteSchemaIndexes,
+      (void)backend.ExecuteWrite("drop schema indexes", kDeleteSchemaIndexes,
                                  {ParamText(now), ParamNumber(catalog_id), ParamText(name)});
-      (void)backend.ExecuteWrite("drop schema tables", detail::kDeleteSchemaTables,
+      (void)backend.ExecuteWrite("drop schema tables", kDeleteSchemaTables,
                                  {ParamText(now), ParamNumber(catalog_id), ParamText(name)});
-      (void)backend.ExecuteWrite("drop schema", detail::kDeleteSchema,
+      (void)backend.ExecuteWrite("drop schema", kDeleteSchema,
                                  {ParamText(now), ParamNumber(catalog_id), ParamText(name)});
     } else if (action == "CREATE_INDEX") {
-      Writes::RequireRow(backend, detail::kProbeTableById, {ParamNumber(table_id)}, "check table");
+      Writes::RequireRow(backend, kProbeTableById, {ParamNumber(table_id)}, "check table");
       require_table_unchanged(table_id);
-      Writes::RequireNoRow(backend, detail::kTransactionActiveBaseParticipant,
+      Writes::RequireNoRow(backend, kTransactionActiveBaseParticipant,
                            {ParamNumber(table_id), ParamText(txid)},
                            "check active base participant");
       if (!replace_existing) {
-        Writes::RequireNoRow(backend, detail::kTransactionLiveIndexIdByName, {ParamText(name)},
+        Writes::RequireNoRow(backend, kTransactionLiveIndexIdByName, {ParamText(name)},
                              "check index name");
       }
-      (void)backend.ExecuteWrite("close replaced index versions", detail::kCloseIndexVersionByName,
+      (void)backend.ExecuteWrite("close replaced index versions", kCloseIndexVersionByName,
                                  {ParamNumber(commit_tsn), ParamText(name)});
       (void)backend.ExecuteWrite("delete pending index by name",
-                                 detail::kTransactionCommitDeleteIndexByName, {ParamText(name)});
+                                 kTransactionCommitDeleteIndexByName, {ParamText(name)});
       (void)backend.ExecuteWrite(
-          "commit pending create index", detail::kTransactionCommitInsertIndex,
+          "commit pending create index", kTransactionCommitInsertIndex,
           {ParamNumber(table_id), ParamText(name), ParamText(index_type), ParamText(columns_json),
            ParamText(params_json), ParamText(details_json), ParamText(now)});
       IndexInfo created_index;
       if (backend.ReadIndex(name, created_index)) {
-        (void)backend.ExecuteWrite("record pending index version", detail::kInsertIndexVersionById,
+        (void)backend.ExecuteWrite("record pending index version", kInsertIndexVersionById,
                                    {ParamNumber(commit_tsn), ParamNumber(created_index.id)});
       }
     } else if (action == "DROP_INDEX") {
       {
-        auto live_index = backend.Read(detail::kTransactionLiveIndexVersion,
-                                       {ParamNumber(index_id)}, "check live index");
+        auto live_index =
+            backend.Read(kTransactionLiveIndexVersion, {ParamNumber(index_id)}, "check live index");
         const bool missing = live_index.Rows() == 0 ||
                              live_index.Int64At(0, 0, "the live index version") != index_version;
         if (missing) {
@@ -463,35 +449,33 @@ private:
         }
       }
       require_table_unchanged(table_id);
-      Writes::RequireNoRow(backend, detail::kTransactionActiveBaseParticipant,
+      Writes::RequireNoRow(backend, kTransactionActiveBaseParticipant,
                            {ParamNumber(table_id), ParamText(txid)},
                            "check active base participant");
-      (void)backend.ExecuteWrite("close dropped index version", detail::kCloseIndexVersionById,
+      (void)backend.ExecuteWrite("close dropped index version", kCloseIndexVersionById,
                                  {ParamNumber(commit_tsn), ParamNumber(index_id)});
       const auto dropped =
-          backend.ExecuteWrite("commit pending drop index", detail::kDeleteIndex,
+          backend.ExecuteWrite("commit pending drop index", kDeleteIndex,
                                {ParamNumber(index_id), ParamNumber(index_version)});
       if (dropped != MetadataWriteOutcome::Changed) {
         throw MetadataTransactionConflict();
       }
     } else if (action == "DROP_TABLE") {
-      Writes::RequireRow(backend, detail::kTransactionLiveTableByIdentity,
+      Writes::RequireRow(backend, kTransactionLiveTableByIdentity,
                          {ParamNumber(table_id), ParamNumber(schema_id), ParamText(name)},
                          "check live table");
       require_table_unchanged(table_id);
-      Writes::RequireNoRow(backend, detail::kTransactionActiveBaseParticipant,
+      Writes::RequireNoRow(backend, kTransactionActiveBaseParticipant,
                            {ParamNumber(table_id), ParamText(txid)},
                            "check active base participant");
-      (void)backend.ExecuteWrite("close dropped table version",
-                                 detail::kObjectVersionCloseTableById,
+      (void)backend.ExecuteWrite("close dropped table version", kObjectVersionCloseTableById,
                                  {ParamNumber(commit_tsn), ParamNumber(table_id)});
-      (void)backend.ExecuteWrite("close dropped table index versions",
-                                 detail::kCloseIndexVersionsForTable,
+      (void)backend.ExecuteWrite("close dropped table index versions", kCloseIndexVersionsForTable,
                                  {ParamNumber(commit_tsn), ParamNumber(table_id)});
-      (void)backend.ExecuteWrite("commit pending drop table", detail::kTransactionCommitDropTable,
+      (void)backend.ExecuteWrite("commit pending drop table", kTransactionCommitDropTable,
                                  {ParamText(now), ParamNumber(table_id)});
       (void)backend.ExecuteWrite("tombstone pending drop table indexes",
-                                 detail::kTransactionCommitDropTableIndexes,
+                                 kTransactionCommitDropTableIndexes,
                                  {ParamText(now), ParamNumber(table_id)});
     }
   }

@@ -17,7 +17,9 @@
 #include "hyleon/common/text/whitespace.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
 
-namespace hyleon::pgwire::detail {
+namespace hyleon::pgwire {
+using hyleon::common::FoldAscii;
+using hyleon::common::IsAsciiSpace;
 
 struct TypeAlias {
   std::string_view name;

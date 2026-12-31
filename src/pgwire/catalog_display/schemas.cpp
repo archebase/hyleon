@@ -31,13 +31,10 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "../detail/catalog_display_internal.hpp"
-#include "hyleon/pgwire/catalog_internal.hpp"
+#include "hyleon/common/text/qualified_name.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
-namespace detail {
 
 std::string PgNamespaceSelect() {
   const std::string engine_schemas =
@@ -249,21 +246,6 @@ duckdb::ScalarFunction MakeAclAccessorFunction(const char* name,
       });
 }
 
-std::vector<std::string> SplitQualifiedName(const std::string& text) {
-  std::vector<std::string> parts;
-  std::string current;
-  for (const char character : text) {
-    if (character == '.') {
-      parts.push_back(std::move(current));
-      current.clear();
-    } else {
-      current.push_back(character);
-    }
-  }
-  parts.push_back(std::move(current));
-  return parts;
-}
-
 std::string CurrentDatabaseName(duckdb::ClientContext& context) {
   return duckdb::DatabaseManager::TryGetDefaultDatabase(context).GetIdentifierName();
 }
@@ -341,7 +323,7 @@ const RelationDisplay* ResolveObject(duckdb::ClientContext& context,
     }
     return nullptr;
   }
-  const auto parts = SplitQualifiedName(argument.GetValue<std::string>());
+  const auto parts = ::hyleon::common::SplitQualifiedName(argument.GetValue<std::string>());
   if (kind == PrivilegeObjectKind::Table) {
     std::string catalog_name = CurrentDatabaseName(context);
     std::string schema_name = DefaultSchemaName(context);
@@ -626,8 +608,6 @@ duckdb::ScalarFunction MakeRoleMemberBigintFunction() {
   return MakeFieldAccessorFunction("__hyleon_role_member_bigint",
                                    &CatalogDisplayQueryState::RoleMembers,
                                    duckdb::LogicalType::BIGINT, RoleMemberBigintValue);
-}
-
 }
 
 }

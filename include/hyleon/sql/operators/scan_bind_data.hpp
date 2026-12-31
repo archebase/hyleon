@@ -1,6 +1,6 @@
 #pragma once
 
-#include "hyleon/storage/dataset/dataset_cache.hpp"
+#include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/dataset/partition_scan.hpp"
 
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
@@ -13,11 +13,22 @@
 namespace duckdb {
 class TableCatalogEntry;
 }
-using namespace hyleon::storage;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::TableFunctionData;
 
+using duckdb::ArrowSchemaWrapper;
+using duckdb::ArrowTableSchema;
+using duckdb::ColumnIndex;
+using duckdb::Expression;
+using duckdb::LogicalType;
+using duckdb::optional_ptr;
+using duckdb::shared_ptr;
+using duckdb::TableCatalogEntry;
+using duckdb::unique_ptr;
+using duckdb::vector;
+using hyleon::storage::LanceDatasetCacheEntry;
+using std::string;
 struct LanceScanBindData : public TableFunctionData {
   string file_path;
   bool explain_verbose = false;

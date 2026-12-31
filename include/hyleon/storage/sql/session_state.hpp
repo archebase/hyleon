@@ -5,8 +5,13 @@
 #include "duckdb/storage/object_cache.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
+using duckdb::ClientContextState;
+using duckdb::ObjectCacheEntry;
+using duckdb::optional_idx;
 
+using duckdb::ClientContext;
+using duckdb::shared_ptr;
+using std::string;
 class LanceSharedSessionEntry final : public ObjectCacheEntry {
 public:
   LanceSharedSessionEntry();

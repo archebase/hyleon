@@ -32,8 +32,8 @@ template <class CountTables, class ReadVersion>
 MetadataRegistryState ReadMetadataRegistryState(const CountTables& count_tables,
                                                 const ReadVersion& read_version) {
   MetadataRegistryState registry;
-  registry.version_table_present = count_tables(detail::kCountMetadataVersionTables) > 0;
-  registry.hyleon_table_count = count_tables(detail::kCountMetadataTables);
+  registry.version_table_present = count_tables(kCountMetadataVersionTables) > 0;
+  registry.hyleon_table_count = count_tables(kCountMetadataTables);
   if (registry.version_table_present) {
     registry.recorded_version = read_version();
   }
@@ -44,9 +44,8 @@ template <class CountTables, class ReadVersion>
 void ReadLegacyMetadataRegistryState(MetadataRegistryState& registry,
                                      const CountTables& count_tables,
                                      const ReadVersion& read_version) {
-  registry.legacy_version_table_present =
-      count_tables(detail::kCountLegacyMetadataVersionTables) > 0;
-  registry.legacy_table_count = count_tables(detail::kCountLegacyMetadataTables);
+  registry.legacy_version_table_present = count_tables(kCountLegacyMetadataVersionTables) > 0;
+  registry.legacy_table_count = count_tables(kCountLegacyMetadataTables);
   if (registry.legacy_version_table_present) {
     registry.legacy_recorded_version = read_version();
   }

@@ -23,6 +23,15 @@
 using namespace hyleon::extension;
 
 namespace hyleon::types {
+using duckdb::Allocator;
+using duckdb::ConstantVector;
+using duckdb::count_t;
+using duckdb::FlatVector;
+using duckdb::InvalidInputException;
+using duckdb::SelectionVector;
+using duckdb::string_t;
+using duckdb::StringVector;
+using duckdb::VectorType;
 namespace {
 
 void InitializeIntegers(DataChunk& chunk) {
@@ -59,7 +68,6 @@ void RequireSameDouble(double from_vector, double from_chunk) {
 }
 }
 
-using duckdb::Allocator;
 using duckdb::DataChunk;
 using duckdb::idx_t;
 using duckdb::LogicalType;

@@ -1,12 +1,10 @@
 #pragma once
 
-#include "hyleon/sql/functions/ai_internal.hpp"
+#include "sql/functions/ai/ai_internal.hpp"
 
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
-using namespace hyleon::sql;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
 class LogicalAIProjection : public LogicalExtensionOperator {
 public:

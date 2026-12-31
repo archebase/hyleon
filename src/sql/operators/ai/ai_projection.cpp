@@ -2,9 +2,9 @@
 #include <utility>
 
 #include "hyleon/sql/functions/ai_image_arguments.hpp"
-#include "hyleon/sql/functions/ai_internal.hpp"
 #include "hyleon/sql/functions/ai_options.hpp"
 #include "hyleon/types/hyleon_types.hpp"
+#include "sql/functions/ai/ai_internal.hpp"
 
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"

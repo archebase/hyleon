@@ -9,11 +9,14 @@ namespace duckdb {
 class ClientContext;
 class DatabaseInstance;
 }
-using namespace hyleon::extension;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using duckdb::DatabaseInstance;
+using duckdb::LogicalTypeId;
+using duckdb::Value;
+using hyleon::extension::SessionOptionSpec;
 constexpr const char* kMcapOptionChunkCacheBytes = "mcap_chunk_cache_bytes";
 
 inline const std::array<SessionOptionSpec, 1>& MCAP_OPTIONS() {

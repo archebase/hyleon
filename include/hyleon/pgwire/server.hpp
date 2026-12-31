@@ -50,15 +50,15 @@ struct ServerConfig {
   int write_timeout_ms = 30000;
 };
 
-class Server {
+class PgWireServer {
 public:
-  Server(duckdb::shared_ptr<duckdb::DuckDB> database, ServerConfig config);
-  ~Server();
+  PgWireServer(duckdb::shared_ptr<duckdb::DuckDB> database, ServerConfig config);
+  ~PgWireServer();
 
-  Server(const Server&) = delete;
-  Server& operator=(const Server&) = delete;
-  Server(Server&&) = delete;
-  Server& operator=(Server&&) = delete;
+  PgWireServer(const PgWireServer&) = delete;
+  PgWireServer& operator=(const PgWireServer&) = delete;
+  PgWireServer(PgWireServer&&) = delete;
+  PgWireServer& operator=(PgWireServer&&) = delete;
 
   bool Start(std::string& error);
   void Serve();

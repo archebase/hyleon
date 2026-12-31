@@ -47,15 +47,9 @@ using ::hyleon::metadata::SchemaInfo;
 using ::hyleon::metadata::StatisticsInfo;
 using ::hyleon::metadata::TableInfo;
 
-struct ResolvedTableName {
-  Identifier catalog;
-  Identifier schema;
-  Identifier table;
-
-  [[nodiscard]] string Text() const {
-    return LanceQualifiedNameText(QualifiedName(catalog, schema, table));
-  }
-};
+std::string ResolvedTableName::Text() const {
+  return LanceQualifiedNameText(QualifiedName(catalog, schema, table));
+}
 
 ResolvedTableName NameOfEntry(CatalogEntry& entry) {
   return ResolvedTableName{entry.ParentCatalog().GetName(), entry.ParentSchema().name, entry.name};
@@ -172,20 +166,6 @@ constexpr column_t kAnalyzeFragmentCountColumn = 4;
 constexpr column_t kAnalyzeDiskBytesColumn = 5;
 constexpr column_t kAnalyzeSnapshotIdColumn = 6;
 
-struct HyleonAnalyzeParseData final : public ParserExtensionParseData {
-  QualifiedName table;
-
-  [[nodiscard]] unique_ptr<ParserExtensionParseData> Copy() const override {
-    auto copy = make_uniq<HyleonAnalyzeParseData>();
-    copy->table = table;
-    return copy;
-  }
-
-  [[nodiscard]] string ToString() const override {
-    return "ANALYZE TABLE " + table.ToString();
-  }
-};
-
 struct AnalyzeTableBindData final : public TableFunctionData {
   ResolvedTableName target;
 };
@@ -267,66 +247,4 @@ TableFunction HyleonInternalAnalyzeTableFunction() {
                        AnalyzeTableExecute, AnalyzeTableBind, AnalyzeTableInit);
 }
 
-ParserExtensionPlanResult HyleonAnalyzePlan([[maybe_unused]] ParserExtensionInfo* info,
-                                            ClientContext& context,
-                                            unique_ptr<ParserExtensionParseData> parse_data_p) {
-  auto* parse_data = dynamic_cast<HyleonAnalyzeParseData*>(parse_data_p.get());
-  if (parse_data == nullptr) {
-    throw InternalException("HyleonAnalyzePlan received unexpected parse data");
-  }
-
-  const auto target = ResolveTableName(context, parse_data->table);
-
-  ParserExtensionPlanResult result;
-  result.function = HyleonInternalAnalyzeTableFunction();
-  result.parameters = {Value(target.catalog.GetIdentifierName()),
-                       Value(target.schema.GetIdentifierName()),
-                       Value(target.table.GetIdentifierName())};
-  result.return_type = StatementReturnType::QUERY_RESULT;
-  return result;
-}
-
-void InitializeHyleonAnalyzePlan() {
-  hyleon::sql::InstallStatementParserExtension(
-      hyleon::sql::StatementParserExtension(HyleonAnalyzePlan), HyleonAnalyzePlan);
-}
-
-namespace {
-
-ParserExtension HyleonAnalyzeParserExtension() {
-  return hyleon::sql::StatementParserExtension(HyleonAnalyzePlan);
-}
-
-}
-
-namespace {
-
-arena_ptr<TransformResultValue> FinalizeHyleonAnalyzeTable(PEGTransformer& transformer,
-                                                           ParseResult& parse_result) {
-  auto& list = parse_result.Cast<ListParseResult>();
-  auto data = make_uniq<HyleonAnalyzeParseData>();
-  data->table = transformer.Transform<QualifiedName>(list.GetChild(2));
-  return HyleonExtensionStatementResult(transformer, HyleonAnalyzeParserExtension(),
-                                        std::move(data));
-}
-
-}
-
-vector<GrammarChange> HyleonAnalyzeGrammarChanges() {
-  vector<GrammarChange> changes;
-  changes.push_back(
-      GrammarChange::AddRule("HyleonAnalyzeTableStatement <- 'ANALYZE' 'TABLE' QualifiedName",
-                             StartHyleonRule<FinalizeHyleonAnalyzeTable>));
-  changes.push_back(GrammarChange::PrependChoice("Statement", "HyleonAnalyzeTableStatement"));
-  return changes;
-}
-
-}
-
-namespace hyleon::sql {
-
-vector<GrammarChange> HyleonAnalyzeGrammarChanges() {
-  return ::hyleon::storage::HyleonAnalyzeGrammarChanges();
-}
-
-}
+}  // namespace hyleon::storage

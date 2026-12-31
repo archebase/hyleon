@@ -3,7 +3,7 @@
 #include "hyleon/auth/access_control.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
+#include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/ffi/exception_runner.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"

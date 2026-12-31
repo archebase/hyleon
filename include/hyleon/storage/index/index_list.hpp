@@ -3,8 +3,8 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::ExtensionLoader;
 void RegisterLanceIndexListFunctions(ExtensionLoader& loader);
 
 }

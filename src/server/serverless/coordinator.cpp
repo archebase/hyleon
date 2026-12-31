@@ -25,18 +25,19 @@ bool IsLive(const std::string& phase) {
 
 }
 
-Coordinator::Coordinator(CoordinatorConfig config, TaskStore& store, PodClient& pod_client,
-                         WorkerPodTemplate pod_template)
+ServerlessCoordinator::ServerlessCoordinator(CoordinatorConfig config, ServerlessTaskStore& store,
+                                             ServerlessPodClient& pod_client,
+                                             ServerlessWorkerPodTemplate pod_template)
     : config_(std::move(config)),
       store_(store),
       pod_client_(pod_client),
       pod_template_(std::move(pod_template)) {}
 
-Coordinator::~Coordinator() {
+ServerlessCoordinator::~ServerlessCoordinator() {
   Stop();
 }
 
-void Coordinator::Start() {
+void ServerlessCoordinator::Start() {
   if (reconcile_thread_.joinable()) {
     return;
   }
@@ -44,14 +45,14 @@ void Coordinator::Start() {
   reconcile_thread_ = std::thread([this]() { RunReconcileLoop(); });
 }
 
-void Coordinator::Stop() {
+void ServerlessCoordinator::Stop() {
   stopped_.store(true);
   if (reconcile_thread_.joinable()) {
     reconcile_thread_.join();
   }
 }
 
-void Coordinator::Reconcile() {
+void ServerlessCoordinator::Reconcile() {
   const std::vector<WorkerPodInfo> pods = pod_client_.ListWorkerPods();
   std::set<std::string> live;
   std::set<std::string> all_names;
@@ -65,7 +66,7 @@ void Coordinator::Reconcile() {
     }
   }
 
-  for (const TaskRecord& task : store_.ListRunningTasks()) {
+  for (const ServerlessTaskRecord& task : store_.ListRunningTasks()) {
     if (!task.worker_pod.empty() && live.find(task.worker_pod) != live.end()) {
       continue;
     }
@@ -82,8 +83,8 @@ void Coordinator::Reconcile() {
     try {
       pod_client_.DeleteWorkerPod(name);
     } catch (const std::exception& error) {
-      std::cerr << "hyleon-coordinator: delete dead Worker Pod " << name << ": " << error.what()
-                << '\n';
+      std::cerr << "hyleon-coordinator: delete dead ServerlessWorker Pod " << name << ": "
+                << error.what() << '\n';
     }
   }
 
@@ -104,13 +105,13 @@ void Coordinator::Reconcile() {
       all_names.insert(pod_name);
       ++live_count;
     } catch (const std::exception& error) {
-      std::cerr << "hyleon-coordinator: create Worker Pod " << pod_name << ": " << error.what()
-                << '\n';
+      std::cerr << "hyleon-coordinator: create ServerlessWorker Pod " << pod_name << ": "
+                << error.what() << '\n';
     }
   }
 }
 
-void Coordinator::RunReconcileLoop() {
+void ServerlessCoordinator::RunReconcileLoop() {
   while (!stopped_.load()) {
     try {
       Reconcile();

@@ -4,8 +4,8 @@ class ExtensionLoader;
 #pragma once
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::ExtensionLoader;
 void RegisterMcapSegmentFunctions(ExtensionLoader& loader);
 
 }

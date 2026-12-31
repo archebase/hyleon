@@ -10,9 +10,9 @@
 #include "duckdb/planner/operator/logical_insert.hpp"
 
 #include "hyleon/extension/session_option.hpp"
+#include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/authorization.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"

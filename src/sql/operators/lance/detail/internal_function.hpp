@@ -1,6 +1,6 @@
 #pragma once
 
-#include "hyleon/common/detail/internal_catalog.hpp"
+#include "common/detail/internal_catalog.hpp"
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {

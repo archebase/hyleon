@@ -23,13 +23,26 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-using namespace hyleon::media;
-using namespace hyleon::storage;
-using namespace hyleon::types;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::ClientContext;
+using duckdb::InvalidInputException;
+using duckdb::make_uniq;
+using duckdb::TableFilterSet;
+using duckdb::TableFunction;
+using duckdb::TableFunctionBindInput;
+using duckdb::TableFunctionData;
+using duckdb::TableFunctionInitInput;
+using duckdb::TableFunctionInput;
+using duckdb::Value;
+using hyleon::storage::LanceObjectLocation;
+using hyleon::types::BlobValue;
 
+using duckdb::Expression;
+using duckdb::FunctionData;
+using duckdb::LogicalGet;
+using duckdb::unique_ptr;
+using duckdb::vector;
 inline int64_t CheckedNs(uint64_t nanos) {
   if (nanos > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
     throw InvalidInputException(

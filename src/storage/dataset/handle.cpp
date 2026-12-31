@@ -3,8 +3,8 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/storage/location/uri_scheme.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
-#include "hyleon/storage/sql/uri_scheme.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -21,7 +21,7 @@
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/common/text/uri.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/storage/storage_path.hpp"
+#include "hyleon/storage/io/storage_path.hpp"
 
 #include <algorithm>
 #include <cstddef>

@@ -23,7 +23,7 @@ using namespace ::hyleon::common;
 using namespace ::hyleon::pgwire;
 using namespace ::hyleon::testing;
 
-namespace hyleon::pgwire::detail {
+namespace hyleon::pgwire {
 
 bool ReadTextRecord(std::istream& in, bool& done, std::string& record, bool& complete,
                     std::string& message);
@@ -37,7 +37,7 @@ using ::hyleon::pgwire::CopyInWriter;
 using ::hyleon::pgwire::CopyOptions;
 using ::hyleon::pgwire::CopyRequest;
 using ::hyleon::pgwire::CopyTempFiles;
-using ::hyleon::pgwire::detail::ReadTextRecord;
+using ::hyleon::pgwire::ReadTextRecord;
 using ::hyleon::testing::BinaryCopyRecords;
 using ::hyleon::testing::ByteaColumns;
 using ::hyleon::testing::CatalogDeployment;
@@ -488,13 +488,13 @@ TEST_CASE("a session clears the temp directory the process already set for COPY"
     duckdb::Connection scope(engine);
     CopyError error;
     std::string resolved;
-    REQUIRE_FALSE(::hyleon::pgwire::detail::CurrentTempDirectory(scope, resolved, error));
+    REQUIRE_FALSE(::hyleon::pgwire::CurrentTempDirectory(scope, resolved, error));
     REQUIRE((error.sqlstate == std::string(::hyleon::common::kIoError)));
     REQUIRE((error.message.find("is not an absolute path to a directory") != std::string::npos));
     REQUIRE((!scope.Query("SET temp_directory = ''")->HasError()));
     resolved.clear();
     error = {};
-    REQUIRE((::hyleon::pgwire::detail::CurrentTempDirectory(scope, resolved, error)));
+    REQUIRE((::hyleon::pgwire::CurrentTempDirectory(scope, resolved, error)));
     REQUIRE((resolved.empty()));
   }
   std::filesystem::remove_all(directory);
@@ -513,16 +513,15 @@ TEST_CASE("COPY reads the intermediate file directory from the session setting",
       (!table.Connection().Query("SET temp_directory = '" + directory.string() + "'")->HasError()));
   temp_directory.clear();
   temp_error = {};
-  REQUIRE((::hyleon::pgwire::detail::CurrentTempDirectory(table.Connection(), temp_directory,
-                                                          temp_error)));
+  REQUIRE((::hyleon::pgwire::CurrentTempDirectory(table.Connection(), temp_directory, temp_error)));
   REQUIRE((temp_directory == directory.string()));
   temp_error = {};
   temp_directory.clear();
   REQUIRE((!table.Connection().Query("SET temp_directory = '.tmp'")->HasError()));
   temp_directory.clear();
   temp_error = {};
-  REQUIRE_FALSE(::hyleon::pgwire::detail::CurrentTempDirectory(table.Connection(), temp_directory,
-                                                               temp_error));
+  REQUIRE_FALSE(
+      ::hyleon::pgwire::CurrentTempDirectory(table.Connection(), temp_directory, temp_error));
   REQUIRE((temp_directory.empty()));
   REQUIRE((temp_error.sqlstate == std::string(::hyleon::common::kIoError)));
   REQUIRE((temp_error.message.find("is not an absolute path to a directory") != std::string::npos));

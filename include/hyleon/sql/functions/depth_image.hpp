@@ -4,11 +4,10 @@
 #include "hyleon/types/hyleon_types.hpp"
 
 #include <cstdint>
-using namespace hyleon::types;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using std::string;
 enum class DepthCodec : std::uint8_t { RVL, PNG, FFV1 };
 
 string CompressDepthPng(const string& depth, DepthSize size);

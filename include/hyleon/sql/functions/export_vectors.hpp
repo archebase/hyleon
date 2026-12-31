@@ -10,8 +10,17 @@
 #include "duckdb/common/vector/string_vector.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::DataChunk;
+using duckdb::idx_t;
+using duckdb::InternalException;
+using duckdb::list_entry_t;
+using duckdb::string_t;
 
+using duckdb::ListVector;
+using duckdb::optional_ptr;
+using duckdb::PhysicalType;
+using duckdb::UnifiedVectorFormat;
+using duckdb::Vector;
 class ExportColumn {
 public:
   ExportColumn(DataChunk& chunk, idx_t column) : ExportColumn(chunk.data[column]) {}

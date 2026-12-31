@@ -8,7 +8,6 @@
 #include "hyleon/common/text/ascii_case.hpp"
 
 namespace hyleon::common {
-using namespace ::duckdb;
 
 inline constexpr std::string_view kUriFileScheme = "file";
 inline constexpr std::string_view kUriSchemeSeparator = "://";

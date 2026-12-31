@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-#include "hyleon/pgwire/catalog_internal.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 
 namespace hyleon::pgwire {
 

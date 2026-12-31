@@ -26,10 +26,6 @@ using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
-using namespace detail;
-
-namespace detail {
-
 size_t SkipBlankTokens(const TokenView& tokens, size_t token) {
   while (token < tokens.size() && StartsWithSpace(tokens[token].text)) {
     token++;
@@ -408,8 +404,6 @@ std::string RewriteExplainTiming(std::string_view sql) {
   }
   rewritten += sql.substr(close);
   return rewritten;
-}
-
 }
 
 std::optional<std::string> RewriteUseSystem(std::string_view sql) {

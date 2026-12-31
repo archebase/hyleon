@@ -36,9 +36,6 @@
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
 namespace {
 
 bool IsStartupOptionName(std::string_view name) {
@@ -160,7 +157,7 @@ std::string RemoteAddress(int client_fd) {
 
 }
 
-void Server::SharedState::RunClient(const ClientConnection& connection) {
+void PgWireServer::SharedState::RunClient(const ClientConnection& connection) {
   auto& timeouts = CurrentSocketTimeouts();
   timeouts.connect_ms = config_.connect_timeout_ms;
   timeouts.idle_ms = config_.idle_timeout_ms;
@@ -186,7 +183,7 @@ void Server::SharedState::RunClient(const ClientConnection& connection) {
   }
   UnregisterConnection(connection.connection_id);
 }
-void Server::SharedState::RefuseClient(int client_fd) {
+void PgWireServer::SharedState::RefuseClient(int client_fd) {
   StartupMessage startup;
   CancelKey cancel;
   std::string error;
@@ -201,7 +198,7 @@ void ServeMessages(int client_fd, Session& session, SocketSink& sink, size_t max
 
 }
 
-void Server::SharedState::HandleClient(int client_fd) {
+void PgWireServer::SharedState::HandleClient(int client_fd) {
   auto& timeouts = CurrentSocketTimeouts();
   SocketSink sink(client_fd, timeouts.write_ms);
 

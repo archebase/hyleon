@@ -11,13 +11,13 @@ WriteResult MetadataWrites<Backend>::GrantRole(Backend& backend, int64_t role_id
   bool missing = false;
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    if (!backend.ReadExists(detail::kProbeRoleById, {ParamNumber(role_id)}) ||
-        !backend.ReadExists(detail::kProbeRoleById, {ParamNumber(member_id)}) ||
-        !backend.ReadExists(detail::kProbeRoleById, {ParamNumber(grantor_id)})) {
+    if (!backend.ReadExists(kProbeRoleById, {ParamNumber(role_id)}) ||
+        !backend.ReadExists(kProbeRoleById, {ParamNumber(member_id)}) ||
+        !backend.ReadExists(kProbeRoleById, {ParamNumber(grantor_id)})) {
       missing = true;
       return;
     }
-    auto rows = backend.Read(detail::kListRoleMembers, {}, "list role members");
+    auto rows = backend.Read(kListRoleMembers, {}, "list role members");
     const auto existing = ReadRoleMemberRows(rows);
     std::vector<int64_t> pending{role_id};
     std::vector<int64_t> seen;
@@ -40,7 +40,7 @@ WriteResult MetadataWrites<Backend>::GrantRole(Backend& backend, int64_t role_id
       }
     }
     outcome = backend.ExecuteWrite(
-        "grant role", detail::kInsertRoleMember,
+        "grant role", kInsertRoleMember,
         {ParamNumber(role_id), ParamNumber(member_id), ParamNumber(grantor_id)});
   });
   if (missing) {
@@ -63,7 +63,7 @@ WriteResult MetadataWrites<Backend>::RevokeRole(Backend& backend, int64_t role_i
                                                 int64_t member_id) {
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    outcome = backend.ExecuteWrite("revoke role", detail::kDeleteRoleMember,
+    outcome = backend.ExecuteWrite("revoke role", kDeleteRoleMember,
                                    {ParamNumber(role_id), ParamNumber(member_id)});
   });
   return outcome == MetadataWriteOutcome::Changed ? WriteResult::Changed : WriteResult::NotFound;
@@ -71,14 +71,14 @@ WriteResult MetadataWrites<Backend>::RevokeRole(Backend& backend, int64_t role_i
 
 template <class Backend>
 std::vector<RoleMemberInfo> MetadataWrites<Backend>::ListRoleMembers(Backend& backend) {
-  auto rows = backend.Read(detail::kListRoleMembers, {}, "list role members");
+  auto rows = backend.Read(kListRoleMembers, {}, "list role members");
   return ReadRoleMemberRows(rows);
 }
 
 template <class Backend>
 std::vector<RoleMemberInfo> MetadataWrites<Backend>::ListRoleMembersForMember(Backend& backend,
                                                                               int64_t member_id) {
-  auto rows = backend.Read(detail::kListRoleMembersForMember, {ParamNumber(member_id)},
+  auto rows = backend.Read(kListRoleMembersForMember, {ParamNumber(member_id)},
                            "list role memberships of a member");
   return ReadRoleMemberRows(rows);
 }
@@ -90,7 +90,7 @@ WriteResult MetadataWrites<Backend>::GrantPrivilege(Backend& backend,
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
     outcome =
-        backend.ExecuteWrite("grant privilege", detail::kInsertPrivilege,
+        backend.ExecuteWrite("grant privilege", kInsertPrivilege,
                              {ParamText(privilege.object_type), ParamNumber(privilege.object_id),
                               ParamNumber(privilege.role_id), ParamText(privilege.privilege),
                               ParamNumber(privilege.grantor_id)});
@@ -105,7 +105,7 @@ WriteResult MetadataWrites<Backend>::RevokePrivilege(Backend& backend, std::stri
   RequirePrivilegeObjectType(object_type);
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    outcome = backend.ExecuteWrite("revoke privilege", detail::kDeletePrivilege,
+    outcome = backend.ExecuteWrite("revoke privilege", kDeletePrivilege,
                                    {ParamText(std::string(object_type)), ParamNumber(object_id),
                                     ParamNumber(role_id), ParamText(std::string(privilege))});
   });
@@ -117,17 +117,17 @@ std::vector<PrivilegeInfo> MetadataWrites<Backend>::ListPrivileges(Backend& back
                                                                    std::string_view object_type,
                                                                    int64_t object_id) {
   RequirePrivilegeObjectType(object_type);
-  auto rows = backend.Read(detail::kListPrivileges,
-                           {ParamText(std::string(object_type)), ParamNumber(object_id)},
-                           "list privileges");
+  auto rows =
+      backend.Read(kListPrivileges, {ParamText(std::string(object_type)), ParamNumber(object_id)},
+                   "list privileges");
   return ReadPrivilegeRows(rows);
 }
 
 template <class Backend>
 std::vector<PrivilegeInfo> MetadataWrites<Backend>::ListPrivilegesForRole(Backend& backend,
                                                                           int64_t role_id) {
-  auto rows = backend.Read(detail::kListPrivilegesForRole, {ParamNumber(role_id)},
-                           "list privileges of a role");
+  auto rows =
+      backend.Read(kListPrivilegesForRole, {ParamNumber(role_id)}, "list privileges of a role");
   return ReadPrivilegeRows(rows);
 }
 
@@ -138,14 +138,14 @@ WriteResult MetadataWrites<Backend>::SetOwner(Backend& backend, std::string_view
   const char* statement = nullptr;
   const char* probe = nullptr;
   if (object_type == "catalog") {
-    statement = detail::kSetCatalogOwner;
-    probe = detail::kProbeCatalogId;
+    statement = kSetCatalogOwner;
+    probe = kProbeCatalogId;
   } else if (object_type == "schema") {
-    statement = detail::kSetSchemaOwner;
-    probe = detail::kProbeSchemaId;
+    statement = kSetSchemaOwner;
+    probe = kProbeSchemaId;
   } else {
-    statement = detail::kSetTableOwner;
-    probe = detail::kProbeAnyTableId;
+    statement = kSetTableOwner;
+    probe = kProbeAnyTableId;
   }
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
@@ -163,16 +163,15 @@ template <class Backend>
 int64_t MetadataWrites<Backend>::ClaimUnownedObjects(Backend& backend, int64_t owner_id) {
   int64_t claimed = 0;
   RunMetadataTransaction(backend, [&]() {
-    auto catalogs = backend.Read(detail::kListUnownedCatalogIds, {}, "list unowned catalogs");
-    auto schemas = backend.Read(detail::kListUnownedSchemaIds, {}, "list unowned schemas");
-    auto tables = backend.Read(detail::kListUnownedTableIds, {}, "list unowned tables");
+    auto catalogs = backend.Read(kListUnownedCatalogIds, {}, "list unowned catalogs");
+    auto schemas = backend.Read(kListUnownedSchemaIds, {}, "list unowned schemas");
+    auto tables = backend.Read(kListUnownedTableIds, {}, "list unowned tables");
     claimed = static_cast<int64_t>(catalogs.Rows() + schemas.Rows() + tables.Rows());
-    (void)backend.ExecuteWrite("claim unowned catalogs", detail::kClaimUnownedCatalog,
+    (void)backend.ExecuteWrite("claim unowned catalogs", kClaimUnownedCatalog,
                                {ParamNumber(owner_id)});
-    (void)backend.ExecuteWrite("claim unowned schemas", detail::kClaimUnownedSchema,
+    (void)backend.ExecuteWrite("claim unowned schemas", kClaimUnownedSchema,
                                {ParamNumber(owner_id)});
-    (void)backend.ExecuteWrite("claim unowned tables", detail::kClaimUnownedTable,
-                               {ParamNumber(owner_id)});
+    (void)backend.ExecuteWrite("claim unowned tables", kClaimUnownedTable, {ParamNumber(owner_id)});
   });
   return claimed;
 }
@@ -184,9 +183,8 @@ WriteResult MetadataWrites<Backend>::DeletePrivilegesForObject(Backend& backend,
   RequirePrivilegeObjectType(object_type);
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    outcome =
-        backend.ExecuteWrite("delete privileges of an object", detail::kDeletePrivilegesForObject,
-                             {ParamText(std::string(object_type)), ParamNumber(object_id)});
+    outcome = backend.ExecuteWrite("delete privileges of an object", kDeletePrivilegesForObject,
+                                   {ParamText(std::string(object_type)), ParamNumber(object_id)});
   });
   return outcome == MetadataWriteOutcome::Changed ? WriteResult::Changed : WriteResult::Unchanged;
 }

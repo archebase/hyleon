@@ -2,12 +2,13 @@
 
 #include "hyleon/media/resize_options.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-using namespace hyleon::media;
-using namespace hyleon::types;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::idx_t;
+using hyleon::media::ResizeOptions;
+using hyleon::types::ImageValue;
+using std::string;
 struct GrayPlaneView {
   const char* data = nullptr;
   idx_t size = 0;

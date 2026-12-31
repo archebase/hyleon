@@ -1,13 +1,13 @@
 #include "../detail/json_compat.hpp"
 #include "../detail/numeric_quotient.hpp"
-#include "hyleon/common/detail/internal_catalog.hpp"
-#include "hyleon/common/detail/internal_names.hpp"
+#include "common/detail/internal_catalog.hpp"
+#include "common/detail/internal_names.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/pgwire/catalog_compat.hpp"
 #include "hyleon/pgwire/catalog_display.hpp"
-#include "hyleon/pgwire/catalog_internal.hpp"
 #include "hyleon/pgwire/pg_settings_catalog.hpp"
 #include "hyleon/pgwire/pg_system_views.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 
 #include <duckdb/common/constants.hpp>
 #include <duckdb/common/enums/statement_type.hpp>
@@ -36,10 +36,6 @@ using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
-using namespace detail;
-
-namespace detail {
-
 bool RequireDuckDbCatalog(duckdb::Connection& connection, std::string& error) {
   auto result = connection.Query(
       "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'duckdb_tables'");
@@ -59,8 +55,6 @@ void DropInternalView(duckdb::CatalogTransaction transaction, duckdb::SchemaCata
   CreateInternalView(transaction, schema, name, "SELECT 1");
   duck_schema->GetCatalogSet(duckdb::CatalogType::VIEW_ENTRY)
       .DropEntry(transaction, duckdb::Identifier(name), true, true);
-}
-
 }
 
 bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_view user,

@@ -6,11 +6,11 @@
 #include <cstdint>
 #include <string>
 #include <vector>
-using namespace ::hyleon::metadata;
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using std::string;
 struct LanceRegistryCatalog {
   int64_t catalog_id = 0;
   string name;

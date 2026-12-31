@@ -32,7 +32,7 @@
 #include "duckdb/function/copy_function.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
-#include "hyleon/storage/io_transfer.hpp"
+#include "hyleon/storage/io/io_transfer.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::storage;

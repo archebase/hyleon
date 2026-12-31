@@ -8,7 +8,6 @@
 #include "duckdb.hpp"
 
 #include "hyleon/metadata/metadata_store.hpp"
-using namespace ::hyleon::metadata;
 
 namespace hyleon::server {
 

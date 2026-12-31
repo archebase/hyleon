@@ -10,8 +10,8 @@
 #include <span>
 #include <unordered_map>
 #include "hyleon/extension/scalar_function_factory.hpp"
-#include "hyleon/storage/cache_eviction.hpp"
-#include "hyleon/storage/object_cache_generation.hpp"
+#include "hyleon/storage/cache/cache_eviction.hpp"
+#include "hyleon/storage/cache/object_cache_generation.hpp"
 
 #include "hyleon/media/camera_geometry.hpp"
 #include "hyleon/sql/functions/image_decode.hpp"

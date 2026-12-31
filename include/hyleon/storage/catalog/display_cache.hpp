@@ -9,7 +9,6 @@
 #include "hyleon/pgwire/catalog_display.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
 enum class FragmentCacheWriteOutcome : std::uint8_t { Changed, CacheHit, Conflict, NotFound };
 

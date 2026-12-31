@@ -9,13 +9,16 @@
 #include "hyleon/metadata/metadata_store.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
+using duckdb::Catalog;
+using duckdb::CatalogEntry;
+using duckdb::ClientContext;
+using duckdb::TableCatalogEntry;
+using duckdb::vector;
+using std::string;
 class LanceTableEntry;
 }
 
 namespace hyleon::storage {
-
-using ::hyleon::storage::LanceTableEntry;
 
 int64_t LanceResolveTableSnapshotVersion(ClientContext& context, const LanceTableEntry& table);
 

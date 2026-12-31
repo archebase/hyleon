@@ -3,14 +3,19 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 namespace hyleon::storage {
-using namespace ::duckdb;
+using duckdb::Catalog;
+using duckdb::ClientContext;
+using duckdb::LogicalInsert;
+using duckdb::optional_ptr;
+using duckdb::PhysicalOperator;
+using duckdb::PhysicalPlanGenerator;
+using duckdb::vector;
+using std::string;
 class LanceTableEntry;
 }
-using ::hyleon::storage::LanceTableEntry;
 namespace hyleon::metadata {
 class MetadataStore;
 }
-using ::hyleon::metadata::MetadataStore;
 namespace duckdb {
 class LogicalInsert;
 class PhysicalPlanGenerator;

@@ -9,11 +9,8 @@
 #include "duckdb/planner/planner_extension.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
-using namespace ::hyleon::metadata;
-using namespace ::hyleon::pgwire;
 
 namespace hyleon::auth {
-using namespace ::duckdb;
 
 bool IsInternalSession(duckdb::ClientContext& context);
 std::optional<::hyleon::metadata::RoleInfo> CurrentRole(duckdb::ClientContext& context);

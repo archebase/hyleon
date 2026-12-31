@@ -13,11 +13,11 @@
 #include <utility>
 #include <vector>
 
+#include "common/detail/internal_names.hpp"
 #include "detail/sql_escapes.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/sql_statement.hpp"
-#include "hyleon/common/detail/internal_names.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/numeric_text.hpp"

@@ -92,9 +92,6 @@
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
 namespace {
 
 std::string BinaryTypeLabel(uint32_t type_oid) {

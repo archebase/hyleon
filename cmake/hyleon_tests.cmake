@@ -178,7 +178,7 @@ function(hyleon_add_cxx_tests_target)
   list(REMOVE_DUPLICATES libraries)
   list(REMOVE_DUPLICATES includes)
   add_executable(hyleon_tests ${sources})
-  target_include_directories(hyleon_tests PRIVATE "${HYLEON_SOURCE_INCLUDE_DIR}" ${HYLEON_TEST_PUBLIC_INCLUDE_DIRS} ${includes})
+  target_include_directories(hyleon_tests PRIVATE "${HYLEON_SOURCE_INCLUDE_DIR}" "${CMAKE_SOURCE_DIR}/src" ${HYLEON_TEST_PUBLIC_INCLUDE_DIRS} ${includes})
   target_compile_definitions(hyleon_tests PRIVATE HYLEON_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   target_precompile_headers(
     hyleon_tests PRIVATE

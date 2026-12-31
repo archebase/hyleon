@@ -16,7 +16,7 @@
 #include "hyleon/pgwire/types.hpp"
 #include "hyleon/pgwire/values.hpp"
 
-namespace hyleon::pgwire::detail {
+namespace hyleon::pgwire {
 
 using namespace ::hyleon::common;
 

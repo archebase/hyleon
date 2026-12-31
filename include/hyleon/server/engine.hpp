@@ -11,7 +11,6 @@
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/server/config.hpp"
 #include "hyleon/server/startup.hpp"
-using namespace ::hyleon::metadata;
 
 namespace hyleon::server {
 

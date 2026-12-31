@@ -322,7 +322,7 @@ void* InitializeCurl() {
 
 }
 
-KubernetesPodClient::KubernetesPodClient(const CoordinatorConfig& config)
+ServerlessKubernetesPodClient::ServerlessKubernetesPodClient(const CoordinatorConfig& config)
     : access_(LoadKubernetesAccess(config)),
       namespace_(config.worker_namespace),
       curl_(InitializeCurl()) {
@@ -331,27 +331,27 @@ KubernetesPodClient::KubernetesPodClient(const CoordinatorConfig& config)
   }
 }
 
-KubernetesPodClient::~KubernetesPodClient() {
+ServerlessKubernetesPodClient::~ServerlessKubernetesPodClient() {
   if (curl_ != nullptr) {
     curl_easy_cleanup(static_cast<CURL*>(curl_));
   }
 }
 
-std::vector<WorkerPodInfo> KubernetesPodClient::ListWorkerPods() {
+std::vector<WorkerPodInfo> ServerlessKubernetesPodClient::ListWorkerPods() {
   const HttpResponse response =
       Perform(static_cast<CURL*>(curl_), access_, "GET", NamespacePrefix(namespace_), "");
   if (!response.error.empty()) {
-    throw PodClientError("list Worker Pods: " + response.error);
+    throw PodClientError("list ServerlessWorker Pods: " + response.error);
   }
   if (response.status != 200) {
-    throw PodClientError("list Worker Pods returned HTTP " + std::to_string(response.status) +
-                         ": " + response.body.substr(0, 500));
+    throw PodClientError("list ServerlessWorker Pods returned HTTP " +
+                         std::to_string(response.status) + ": " + response.body.substr(0, 500));
   }
   return ParseWorkerPods(response.body);
 }
 
-void KubernetesPodClient::CreateWorkerPod(const std::string& pod_name,
-                                          const WorkerPodTemplate& pod_template) {
+void ServerlessKubernetesPodClient::CreateWorkerPod(
+    const std::string& pod_name, const ServerlessWorkerPodTemplate& pod_template) {
   const std::string body = pod_template.Render(pod_name);
   const HttpResponse response =
       Perform(static_cast<CURL*>(curl_), access_, "POST", NamespacePrefix(namespace_), body);
@@ -365,7 +365,7 @@ void KubernetesPodClient::CreateWorkerPod(const std::string& pod_name,
   }
 }
 
-void KubernetesPodClient::DeleteWorkerPod(const std::string& pod_name) {
+void ServerlessKubernetesPodClient::DeleteWorkerPod(const std::string& pod_name) {
   const std::string body = R"({"apiVersion":"v1","kind":"DeleteOptions","gracePeriodSeconds":0})";
   const HttpResponse response = Perform(static_cast<CURL*>(curl_), access_, "DELETE",
                                         NamespacePrefix(namespace_) + "/" + pod_name, body);
@@ -378,8 +378,8 @@ void KubernetesPodClient::DeleteWorkerPod(const std::string& pod_name) {
   }
 }
 
-std::unique_ptr<PodClient> MakeKubernetesPodClient(const CoordinatorConfig& config) {
-  return std::make_unique<KubernetesPodClient>(config);
+std::unique_ptr<ServerlessPodClient> MakeKubernetesPodClient(const CoordinatorConfig& config) {
+  return std::make_unique<ServerlessKubernetesPodClient>(config);
 }
 
 }

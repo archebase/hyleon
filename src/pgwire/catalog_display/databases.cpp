@@ -29,13 +29,9 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "../detail/catalog_display_internal.hpp"
-#include "hyleon/pgwire/catalog_internal.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
-namespace detail {
 
 std::string PgDatabaseSelect() {
   const std::string registry = "pg_catalog." + std::string(kRelationRegistryView);
@@ -197,8 +193,6 @@ void CreateDisplayMacros(duckdb::CatalogTransaction transaction,
       "(arg1, arg2, arg3 := NULL) AS CASE WHEN arg3 IS NULL THEN "
       "pg_catalog.__hyleon_has_database_privilege(current_user(), arg1, arg2) ELSE "
       "pg_catalog.__hyleon_has_database_privilege(arg1, arg2, arg3) END");
-}
-
 }
 
 void SetCatalogDisplaySource(std::shared_ptr<CatalogDisplaySource> source) {

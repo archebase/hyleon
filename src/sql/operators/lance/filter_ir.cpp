@@ -15,7 +15,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "hyleon/sql/operators/expr_ir.hpp"
-#include "hyleon/sql/operators/pushdown_guard.hpp"
+#include "hyleon/sql/optimizer/pushdown_guard.hpp"
 #include "hyleon/storage/ffi/probe_guard.hpp"
 #include "hyleon/storage/lance_common.hpp"
 

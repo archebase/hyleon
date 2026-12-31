@@ -257,86 +257,84 @@ WriteResult MetadataWrites<Backend>::ClassifyWriteOrAbsent(
 template <class Backend>
 void MetadataWrites<Backend>::RecordSchemaVersion(Backend& backend, int64_t catalog_id,
                                                   const std::string& name, int64_t tsn) {
-  (void)backend.ExecuteWrite("record schema version", detail::kObjectVersionInsertSchemaByName,
+  (void)backend.ExecuteWrite("record schema version", kObjectVersionInsertSchemaByName,
                              {ParamNumber(tsn), ParamNumber(catalog_id), ParamText(name)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::RecordTableVersion(Backend& backend, int64_t schema_id,
                                                  const std::string& name, int64_t tsn) {
-  (void)backend.ExecuteWrite("record table version", detail::kObjectVersionInsertTableByName,
+  (void)backend.ExecuteWrite("record table version", kObjectVersionInsertTableByName,
                              {ParamNumber(tsn), ParamNumber(schema_id), ParamText(name)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::CloseSchemaVersions(Backend& backend, int64_t catalog_id,
                                                   const std::string& name, int64_t tsn) {
-  (void)backend.ExecuteWrite("close schema version", detail::kObjectVersionCloseSchemaByName,
+  (void)backend.ExecuteWrite("close schema version", kObjectVersionCloseSchemaByName,
                              {ParamNumber(tsn), ParamNumber(catalog_id), ParamText(name)});
-  (void)backend.ExecuteWrite("close schema table versions",
-                             detail::kObjectVersionCloseSchemaTablesByName,
+  (void)backend.ExecuteWrite("close schema table versions", kObjectVersionCloseSchemaTablesByName,
                              {ParamNumber(tsn), ParamNumber(catalog_id), ParamText(name)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::CloseTableVersions(Backend& backend, int64_t schema_id,
                                                  const std::string& name, int64_t tsn) {
-  (void)backend.ExecuteWrite("close table version", detail::kObjectVersionCloseTableByName,
+  (void)backend.ExecuteWrite("close table version", kObjectVersionCloseTableByName,
                              {ParamNumber(tsn), ParamNumber(schema_id), ParamText(name)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::RecordIndexVersion(Backend& backend, int64_t index_id, int64_t tsn) {
-  (void)backend.ExecuteWrite("record index version", detail::kInsertIndexVersionById,
+  (void)backend.ExecuteWrite("record index version", kInsertIndexVersionById,
                              {ParamNumber(tsn), ParamNumber(index_id)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::CloseIndexVersion(Backend& backend, int64_t index_id, int64_t tsn) {
-  (void)backend.ExecuteWrite("close index version", detail::kCloseIndexVersionById,
+  (void)backend.ExecuteWrite("close index version", kCloseIndexVersionById,
                              {ParamNumber(tsn), ParamNumber(index_id)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::CloseIndexVersionByName(Backend& backend, const std::string& name,
                                                       int64_t tsn) {
-  (void)backend.ExecuteWrite("close index version by name", detail::kCloseIndexVersionByName,
+  (void)backend.ExecuteWrite("close index version by name", kCloseIndexVersionByName,
                              {ParamNumber(tsn), ParamText(name)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::CloseIndexVersionsForTable(Backend& backend, int64_t table_id,
                                                          int64_t tsn) {
-  (void)backend.ExecuteWrite("close table index versions", detail::kCloseIndexVersionsForTable,
+  (void)backend.ExecuteWrite("close table index versions", kCloseIndexVersionsForTable,
                              {ParamNumber(tsn), ParamNumber(table_id)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::CloseIndexVersionsForTableName(Backend& backend, int64_t schema_id,
                                                              const std::string& name, int64_t tsn) {
-  (void)backend.ExecuteWrite("close table index versions by name",
-                             detail::kCloseIndexVersionsForTableName,
+  (void)backend.ExecuteWrite("close table index versions by name", kCloseIndexVersionsForTableName,
                              {ParamNumber(tsn), ParamNumber(schema_id), ParamText(name)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::CloseIndexVersionsForSchema(Backend& backend, int64_t catalog_id,
                                                           const std::string& name, int64_t tsn) {
-  (void)backend.ExecuteWrite("close schema index versions", detail::kCloseIndexVersionsForSchema,
+  (void)backend.ExecuteWrite("close schema index versions", kCloseIndexVersionsForSchema,
                              {ParamNumber(tsn), ParamNumber(catalog_id), ParamText(name)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::CloseIndexVersionsForCatalog(Backend& backend,
                                                            const std::string& name, int64_t tsn) {
-  (void)backend.ExecuteWrite("close catalog index versions", detail::kCloseIndexVersionsForCatalog,
+  (void)backend.ExecuteWrite("close catalog index versions", kCloseIndexVersionsForCatalog,
                              {ParamNumber(tsn), ParamText(name)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::RecordIndexVersionsForTable(Backend& backend, int64_t table_id,
                                                           int64_t tsn) {
-  (void)backend.ExecuteWrite("record table index versions", detail::kInsertIndexVersionsForTable,
+  (void)backend.ExecuteWrite("record table index versions", kInsertIndexVersionsForTable,
                              {ParamNumber(tsn), ParamNumber(table_id)});
 }
 
@@ -345,22 +343,21 @@ void MetadataWrites<Backend>::RecordIndexVersionsForTableName(Backend& backend, 
                                                               const std::string& name,
                                                               int64_t tsn) {
   (void)backend.ExecuteWrite("record table index versions by name",
-                             detail::kInsertIndexVersionsForTableName,
+                             kInsertIndexVersionsForTableName,
                              {ParamNumber(tsn), ParamNumber(schema_id), ParamText(name)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::RecordIndexVersionsForSchema(Backend& backend, int64_t catalog_id,
                                                            const std::string& name, int64_t tsn) {
-  (void)backend.ExecuteWrite("record schema index versions", detail::kInsertIndexVersionsForSchema,
+  (void)backend.ExecuteWrite("record schema index versions", kInsertIndexVersionsForSchema,
                              {ParamNumber(tsn), ParamNumber(catalog_id), ParamText(name)});
 }
 
 template <class Backend>
 void MetadataWrites<Backend>::RecordIndexVersionsForCatalog(Backend& backend,
                                                             const std::string& name, int64_t tsn) {
-  (void)backend.ExecuteWrite("record catalog index versions",
-                             detail::kInsertIndexVersionsForCatalog,
+  (void)backend.ExecuteWrite("record catalog index versions", kInsertIndexVersionsForCatalog,
                              {ParamNumber(tsn), ParamText(name)});
 }
 

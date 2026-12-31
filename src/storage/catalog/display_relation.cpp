@@ -16,16 +16,17 @@
 #include "duckdb/parser/column_definition.hpp"
 #include "duckdb/parser/column_list.hpp"
 #include "duckdb/parser/constraint.hpp"
+#include "hyleon/common/text/qualified_name.hpp"
 #include "hyleon/common/text/sql_quote.hpp"
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/pgwire/catalog_internal.hpp"
 #include "hyleon/storage/catalog/display.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 #include "yyjson.hpp"
 
 using namespace ::duckdb;
@@ -44,21 +45,6 @@ std::string QualifiedNameText(const std::string& catalog, const std::string& sch
          QuoteDoubleQuoted(table);
 }
 
-std::vector<std::string> SplitName(const std::string& text) {
-  std::vector<std::string> parts;
-  std::string current;
-  for (const char character : text) {
-    if (character == '.') {
-      parts.push_back(std::move(current));
-      current.clear();
-    } else {
-      current.push_back(character);
-    }
-  }
-  parts.push_back(std::move(current));
-  return parts;
-}
-
 ::hyleon::metadata::MetadataStore& Store(duckdb::ClientContext& context) {
   return hyleon::storage::GetAuthMetadataStore(context);
 }
@@ -66,7 +52,7 @@ std::vector<std::string> SplitName(const std::string& text) {
 bool ResolveTableName(const std::string& text, const std::string& default_database,
                       std::string& catalog_name, std::string& schema_name,
                       std::string& table_name) {
-  const auto parts = SplitName(text);
+  const auto parts = SplitQualifiedName(text);
   if (parts.empty() || parts.size() > 3) {
     return false;
   }

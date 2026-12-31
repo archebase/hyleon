@@ -2007,7 +2007,7 @@ void CreateInterruptedCascadeRegistry(const MetadataConfig& config, int64_t& tab
 void TombstoneInterruptedCatalog(const std::filesystem::path& path) {
   duckdb::DuckDB registry(path.string());
   duckdb::Connection connection(registry);
-  auto tombstone = connection.Prepare(::hyleon::metadata::detail::kDeleteCatalog);
+  auto tombstone = connection.Prepare(::hyleon::metadata::kDeleteCatalog);
   REQUIRE((tombstone != nullptr));
   REQUIRE((tombstone->Execute(::hyleon::metadata::NowIso8601(), duckdb::Value("interrupted"))));
 }

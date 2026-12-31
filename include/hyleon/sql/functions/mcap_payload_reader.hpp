@@ -8,10 +8,9 @@
 
 #include "duckdb/common/exception.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
-using namespace ::hyleon::common;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using hyleon::common::LittleEndianByteCursor;
 
 class McapPayloadReader : public LittleEndianByteCursor {
 public:

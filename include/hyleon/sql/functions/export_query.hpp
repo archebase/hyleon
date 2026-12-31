@@ -6,11 +6,13 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "hyleon/common/failure/errors.hpp"
-using namespace ::hyleon::common;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::InvalidInputException;
 
+using duckdb::Connection;
+using duckdb::QueryResult;
+using duckdb::unique_ptr;
 inline unique_ptr<QueryResult> QueryOrThrow(Connection& connection, const std::string& sql,
                                             const std::string& description) {
   auto result = connection.Query(sql);

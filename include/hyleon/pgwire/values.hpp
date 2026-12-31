@@ -6,10 +6,10 @@
 
 #include "duckdb.hpp"
 #include "hyleon/common/failure/errors.hpp"
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
+using hyleon::common::FailureReport;
 void ReleaseFreedMemory();
 
 struct ColumnDescription {

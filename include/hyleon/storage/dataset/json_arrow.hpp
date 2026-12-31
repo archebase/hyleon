@@ -3,8 +3,8 @@
 #include "duckdb.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::DBConfig;
 void RegisterLanceJsonArrow(DBConfig& config);
 
 }

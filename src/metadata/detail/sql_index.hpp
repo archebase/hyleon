@@ -1,6 +1,6 @@
 #pragma once
 
-namespace hyleon::metadata::detail {
+namespace hyleon::metadata {
 
 inline constexpr const char* kInsertIndex =
     "INSERT INTO hyleon_index (table_id, name, index_type, columns_json, params_json, "

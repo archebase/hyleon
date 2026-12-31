@@ -22,13 +22,8 @@
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
-Server::SharedState::StartupOutcome Server::SharedState::ReadStartup(int client_fd,
-                                                                     StartupMessage& startup,
-                                                                     CancelKey& cancel,
-                                                                     std::string& error) {
+PgWireServer::SharedState::StartupOutcome PgWireServer::SharedState::ReadStartup(
+    int client_fd, StartupMessage& startup, CancelKey& cancel, std::string& error) {
   size_t negotiation_rounds = 0;
   bool ssl_requested = false;
   bool gss_requested = false;
@@ -110,8 +105,8 @@ Server::SharedState::StartupOutcome Server::SharedState::ReadStartup(int client_
   }
 }
 
-bool Server::SharedState::ReadPasswordMessage(int client_fd, std::string& payload,
-                                              std::string& error) {
+bool PgWireServer::SharedState::ReadPasswordMessage(int client_fd, std::string& payload,
+                                                    std::string& error) {
   std::array<char, 5> header{};
   if (!ReadAll(client_fd, header.data(), header.size(),
                StartupReadTimeoutMs(CurrentSocketTimeouts()))) {
@@ -136,9 +131,9 @@ bool Server::SharedState::ReadPasswordMessage(int client_fd, std::string& payloa
   return true;
 }
 
-bool Server::SharedState::Authenticate(int client_fd, const StartupMessage& startup,
-                                       std::string& error, AuthFailure& failure,
-                                       LoginRole& role) const {
+bool PgWireServer::SharedState::Authenticate(int client_fd, const StartupMessage& startup,
+                                             std::string& error, AuthFailure& failure,
+                                             LoginRole& role) const {
   const std::string user = startup.Parameter("user");
   if (user.empty() || !config_.role_lookup) {
     failure = AuthFailure::Role;
@@ -163,8 +158,8 @@ bool Server::SharedState::Authenticate(int client_fd, const StartupMessage& star
   return AuthenticateScram(client_fd, role, error, failure);
 }
 
-bool Server::SharedState::AuthenticateScram(int client_fd, const LoginRole& role,
-                                            std::string& error, AuthFailure& failure) {
+bool PgWireServer::SharedState::AuthenticateScram(int client_fd, const LoginRole& role,
+                                                  std::string& error, AuthFailure& failure) {
   ScramVerifier verifier;
   if (role.password_verifier.empty() || !ParseScramVerifier(role.password_verifier, verifier)) {
     failure = AuthFailure::Credentials;
@@ -237,8 +232,8 @@ bool Server::SharedState::AuthenticateScram(int client_fd, const LoginRole& role
   return true;
 }
 
-void Server::SharedState::WriteFatal(int client_fd, std::string_view sqlstate,
-                                     std::string_view message) {
+void PgWireServer::SharedState::WriteFatal(int client_fd, std::string_view sqlstate,
+                                           std::string_view message) {
   Buffer out;
   AppendErrorResponse(out, {kSeverityFatal, sqlstate, message});
   WriteAll(client_fd, out.Data().data(), out.Size(), CurrentSocketTimeouts().write_ms);

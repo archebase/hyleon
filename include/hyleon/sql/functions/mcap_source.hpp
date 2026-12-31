@@ -6,10 +6,9 @@
 
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_storage.hpp"
-using namespace hyleon::storage;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using hyleon::storage::LanceObjectLocation;
 
 struct McapRecord;
 

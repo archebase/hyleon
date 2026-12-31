@@ -1,4 +1,5 @@
 #include "hyleon/types/hyleon_types.hpp"
+#include "detail/types_helpers.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
@@ -23,6 +24,10 @@ using namespace ::hyleon::common;
 
 using namespace ::duckdb;
 namespace hyleon::types {
+
+using detail::IntegerAt;
+using detail::MutableValues;
+using detail::Values;
 
 namespace {
 
@@ -68,16 +73,6 @@ vector<double> DoublesOf(const Value& value, const char* field) {
     result.push_back(DoubleValue::Get(child));
   }
   return result;
-}
-
-template <class T>
-std::span<const T> Values(const UnifiedVectorFormat& format, idx_t count) {
-  return {UnifiedVectorFormat::GetData<T>(format), static_cast<size_t>(count)};
-}
-
-template <class T>
-std::span<T> MutableValues(Vector& vector, idx_t count) {
-  return {FlatVector::GetDataMutable<T>(vector), static_cast<size_t>(count)};
 }
 
 template <class T>
@@ -156,22 +151,6 @@ bool CarriesFields(const vector<Vector>& fields, std::span<const PhysicalType> r
 bool IsInteger(PhysicalType type) {
   return type == PhysicalType::INT8 || type == PhysicalType::INT16 || type == PhysicalType::INT32 ||
          type == PhysicalType::INT64;
-}
-
-int64_t IntegerAt(const Vector& vector, const UnifiedVectorFormat& format, idx_t index,
-                  const char* name) {
-  switch (vector.GetType().InternalType()) {
-    case PhysicalType::INT8:
-      return Values<int8_t>(format, vector.size())[index];
-    case PhysicalType::INT16:
-      return Values<int16_t>(format, vector.size())[index];
-    case PhysicalType::INT32:
-      return Values<int32_t>(format, vector.size())[index];
-    case PhysicalType::INT64:
-      return Values<int64_t>(format, vector.size())[index];
-    default:
-      throw InvalidInputException("%s must be a list of big integers", name);
-  }
 }
 
 int64_t IntegerOf(const Vector& vector, idx_t row) {

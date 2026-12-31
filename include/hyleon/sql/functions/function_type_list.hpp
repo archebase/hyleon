@@ -6,10 +6,9 @@
 
 #include "duckdb/common/exception.hpp"
 #include "hyleon/common/text/whitespace.hpp"
-using namespace ::hyleon::common;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::ParserException;
 
 inline std::string TrimTypeListEntry(const std::string& entry) {
   return ::hyleon::common::TrimSpaceCopy(entry);

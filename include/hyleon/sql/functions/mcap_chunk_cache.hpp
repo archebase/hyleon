@@ -9,14 +9,14 @@
 #include <mutex>
 #include <string>
 
+#include "hyleon/storage/cache/object_cache_generation.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_storage.hpp"
-#include "hyleon/storage/object_cache_generation.hpp"
-using namespace hyleon::storage;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using hyleon::storage::LanceObjectLocation;
 
+using hyleon::storage::ObjectCacheStamp;
 uint64_t McapObjectCacheGeneration(const std::string& identity);
 
 ObjectCacheStamp McapObjectCacheStamp(const std::string& identity);

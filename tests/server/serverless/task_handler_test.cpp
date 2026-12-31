@@ -19,7 +19,7 @@ std::string ReadFile(const std::string& path) {
 }
 
 TEST_CASE("Echo task writes payload and returns result URI", "[worker]") {
-  ::hyleon::server::TaskRecord task;
+  ::hyleon::server::ServerlessTaskRecord task;
   task.task_id = "task-1";
   task.task_type = "echo";
   task.payload = "hello serverless";
@@ -28,33 +28,35 @@ TEST_CASE("Echo task writes payload and returns result URI", "[worker]") {
   task.output_prefix = directory.string();
   task.attempt = 1;
   auto handler = ::hyleon::server::MakeDefaultTaskHandler();
-  const ::hyleon::server::TaskResult result = handler->Execute(task, []() { return false; });
-  REQUIRE((result.state == ::hyleon::server::TaskState::Succeeded));
+  const ::hyleon::server::ServerlessTaskResult result =
+      handler->Execute(task, []() { return false; });
+  REQUIRE((result.state == ::hyleon::server::ServerlessTaskState::Succeeded));
   REQUIRE((result.result_uri == (directory / "result.bin").string()));
   REQUIRE((ReadFile(result.result_uri) == "hello serverless"));
 }
 
 TEST_CASE("Unknown task type fails cleanly", "[worker]") {
-  ::hyleon::server::TaskRecord task;
+  ::hyleon::server::ServerlessTaskRecord task;
   task.task_id = "task-2";
   task.task_type = "unknown";
   task.payload = "x";
   task.output_prefix = "/tmp/hyleon-worker-unknown";
   auto handler = ::hyleon::server::MakeDefaultTaskHandler();
-  const ::hyleon::server::TaskResult result = handler->Execute(task, []() { return false; });
-  REQUIRE((result.state == ::hyleon::server::TaskState::Failed));
+  const ::hyleon::server::ServerlessTaskResult result =
+      handler->Execute(task, []() { return false; });
+  REQUIRE((result.state == ::hyleon::server::ServerlessTaskState::Failed));
   REQUIRE((result.error_message.find("unsupported task_type") != std::string::npos));
 }
 
 TEST_CASE("Cancelled sleep returns cancelled", "[worker]") {
-  ::hyleon::server::TaskRecord task;
+  ::hyleon::server::ServerlessTaskRecord task;
   task.task_id = "task-3";
   task.task_type = "sleep";
   task.payload = "5000";
   task.output_prefix = "/tmp/hyleon-worker-sleep";
   auto handler = ::hyleon::server::MakeDefaultTaskHandler();
   int checks = 0;
-  const ::hyleon::server::TaskResult result =
+  const ::hyleon::server::ServerlessTaskResult result =
       handler->Execute(task, [&]() { return ++checks > 1; });
-  REQUIRE((result.state == ::hyleon::server::TaskState::Cancelled));
+  REQUIRE((result.state == ::hyleon::server::ServerlessTaskState::Cancelled));
 }

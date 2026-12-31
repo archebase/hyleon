@@ -8,7 +8,6 @@
 #include <vector>
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
 inline constexpr double kQualityNan = std::numeric_limits<double>::quiet_NaN();
 inline constexpr double kDuplicateRtol = 1e-5;

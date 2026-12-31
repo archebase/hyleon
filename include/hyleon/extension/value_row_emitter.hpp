@@ -10,8 +10,12 @@
 #include "duckdb/common/types/value.hpp"
 
 namespace hyleon::extension {
-using namespace ::duckdb;
+using duckdb::InternalException;
 
+using duckdb::DataChunk;
+using duckdb::idx_t;
+using duckdb::Value;
+using duckdb::vector;
 inline void RequireRowValueCount(const vector<Value>& row, idx_t columns, const char* function) {
   if (row.size() != columns) {
     throw InternalException("%s emitted a row of %llu values into %llu columns", function,

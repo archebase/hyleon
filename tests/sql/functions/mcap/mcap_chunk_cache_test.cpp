@@ -11,8 +11,8 @@
 
 #include "hyleon/sql/functions/mcap_chunk_cache.hpp"
 #include "hyleon/sql/functions/mcap_function_common.hpp"
+#include "hyleon/storage/cache/object_cache_generation.hpp"
 #include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/object_cache_generation.hpp"
 
 #include "hyleon/testing/test_helpers.hpp"
 #include "mcap_test_support.hpp"

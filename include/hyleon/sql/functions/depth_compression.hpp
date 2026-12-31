@@ -3,8 +3,8 @@
 #include "duckdb/common/common.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using std::string;
 struct DepthImage {
   uint32_t width = 0;
   uint32_t height = 0;

@@ -3,11 +3,11 @@
 #include <vector>
 
 #include "hyleon/types/hyleon_types.hpp"
-using namespace hyleon::types;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using hyleon::types::CameraInfoValue;
+using hyleon::types::ImageValue;
 ImageValue DepthFromDisparity(const ImageValue& disparity, double focal, double baseline_m);
 
 struct DepthValidStatsValue {

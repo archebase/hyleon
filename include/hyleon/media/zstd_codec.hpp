@@ -12,7 +12,8 @@
 #include "duckdb/common/exception.hpp"
 
 namespace hyleon::media {
-using namespace ::duckdb;
+using duckdb::InvalidInputException;
+using duckdb::OutOfMemoryException;
 
 inline constexpr int32_t kMinZstdLevel = 1;
 inline constexpr int32_t kMaxZstdLevel = 22;

@@ -4,8 +4,8 @@
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/sql/operators/expr_ir.hpp"
 #include "hyleon/sql/operators/filter_ir.hpp"
-#include "hyleon/sql/operators/pushdown_guard.hpp"
 #include "hyleon/sql/operators/scan_bind_data.hpp"
+#include "hyleon/sql/optimizer/pushdown_guard.hpp"
 #include "hyleon/storage/ffi/probe_guard.hpp"
 
 #include "duckdb/common/enums/expression_type.hpp"

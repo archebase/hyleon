@@ -290,7 +290,7 @@ CopyOutPayloadStatus WriteCopyOutPayload(ResultStream& stream, const CopyOutRend
       emit(rendered.bytes);
       (*progress.exported)++;
       if (!destination.to_file && out.Size() >= kCopyOutFlushThreshold) {
-        detail::SendReply(out, sink);
+        SendReply(out, sink);
       }
     }
   }

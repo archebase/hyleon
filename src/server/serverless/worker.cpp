@@ -30,8 +30,8 @@ void HandleSignal(int signal) {
   StopFlag().store(true);
 }
 
-TaskResult ExecuteWithTimeout(const WorkerConfig& config, TaskHandler& handler,
-                              const ::hyleon::server::TaskRecord& task) {
+ServerlessTaskResult ExecuteWithTimeout(const WorkerConfig& config, ServerlessTaskHandler& handler,
+                                        const ::hyleon::server::ServerlessTaskRecord& task) {
   std::atomic<bool> cancelled{false};
   std::atomic<bool> timed_out{false};
   std::atomic<bool> finished{false};
@@ -45,7 +45,7 @@ TaskResult ExecuteWithTimeout(const WorkerConfig& config, TaskHandler& handler,
       cancelled.store(true);
     }
   });
-  TaskResult result = handler.Execute(task, [&]() { return cancelled.load(); });
+  ServerlessTaskResult result = handler.Execute(task, [&]() { return cancelled.load(); });
   {
     const std::lock_guard lock(mutex);
     finished.store(true);
@@ -53,7 +53,7 @@ TaskResult ExecuteWithTimeout(const WorkerConfig& config, TaskHandler& handler,
   condition.notify_all();
   watchdog.join();
   if (timed_out.load()) {
-    result.state = ::hyleon::server::TaskState::Failed;
+    result.state = ::hyleon::server::ServerlessTaskState::Failed;
     result.result_uri.clear();
     result.error_message = "task timeout";
   }
@@ -62,17 +62,18 @@ TaskResult ExecuteWithTimeout(const WorkerConfig& config, TaskHandler& handler,
 
 }
 
-Worker::Worker(WorkerConfig config, std::string pod_name, std::unique_ptr<TaskHandler> handler)
+ServerlessWorker::ServerlessWorker(WorkerConfig config, std::string pod_name,
+                                   std::unique_ptr<ServerlessTaskHandler> handler)
     : config_(std::move(config)), pod_name_(std::move(pod_name)), handler_(std::move(handler)) {}
 
-void Worker::Run() {
-  ::hyleon::server::TaskStore store(config_.metadata_dsn);
+void ServerlessWorker::Run() {
+  ::hyleon::server::ServerlessTaskStore store(config_.metadata_dsn);
   store.Initialize();
   (void)std::signal(SIGINT, HandleSignal);
   (void)std::signal(SIGTERM, HandleSignal);
   auto idle_since = std::chrono::steady_clock::now();
   while (!StopFlag().load()) {
-    std::vector<::hyleon::server::TaskRecord> tasks;
+    std::vector<::hyleon::server::ServerlessTaskRecord> tasks;
     try {
       tasks = store.ClaimQueuedTasks(static_cast<int>(config_.batch_size), pod_name_);
     } catch (const std::exception& error) {
@@ -90,7 +91,7 @@ void Worker::Run() {
     }
     idle_since = std::chrono::steady_clock::now();
     for (const auto& task : tasks) {
-      const TaskResult result = ExecuteWithTimeout(config_, *handler_, task);
+      const ServerlessTaskResult result = ExecuteWithTimeout(config_, *handler_, task);
       while (true) {
         try {
           if (!store.CommitTaskResult(task.task_id, task.attempt, pod_name_, result.state,

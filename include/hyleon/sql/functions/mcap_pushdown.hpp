@@ -8,8 +8,11 @@
 #include "hyleon/sql/functions/mcap_episode.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::Expression;
+using duckdb::LogicalGet;
+using duckdb::unique_ptr;
+using duckdb::vector;
 struct TimeWindow {
   uint64_t start_ns = 0;
   bool has_start = false;

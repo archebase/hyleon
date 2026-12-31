@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <string>
 
-using namespace ::hyleon::metadata::detail;
+using namespace ::hyleon::metadata;
 
 namespace hyleon::metadata {
 
@@ -21,7 +21,7 @@ int64_t DuckdbMetadataStore::Initialize() {
     return ReadMetadataRegistryState(
         [this](const char* statement_text) { return CountRows(statement_text); },
         [this] {
-          DuckStatement version(Slot(), detail::kSelectMetadataVersion);
+          DuckStatement version(Slot(), kSelectMetadataVersion);
           Require(version, "read the metadata schema version");
           return version.Rows() == 0 ? kNoMetadataSchemaVersion
                                      : version.Int64At(0, 0, "the metadata schema version");
@@ -31,7 +31,7 @@ int64_t DuckdbMetadataStore::Initialize() {
   ReadLegacyMetadataRegistryState(
       registry, [this](const char* statement_text) { return CountRows(statement_text); },
       [this] {
-        DuckStatement version(Slot(), detail::kSelectLegacyMetadataVersion);
+        DuckStatement version(Slot(), kSelectLegacyMetadataVersion);
         Require(version, "read the legacy metadata schema version");
         return version.Rows() == 0 ? kNoMetadataSchemaVersion
                                    : version.Int64At(0, 0, "the legacy metadata schema version");
@@ -97,23 +97,23 @@ int64_t DuckdbMetadataStore::Initialize() {
         [this](const std::string& statement) { Execute(statement); });
   }
   if (registry.recorded_version == kNoMetadataSchemaVersion) {
-    DuckStatement insert(Slot(), detail::kInsertMetadataVersion);
+    DuckStatement insert(Slot(), kInsertMetadataVersion);
     insert.BindInt64(1, kMetadataSchemaVersion);
     insert.BindText(2, NowIso8601());
     Require(insert, "record the metadata schema version");
   } else if (registry.recorded_version < kMetadataSchemaVersion) {
-    DuckStatement migrate(Slot(), detail::kUpdateMetadataVersion);
+    DuckStatement migrate(Slot(), kUpdateMetadataVersion);
     migrate.BindInt64(1, kMetadataSchemaVersion);
     migrate.BindText(2, NowIso8601());
     Require(migrate, "migrate the metadata schema version");
   }
-  Execute(detail::kSeedIndexVersions);
+  Execute(kSeedIndexVersions);
   return previous_version;
 }
 
 bool DuckdbMetadataStore::RenameRow(int64_t table_id, const std::string& name,
                                     int64_t expected_version) {
-  DuckStatement statement(Slot(), detail::kRenameTable);
+  DuckStatement statement(Slot(), kRenameTable);
   statement.BindText(1, name);
   statement.BindText(2, NowIso8601());
   statement.BindInt64(3, table_id);
@@ -123,7 +123,7 @@ bool DuckdbMetadataStore::RenameRow(int64_t table_id, const std::string& name,
 }
 
 bool DuckdbMetadataStore::ColumnPresent(const char* table, const char* column) {
-  DuckStatement statement(Slot(), detail::kProbeColumn);
+  DuckStatement statement(Slot(), kProbeColumn);
   statement.BindText(1, table);
   statement.BindText(2, column);
   Require(statement, "inspect a metadata column");

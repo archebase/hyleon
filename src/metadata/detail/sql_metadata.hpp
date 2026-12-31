@@ -1,6 +1,6 @@
 #pragma once
 
-namespace hyleon::metadata::detail {
+namespace hyleon::metadata {
 
 inline constexpr const char* kListLiveSchemasOfCatalogs =
     "SELECT id, catalog_id, name, location, deleted, purge_started_at, owner_id FROM hyleon_schema "

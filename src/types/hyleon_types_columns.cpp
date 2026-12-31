@@ -1,3 +1,4 @@
+#include "detail/types_helpers.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -17,38 +18,11 @@
 using namespace ::duckdb;
 namespace hyleon::types {
 
+using detail::IntegerAt;
+using detail::MutableValues;
+using detail::Values;
+
 namespace {
-
-template <class T>
-std::span<const T> Values(const UnifiedVectorFormat& format, idx_t count) {
-  return {UnifiedVectorFormat::GetData<T>(format), static_cast<size_t>(count)};
-}
-
-template <class T>
-std::span<T> MutableValues(Vector& vector, idx_t count) {
-  return {FlatVector::GetDataMutable<T>(vector), static_cast<size_t>(count)};
-}
-
-template <class T>
-std::span<const T> SpreadValues(const UnifiedVectorFormat& format, idx_t count) {
-  return Values<T>(format, count);
-}
-
-int64_t IntegerAt(const Vector& vector, const UnifiedVectorFormat& format, idx_t index,
-                  const char* name) {
-  switch (vector.GetType().InternalType()) {
-    case PhysicalType::INT8:
-      return Values<int8_t>(format, vector.size())[index];
-    case PhysicalType::INT16:
-      return Values<int16_t>(format, vector.size())[index];
-    case PhysicalType::INT32:
-      return Values<int32_t>(format, vector.size())[index];
-    case PhysicalType::INT64:
-      return Values<int64_t>(format, vector.size())[index];
-    default:
-      throw InvalidInputException("%s must be a list of big integers", name);
-  }
-}
 
 void RequirePhysicalType(const Vector& vector, PhysicalType type, const char* expected) {
   if (vector.GetType().InternalType() != type) {
@@ -76,7 +50,7 @@ DoubleColumnReader::DoubleColumnReader(const Vector& vector) : ColumnReader(vect
 }
 
 double DoubleColumnReader::Get(idx_t row) const {
-  return SpreadValues<double>(format_, rows_)[Index(row)];
+  return Values<double>(format_, rows_)[Index(row)];
 }
 
 IntegerColumnReader::IntegerColumnReader(const Vector& vector) : ColumnReader(vector) {
@@ -84,7 +58,7 @@ IntegerColumnReader::IntegerColumnReader(const Vector& vector) : ColumnReader(ve
 }
 
 int32_t IntegerColumnReader::Get(idx_t row) const {
-  return SpreadValues<int32_t>(format_, rows_)[Index(row)];
+  return Values<int32_t>(format_, rows_)[Index(row)];
 }
 
 BigIntColumnReader::BigIntColumnReader(const Vector& vector) : ColumnReader(vector) {
@@ -92,7 +66,7 @@ BigIntColumnReader::BigIntColumnReader(const Vector& vector) : ColumnReader(vect
 }
 
 int64_t BigIntColumnReader::Get(idx_t row) const {
-  return SpreadValues<int64_t>(format_, rows_)[Index(row)];
+  return Values<int64_t>(format_, rows_)[Index(row)];
 }
 
 StringColumnReader::StringColumnReader(const Vector& vector) : ColumnReader(vector) {
@@ -103,7 +77,7 @@ std::string_view StringColumnReader::Get(idx_t row) const {
   if (IsNull(row)) {
     return {};
   }
-  const auto& value = SpreadValues<string_t>(format_, rows_)[Index(row)];
+  const auto& value = Values<string_t>(format_, rows_)[Index(row)];
   return {value.GetData(), value.GetSize()};
 }
 
@@ -112,7 +86,7 @@ BooleanColumnReader::BooleanColumnReader(const Vector& vector) : ColumnReader(ve
 }
 
 bool BooleanColumnReader::Get(idx_t row) const {
-  return SpreadValues<bool>(format_, rows_)[Index(row)];
+  return Values<bool>(format_, rows_)[Index(row)];
 }
 
 DoubleListColumnReader::DoubleListColumnReader(const Vector& vector, const char* name,
@@ -125,8 +99,8 @@ DoubleListColumnReader::DoubleListColumnReader(const Vector& vector, const char*
   const auto& child = ListVector::GetChild(vector);
   child.ToUnifiedFormat(child_format_);
   child_count_ = child.size();
-  values_span_ = SpreadValues<double>(child_format_, child_count_);
-  entries_span_ = SpreadValues<list_entry_t>(format_, rows_);
+  values_span_ = Values<double>(child_format_, child_count_);
+  entries_span_ = Values<list_entry_t>(format_, rows_);
 }
 
 std::span<const double> DoubleListColumnReader::Get(idx_t row) {

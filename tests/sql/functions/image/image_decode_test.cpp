@@ -33,6 +33,10 @@ using namespace ::hyleon::common;
 using namespace ::hyleon::testing;
 
 namespace hyleon::sql {
+using duckdb::Allocator;
+using duckdb::const_uchar_ptr_cast;
+using duckdb::StringValue;
+using duckdb::StructValue;
 namespace {
 
 using ::hyleon::testing::ImageFrame;

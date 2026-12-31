@@ -5,7 +5,7 @@
 #include "hyleon/media/ffmpeg_io.hpp"
 
 namespace hyleon::media {
-using namespace ::duckdb;
+using std::string;
 
 struct FormatContextState {
   AvIOContextPtr avio_context;

@@ -10,9 +10,9 @@
 #include "duckdb/main/query_result_stream.hpp"
 
 #include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
 
 using namespace hyleon::storage;
 using namespace ::duckdb;

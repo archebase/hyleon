@@ -18,7 +18,7 @@
 #include <vector>
 
 using namespace ::hyleon::common;
-using namespace ::hyleon::metadata::detail;
+using namespace ::hyleon::metadata;
 
 namespace hyleon::metadata {
 
@@ -87,14 +87,14 @@ bool PostgresMetadataStore::InSessionTransaction() const {
 }
 
 int64_t PostgresMetadataStore::NextCommitTsn() {
-  (void)ExecuteWrite("ensure timestamp oracle", detail::kTimestampOracleEnsure, {});
-  (void)ExecuteWrite("increment timestamp oracle", detail::kTimestampOracleIncrement, {});
-  auto latest = Query(detail::kTimestampOracleSelect, {});
+  (void)ExecuteWrite("ensure timestamp oracle", kTimestampOracleEnsure, {});
+  (void)ExecuteWrite("increment timestamp oracle", kTimestampOracleIncrement, {});
+  auto latest = Query(kTimestampOracleSelect, {});
   if (latest.Rows() == 0) {
     throw MetadataError("metadata: timestamp oracle row is missing");
   }
   const auto tsn = latest.Int64At(0, 0, "the allocated commit tsn");
-  (void)ExecuteWrite("record commit timestamp", detail::kTransactionInsertCommit,
+  (void)ExecuteWrite("record commit timestamp", kTransactionInsertCommit,
                      MetadataParams{ParamNumber(tsn), ParamNumber(NowUnixSeconds())});
   return tsn;
 }
@@ -104,12 +104,12 @@ void PostgresMetadataStore::PrepareTableWrite(const std::string& txid, int64_t s
   const auto lease = Acquire();
   RunMetadataTransaction(*this, [&]() {
     const auto now = NowIso8601();
-    (void)ExecuteWrite("ensure transaction", detail::kTransactionEnsureTx,
+    (void)ExecuteWrite("ensure transaction", kTransactionEnsureTx,
                        MetadataParams{ParamText(txid), ParamNumber(snapshot_tsn), ParamText(now)});
     if (participant.write_mode == "base_write") {
-      (void)Query(detail::kTransactionLockTableForBase, {Number(participant.table_id)});
+      (void)Query(kTransactionLockTableForBase, {Number(participant.table_id)});
       MetadataWrites<PostgresMetadataStore>::RequireNoRow(
-          *this, detail::kTransactionActiveBaseParticipant,
+          *this, kTransactionActiveBaseParticipant,
           {ParamNumber(participant.table_id), ParamText(txid)}, "check active base participant");
     }
     if (!participant.memwal) {
@@ -118,7 +118,7 @@ void PostgresMetadataStore::PrepareTableWrite(const std::string& txid, int64_t s
           participant.path, txid);
     }
     MetadataWrites<PostgresMetadataStore>::InsertTransactionParticipant(*this, txid, participant);
-    (void)ExecuteWrite("touch transaction", detail::kTransactionTouch,
+    (void)ExecuteWrite("touch transaction", kTransactionTouch,
                        MetadataParams{ParamText(now), ParamText(txid)});
   });
 }
@@ -129,28 +129,28 @@ void PostgresMetadataStore::SetParticipantWriteMode(const std::string& txid, int
   RunMetadataTransaction(*this, [&]() {
     const auto now = NowIso8601();
     if (write_mode == "base_write") {
-      (void)Query(detail::kTransactionLockTableForBase, {Number(table_id)});
-      MetadataWrites<PostgresMetadataStore>::RequireNoRow(
-          *this, detail::kTransactionActiveBaseParticipant,
-          {ParamNumber(table_id), ParamText(txid)}, "check active base participant");
+      (void)Query(kTransactionLockTableForBase, {Number(table_id)});
+      MetadataWrites<PostgresMetadataStore>::RequireNoRow(*this, kTransactionActiveBaseParticipant,
+                                                          {ParamNumber(table_id), ParamText(txid)},
+                                                          "check active base participant");
     }
     (void)ExecuteWrite(
-        "set participant conflict mode", detail::kTransactionUpdateParticipantWriteMode,
+        "set participant conflict mode", kTransactionUpdateParticipantWriteMode,
         MetadataParams{ParamText(write_mode), ParamText(txid), ParamNumber(table_id)});
-    (void)ExecuteWrite("touch transaction", detail::kTransactionTouch,
+    (void)ExecuteWrite("touch transaction", kTransactionTouch,
                        MetadataParams{ParamText(now), ParamText(txid)});
   });
 }
 
 int64_t PostgresMetadataStore::AllocateTableId() {
   const auto lease = Acquire();
-  auto rows = Query(detail::kTransactionAllocateTableId, {});
+  auto rows = Query(kTransactionAllocateTableId, {});
   return rows.Rows() > 0 ? rows.Int64At(0, 0, "allocated table id") : 0;
 }
 
 int64_t PostgresMetadataStore::AllocateSchemaId() {
   const auto lease = Acquire();
-  auto rows = Query(detail::kTransactionAllocateSchemaId, {});
+  auto rows = Query(kTransactionAllocateSchemaId, {});
   return rows.Rows() > 0 ? rows.Int64At(0, 0, "allocated schema id") : 0;
 }
 
@@ -159,8 +159,7 @@ void PostgresMetadataStore::ClaimGcTasks(const std::string& owner, int64_t limit
   const auto lease = Acquire();
   RunMetadataTransaction(*this, [&]() {
     const auto now = NowUnixSeconds();
-    auto rows =
-        Query(detail::kTransactionSelectClaimableGcTasksForUpdate, {Number(now), Number(limit)});
+    auto rows = Query(kTransactionSelectClaimableGcTasksForUpdate, {Number(now), Number(limit)});
     std::vector<GcTask> claimed = ReadGcTaskRows(rows);
     for (auto& task : claimed) {
       task.claimed_by = owner;
@@ -168,7 +167,7 @@ void PostgresMetadataStore::ClaimGcTasks(const std::string& owner, int64_t limit
     }
     for (const auto& task : claimed) {
       (void)ExecuteWrite(
-          "claim gc task", detail::kTransactionClaimGcTask,
+          "claim gc task", kTransactionClaimGcTask,
           MetadataParams{ParamText(owner), ParamNumber(task.claim_expires_at_unix_seconds),
                          ParamText(NowIso8601()), ParamNumber(task.task_id)});
     }

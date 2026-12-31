@@ -21,12 +21,12 @@ std::string WriteTemplate(const std::string& text) {
 
 }
 
-TEST_CASE("Worker pod names are deterministic slots", "[coordinator]") {
+TEST_CASE("ServerlessWorker pod names are deterministic slots", "[coordinator]") {
   REQUIRE((::hyleon::server::WorkerPodName(0) == "hyleon-worker-0"));
   REQUIRE((::hyleon::server::WorkerPodName(7) == "hyleon-worker-7"));
 }
 
-TEST_CASE("Worker pod template renders worker name", "[coordinator]") {
+TEST_CASE("ServerlessWorker pod template renders worker name", "[coordinator]") {
   const std::string path = WriteTemplate(R"({
   "apiVersion": "v1",
   "kind": "Pod",
@@ -42,18 +42,19 @@ TEST_CASE("Worker pod template renders worker name", "[coordinator]") {
     }]
   }
 })");
-  const ::hyleon::server::WorkerPodTemplate pod_template =
-      ::hyleon::server::WorkerPodTemplate::Load(path);
+  const ::hyleon::server::ServerlessWorkerPodTemplate pod_template =
+      ::hyleon::server::ServerlessWorkerPodTemplate::Load(path);
   const std::string rendered = pod_template.Render("hyleon-worker-2");
   REQUIRE((rendered.find("hyleon-worker-2") != std::string::npos));
   REQUIRE((rendered.find("{{") == std::string::npos));
 }
 
 TEST_CASE("Task state names round-trip", "[coordinator]") {
-  for (const auto state :
-       {::hyleon::server::TaskState::Queued, ::hyleon::server::TaskState::Running,
-        ::hyleon::server::TaskState::Succeeded, ::hyleon::server::TaskState::Failed,
-        ::hyleon::server::TaskState::Cancelled}) {
+  for (const auto state : {::hyleon::server::ServerlessTaskState::Queued,
+                           ::hyleon::server::ServerlessTaskState::Running,
+                           ::hyleon::server::ServerlessTaskState::Succeeded,
+                           ::hyleon::server::ServerlessTaskState::Failed,
+                           ::hyleon::server::ServerlessTaskState::Cancelled}) {
     const auto parsed = ::hyleon::server::ParseTaskState(::hyleon::server::TaskStateName(state));
     REQUIRE(parsed.has_value());
     if (!parsed.has_value()) {

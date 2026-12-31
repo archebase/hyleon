@@ -97,8 +97,6 @@ namespace hyleon::pgwire {
 
 using namespace ::hyleon::common;
 
-namespace detail {
-
 bool IsCheckpointFunction(std::string_view name) {
   return EqualFold(name, "checkpoint") || EqualFold(name, "force_checkpoint");
 }
@@ -446,8 +444,6 @@ bool BoundStatementRunsCheckpoint(const duckdb::PreparedStatement& handle) {
   const duckdb::PreparedStatementData* const data = PreparedDataOf(handle);
   return data != nullptr && data->physical_plan != nullptr &&
          OperatorRunsCheckpoint(data->physical_plan->Root());
-}
-
 }
 
 }

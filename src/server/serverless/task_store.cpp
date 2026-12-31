@@ -47,14 +47,14 @@ std::string HexDecode(std::string_view value) {
   }
   std::string decoded;
   if (value.size() % 2 != 0) {
-    throw TaskStoreError("invalid bytea value");
+    throw ServerlessTaskStoreError("invalid bytea value");
   }
   decoded.reserve(value.size() / 2);
   for (std::size_t index = 0; index < value.size(); index += 2) {
     const int high = HexValue(value[index]);
     const int low = HexValue(value[index + 1]);
     if (high < 0 || low < 0) {
-      throw TaskStoreError("invalid bytea value");
+      throw ServerlessTaskStoreError("invalid bytea value");
     }
     decoded.push_back(static_cast<char>((static_cast<unsigned int>(high) << 4U) |
                                         static_cast<unsigned int>(low)));
@@ -65,7 +65,7 @@ std::string HexDecode(std::string_view value) {
 std::string Column(const PGresult* result, int row, const char* name) {
   const int column = PQfnumber(result, name);
   if (column < 0) {
-    throw TaskStoreError(std::string("missing column ") + name);
+    throw ServerlessTaskStoreError(std::string("missing column ") + name);
   }
   return {PQgetvalue(result, row, column)};
 }
@@ -73,20 +73,20 @@ std::string Column(const PGresult* result, int row, const char* name) {
 bool IsNull(const PGresult* result, int row, const char* name) {
   const int column = PQfnumber(result, name);
   if (column < 0) {
-    throw TaskStoreError(std::string("missing column ") + name);
+    throw ServerlessTaskStoreError(std::string("missing column ") + name);
   }
   return PQgetisnull(result, row, column) == 1;
 }
 
-TaskRecord ReadTask(const PGresult* result, int row) {
-  TaskRecord task;
+ServerlessTaskRecord ReadTask(const PGresult* result, int row) {
+  ServerlessTaskRecord task;
   task.task_id = Column(result, row, "task_id");
   task.task_type = Column(result, row, "task_type");
   task.payload = HexDecode(PQgetvalue(result, row, PQfnumber(result, "payload")));
   task.output_prefix = Column(result, row, "output_prefix");
   const auto state = ParseTaskState(Column(result, row, "state"));
   if (!state.has_value()) {
-    throw TaskStoreError("invalid task state in hyleon_task");
+    throw ServerlessTaskStoreError("invalid task state in hyleon_task");
   }
   task.state = *state;
   task.result_uri = IsNull(result, row, "result_uri") ? "" : Column(result, row, "result_uri");
@@ -99,50 +99,50 @@ TaskRecord ReadTask(const PGresult* result, int row) {
 
 }
 
-std::string_view TaskStateName(TaskState state) {
+std::string_view TaskStateName(ServerlessTaskState state) {
   switch (state) {
-    case TaskState::Queued:
+    case ServerlessTaskState::Queued:
       return "QUEUED";
-    case TaskState::Running:
+    case ServerlessTaskState::Running:
       return "RUNNING";
-    case TaskState::Succeeded:
+    case ServerlessTaskState::Succeeded:
       return "SUCCEEDED";
-    case TaskState::Failed:
+    case ServerlessTaskState::Failed:
       return "FAILED";
-    case TaskState::Cancelled:
+    case ServerlessTaskState::Cancelled:
       return "CANCELLED";
   }
   return "UNKNOWN";
 }
 
-std::optional<TaskState> ParseTaskState(std::string_view name) {
+std::optional<ServerlessTaskState> ParseTaskState(std::string_view name) {
   if (name == "QUEUED") {
-    return TaskState::Queued;
+    return ServerlessTaskState::Queued;
   }
   if (name == "RUNNING") {
-    return TaskState::Running;
+    return ServerlessTaskState::Running;
   }
   if (name == "SUCCEEDED") {
-    return TaskState::Succeeded;
+    return ServerlessTaskState::Succeeded;
   }
   if (name == "FAILED") {
-    return TaskState::Failed;
+    return ServerlessTaskState::Failed;
   }
   if (name == "CANCELLED") {
-    return TaskState::Cancelled;
+    return ServerlessTaskState::Cancelled;
   }
   return std::nullopt;
 }
 
-TaskStore::TaskStore(std::string dsn) : dsn_(std::move(dsn)) {}
+ServerlessTaskStore::ServerlessTaskStore(std::string dsn) : dsn_(std::move(dsn)) {}
 
-TaskStore::~TaskStore() {
+ServerlessTaskStore::~ServerlessTaskStore() {
   if (connection_ != nullptr) {
     PQfinish(connection_);
   }
 }
 
-void TaskStore::Connect() {
+void ServerlessTaskStore::Connect() {
   if (connection_ != nullptr) {
     PQfinish(connection_);
     connection_ = nullptr;
@@ -155,17 +155,17 @@ void TaskStore::Connect() {
       PQfinish(connection_);
       connection_ = nullptr;
     }
-    throw TaskStoreError("cannot connect to metadata PostgreSQL: " + message);
+    throw ServerlessTaskStoreError("cannot connect to metadata PostgreSQL: " + message);
   }
 }
 
-void TaskStore::EnsureConnected() {
+void ServerlessTaskStore::EnsureConnected() {
   if (connection_ == nullptr || PQstatus(connection_) != CONNECTION_OK) {
     Connect();
   }
 }
 
-void TaskStore::Initialize() {
+void ServerlessTaskStore::Initialize() {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   const char* const sql = R"SQL(
@@ -185,12 +185,12 @@ CREATE TABLE IF NOT EXISTS hyleon_task (
   if (PQresultStatus(result) != PGRES_COMMAND_OK) {
     const std::string message = PQerrorMessage(connection_);
     PQclear(result);
-    throw TaskStoreError("cannot initialize hyleon_task: " + message);
+    throw ServerlessTaskStoreError("cannot initialize hyleon_task: " + message);
   }
   PQclear(result);
 }
 
-void TaskStore::CreateTask(const TaskRecord& task) {
+void ServerlessTaskStore::CreateTask(const ServerlessTaskRecord& task) {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   const std::string payload = HexEncode(task.payload);
@@ -209,12 +209,12 @@ void TaskStore::CreateTask(const TaskRecord& task) {
   if (PQresultStatus(result) != PGRES_COMMAND_OK) {
     const std::string message = PQerrorMessage(connection_);
     PQclear(result);
-    throw TaskStoreError("cannot create task: " + message);
+    throw ServerlessTaskStoreError("cannot create task: " + message);
   }
   PQclear(result);
 }
 
-std::optional<TaskRecord> TaskStore::GetTask(const std::string& task_id) {
+std::optional<ServerlessTaskRecord> ServerlessTaskStore::GetTask(const std::string& task_id) {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   const std::array<const char*, 1> values = {task_id.c_str()};
@@ -223,9 +223,9 @@ std::optional<TaskRecord> TaskStore::GetTask(const std::string& task_id) {
   if (PQresultStatus(result) != PGRES_TUPLES_OK) {
     const std::string message = PQerrorMessage(connection_);
     PQclear(result);
-    throw TaskStoreError("cannot read task: " + message);
+    throw ServerlessTaskStoreError("cannot read task: " + message);
   }
-  std::optional<TaskRecord> task;
+  std::optional<ServerlessTaskRecord> task;
   if (PQntuples(result) == 1) {
     task = ReadTask(result, 0);
   }
@@ -233,7 +233,7 @@ std::optional<TaskRecord> TaskStore::GetTask(const std::string& task_id) {
   return task;
 }
 
-int64_t TaskStore::CountQueuedTasks() {
+int64_t ServerlessTaskStore::CountQueuedTasks() {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   PGresult* const result =
@@ -241,23 +241,23 @@ int64_t TaskStore::CountQueuedTasks() {
   if (PQresultStatus(result) != PGRES_TUPLES_OK) {
     const std::string message = PQerrorMessage(connection_);
     PQclear(result);
-    throw TaskStoreError("cannot count queued tasks: " + message);
+    throw ServerlessTaskStoreError("cannot count queued tasks: " + message);
   }
   const int64_t count = std::stoll(Column(result, 0, "count"));
   PQclear(result);
   return count;
 }
 
-std::vector<TaskRecord> TaskStore::ListRunningTasks() {
+std::vector<ServerlessTaskRecord> ServerlessTaskStore::ListRunningTasks() {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   PGresult* const result = PQexec(connection_, "SELECT * FROM hyleon_task WHERE state='RUNNING'");
   if (PQresultStatus(result) != PGRES_TUPLES_OK) {
     const std::string message = PQerrorMessage(connection_);
     PQclear(result);
-    throw TaskStoreError("cannot list running tasks: " + message);
+    throw ServerlessTaskStoreError("cannot list running tasks: " + message);
   }
-  std::vector<TaskRecord> tasks;
+  std::vector<ServerlessTaskRecord> tasks;
   tasks.reserve(static_cast<std::size_t>(PQntuples(result)));
   for (int row = 0; row < PQntuples(result); ++row) {
     tasks.push_back(ReadTask(result, row));
@@ -266,7 +266,8 @@ std::vector<TaskRecord> TaskStore::ListRunningTasks() {
   return tasks;
 }
 
-std::vector<TaskRecord> TaskStore::ClaimQueuedTasks(int limit, const std::string& worker_pod) {
+std::vector<ServerlessTaskRecord> ServerlessTaskStore::ClaimQueuedTasks(
+    int limit, const std::string& worker_pod) {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   const std::string limit_text = std::to_string(limit);
@@ -283,9 +284,9 @@ std::vector<TaskRecord> TaskStore::ClaimQueuedTasks(int limit, const std::string
   if (PQresultStatus(result) != PGRES_TUPLES_OK) {
     const std::string message = PQerrorMessage(connection_);
     PQclear(result);
-    throw TaskStoreError("cannot claim queued tasks: " + message);
+    throw ServerlessTaskStoreError("cannot claim queued tasks: " + message);
   }
-  std::vector<TaskRecord> tasks;
+  std::vector<ServerlessTaskRecord> tasks;
   tasks.reserve(static_cast<std::size_t>(PQntuples(result)));
   for (int row = 0; row < PQntuples(result); ++row) {
     tasks.push_back(ReadTask(result, row));
@@ -294,9 +295,10 @@ std::vector<TaskRecord> TaskStore::ClaimQueuedTasks(int limit, const std::string
   return tasks;
 }
 
-bool TaskStore::CommitTaskResult(const std::string& task_id, int attempt,
-                                 const std::string& worker_pod, TaskState state,
-                                 const std::string& result_uri, const std::string& error_message) {
+bool ServerlessTaskStore::CommitTaskResult(const std::string& task_id, int attempt,
+                                           const std::string& worker_pod, ServerlessTaskState state,
+                                           const std::string& result_uri,
+                                           const std::string& error_message) {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   const std::string attempt_text = std::to_string(attempt);
@@ -312,15 +314,15 @@ bool TaskStore::CommitTaskResult(const std::string& task_id, int attempt,
   if (PQresultStatus(result) != PGRES_COMMAND_OK) {
     const std::string message = PQerrorMessage(connection_);
     PQclear(result);
-    throw TaskStoreError("cannot finish task: " + message);
+    throw ServerlessTaskStoreError("cannot finish task: " + message);
   }
   const int rows = std::stoi(PQcmdTuples(result));
   PQclear(result);
   return rows == 1;
 }
 
-std::optional<TaskRecord> TaskStore::CancelTask(const std::string& task_id,
-                                                const std::string& reason) {
+std::optional<ServerlessTaskRecord> ServerlessTaskStore::CancelTask(const std::string& task_id,
+                                                                    const std::string& reason) {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   const std::array<const char*, 2> values = {task_id.c_str(), reason.c_str()};
@@ -332,9 +334,9 @@ std::optional<TaskRecord> TaskStore::CancelTask(const std::string& task_id,
   if (PQresultStatus(result) != PGRES_TUPLES_OK) {
     const std::string message = PQerrorMessage(connection_);
     PQclear(result);
-    throw TaskStoreError("cannot cancel task: " + message);
+    throw ServerlessTaskStoreError("cannot cancel task: " + message);
   }
-  std::optional<TaskRecord> task;
+  std::optional<ServerlessTaskRecord> task;
   if (PQntuples(result) == 1) {
     task = ReadTask(result, 0);
   }
@@ -342,8 +344,8 @@ std::optional<TaskRecord> TaskStore::CancelTask(const std::string& task_id,
   return task;
 }
 
-bool TaskStore::RequeueTask(const std::string& task_id, int attempt,
-                            const std::string& worker_pod) {
+bool ServerlessTaskStore::RequeueTask(const std::string& task_id, int attempt,
+                                      const std::string& worker_pod) {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   const std::string attempt_text = std::to_string(attempt);
@@ -362,7 +364,7 @@ bool TaskStore::RequeueTask(const std::string& task_id, int attempt,
   if (PQresultStatus(result) != PGRES_COMMAND_OK) {
     const std::string message = PQerrorMessage(connection_);
     PQclear(result);
-    throw TaskStoreError("cannot requeue task: " + message);
+    throw ServerlessTaskStoreError("cannot requeue task: " + message);
   }
   const int rows = std::stoi(PQcmdTuples(result));
   PQclear(result);

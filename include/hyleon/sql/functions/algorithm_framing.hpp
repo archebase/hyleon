@@ -9,8 +9,9 @@
 #include "duckdb.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::vector;
+using std::string;
 enum class AlgorithmFieldType : uint8_t {
   INT64 = 1,
   DOUBLE = 2,

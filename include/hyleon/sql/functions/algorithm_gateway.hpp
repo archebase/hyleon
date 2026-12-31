@@ -4,8 +4,8 @@
 #include "hyleon/sql/functions/algorithm_framing.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
 AlgorithmMessage RunAlgorithmBatch(ClientContext& context, const string& job,
                                    const AlgorithmMessage& request);
 

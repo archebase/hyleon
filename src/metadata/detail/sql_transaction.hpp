@@ -1,6 +1,6 @@
 #pragma once
 
-namespace hyleon::metadata::detail {
+namespace hyleon::metadata {
 
 inline constexpr const char* kTimestampOracleSelect =
     "SELECT last_commit_tsn FROM hyleon_timestamp_oracle WHERE id = 1";

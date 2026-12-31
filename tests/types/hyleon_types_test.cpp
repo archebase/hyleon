@@ -19,6 +19,15 @@
 using namespace ::hyleon::testing;
 
 namespace hyleon::types {
+using duckdb::Allocator;
+using duckdb::BooleanValue;
+using duckdb::child_list_t;
+using duckdb::FlatVector;
+using duckdb::IntegerValue;
+using duckdb::StringValue;
+using duckdb::StructValue;
+using duckdb::StructVector;
+using duckdb::timestamp_ns_t;
 namespace {
 
 using ::hyleon::testing::ImageFrame;

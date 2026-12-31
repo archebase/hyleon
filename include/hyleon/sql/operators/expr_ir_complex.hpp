@@ -5,8 +5,10 @@
 #include "duckdb.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::LogicalType;
+using duckdb::Value;
+using std::string;
 enum class LanceUpdateExprIRTag : uint8_t {
   ColumnRef = 1,
   LITERAL = 2,

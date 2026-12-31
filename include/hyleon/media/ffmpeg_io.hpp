@@ -3,7 +3,8 @@
 #include "hyleon/media/ffmpeg_guard.hpp"
 
 namespace hyleon::media {
-using namespace ::duckdb;
+using duckdb::FileHandle;
+using duckdb::OutOfMemoryException;
 
 struct AvioBytes {
   const uint8_t* data = nullptr;

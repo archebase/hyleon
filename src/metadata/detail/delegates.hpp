@@ -317,9 +317,9 @@ struct MetadataStoreDelegates : public MetadataStore {
     const auto lease = backend().Acquire();
     const auto now = NowIso8601();
     (void)backend().ExecuteWrite(
-        "update participant version", detail::kTransactionMarkParticipant,
+        "update participant version", kTransactionMarkParticipant,
         {ParamNumber(new_version), ParamText(txid), ParamNumber(table_id)});
-    (void)backend().ExecuteWrite("touch transaction", detail::kTransactionTouch,
+    (void)backend().ExecuteWrite("touch transaction", kTransactionTouch,
                                  {ParamText(now), ParamText(txid)});
   }
 
@@ -328,9 +328,9 @@ struct MetadataStoreDelegates : public MetadataStore {
     const auto lease = backend().Acquire();
     const auto now = NowIso8601();
     (void)backend().ExecuteWrite("update participant memwal ranges",
-                                 detail::kTransactionUpdateParticipantMemWalRanges,
+                                 kTransactionUpdateParticipantMemWalRanges,
                                  {ParamText(artifacts), ParamText(txid), ParamNumber(table_id)});
-    (void)backend().ExecuteWrite("touch transaction", detail::kTransactionTouch,
+    (void)backend().ExecuteWrite("touch transaction", kTransactionTouch,
                                  {ParamText(now), ParamText(txid)});
   }
 
@@ -338,29 +338,28 @@ struct MetadataStoreDelegates : public MetadataStore {
                     int64_t dataset_version, const std::string& payload) override {
     const auto lease = backend().Acquire();
     (void)backend().ExecuteWrite(
-        "record gc task", detail::kTransactionRecordGcTask,
+        "record gc task", kTransactionRecordGcTask,
         {ParamText(kind), ParamNumber(table_id), ParamText(path), ParamNumber(dataset_version),
          ParamText(payload), ParamText(NowIso8601())});
   }
 
   void DeleteGcTask(int64_t task_id, const std::string& owner) override {
     const auto lease = backend().Acquire();
-    (void)backend().ExecuteWrite("delete gc task", detail::kTransactionDeleteGcTask,
+    (void)backend().ExecuteWrite("delete gc task", kTransactionDeleteGcTask,
                                  {ParamNumber(task_id), ParamText(owner)});
   }
 
   void FailGcTask(int64_t task_id, const std::string& owner) override {
     const auto lease = backend().Acquire();
-    (void)backend().ExecuteWrite("fail gc task", detail::kTransactionFailGcTask,
+    (void)backend().ExecuteWrite("fail gc task", kTransactionFailGcTask,
                                  {ParamText(NowIso8601()), ParamNumber(task_id), ParamText(owner)});
   }
 
   void DeleteVisibilityBefore(int64_t table_id, int64_t before_commit_tsn,
                               bool include_memwal) override {
     const auto lease = backend().Acquire();
-    const char* const statement = include_memwal
-                                      ? detail::kTransactionDeleteVisibilityBefore
-                                      : detail::kTransactionDeleteEmptyMemWalVisibilityBefore;
+    const char* const statement = include_memwal ? kTransactionDeleteVisibilityBefore
+                                                 : kTransactionDeleteEmptyMemWalVisibilityBefore;
     (void)backend().ExecuteWrite(
         include_memwal ? "delete visibility history" : "delete empty memwal visibility history",
         statement, {ParamNumber(table_id), ParamNumber(before_commit_tsn)});
@@ -369,9 +368,8 @@ struct MetadataStoreDelegates : public MetadataStore {
   void DeleteVisibilityThrough(int64_t table_id, int64_t through_commit_tsn,
                                bool include_memwal) override {
     const auto lease = backend().Acquire();
-    const char* const statement = include_memwal
-                                      ? detail::kTransactionDeleteVisibilityThrough
-                                      : detail::kTransactionDeleteEmptyMemWalVisibilityThrough;
+    const char* const statement = include_memwal ? kTransactionDeleteVisibilityThrough
+                                                 : kTransactionDeleteEmptyMemWalVisibilityThrough;
     (void)backend().ExecuteWrite(
         include_memwal ? "delete visibility history through cutoff"
                        : "delete empty memwal visibility history through cutoff",

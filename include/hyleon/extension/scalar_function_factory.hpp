@@ -8,11 +8,22 @@
 #include "duckdb/function/scalar_function.hpp"
 
 #include "hyleon/types/hyleon_types.hpp"
-using namespace hyleon::types;
 
 namespace hyleon::extension {
-using namespace ::duckdb;
+using duckdb::scalar_function_t;
+using hyleon::types::SetRowNull;
 
+using duckdb::DataChunk;
+using duckdb::FunctionNullHandling;
+using duckdb::FunctionStability;
+using duckdb::Identifier;
+using duckdb::idx_t;
+using duckdb::LogicalType;
+using duckdb::ScalarFunction;
+using duckdb::vector;
+using duckdb::Vector;
+using hyleon::types::RowIsNull;
+using std::string;
 inline bool ScalarRowIsNull(const DataChunk& args, idx_t row, idx_t required_columns) {
   for (idx_t column = 0; column < required_columns; column++) {
     if (RowIsNull(args, column, row)) {

@@ -24,6 +24,16 @@ using namespace hyleon::sql;
 using namespace ::hyleon::testing;
 
 namespace hyleon::sql {
+using duckdb::Connection;
+using duckdb::DuckDB;
+using duckdb::FileHandle;
+using duckdb::FileOpener;
+using duckdb::FileOpenFlags;
+using duckdb::HyleonExtension;
+using duckdb::IOException;
+using duckdb::LogicalTypeId;
+using duckdb::optional_ptr;
+using duckdb::unique_ptr;
 namespace {
 
 using ::hyleon::testing::ReadFile;

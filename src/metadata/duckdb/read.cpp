@@ -10,20 +10,20 @@
 #include "sql_metadata.hpp"
 #include "sql_transaction.hpp"
 
-using namespace ::hyleon::metadata::detail;
+using namespace ::hyleon::metadata;
 
 namespace hyleon::metadata {
 
 std::vector<CatalogInfo> DuckdbMetadataStore::ListCatalogs() {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListCatalogs);
+  DuckStatement statement(Slot(), kListCatalogs);
   Require(statement, "list catalogs");
   return ReadCatalogRows(statement);
 }
 
 std::vector<CatalogInfo> DuckdbMetadataStore::ListAllCatalogs() {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListAllCatalogs);
+  DuckStatement statement(Slot(), kListAllCatalogs);
   Require(statement, "list all catalogs");
   return ReadCatalogRows(statement);
 }
@@ -33,8 +33,7 @@ CatalogTree DuckdbMetadataStore::ListCatalogTrees(bool include_dropped_catalogs,
   const auto lease = Acquire();
   CatalogTree tree;
   {
-    DuckStatement statement(
-        Slot(), include_dropped_catalogs ? detail::kListAllCatalogs : detail::kListCatalogs);
+    DuckStatement statement(Slot(), include_dropped_catalogs ? kListAllCatalogs : kListCatalogs);
     Require(statement, include_dropped_catalogs ? "list all catalogs" : "list catalogs");
     tree.catalogs = ReadCatalogRows(statement);
   }
@@ -47,14 +46,14 @@ CatalogTree DuckdbMetadataStore::ListCatalogTrees(bool include_dropped_catalogs,
     catalog_ids.push_back(catalog.id);
   }
   {
-    DuckStatement statement(Slot(), detail::kListLiveSchemasOfCatalogs);
+    DuckStatement statement(Slot(), kListLiveSchemasOfCatalogs);
     statement.BindInt64List(1, catalog_ids);
     Require(statement, "list schemas");
     tree.schemas = ReadSchemaRows(statement);
   }
   {
-    DuckStatement statement(Slot(), include_dropped_tables ? detail::kListDroppedTablesOfCatalogs
-                                                           : detail::kListLiveTablesOfCatalogs);
+    DuckStatement statement(
+        Slot(), include_dropped_tables ? kListDroppedTablesOfCatalogs : kListLiveTablesOfCatalogs);
     statement.BindInt64List(1, catalog_ids);
     Require(statement, include_dropped_tables ? "list dropped tables" : "list tables");
     tree.tables = ReadTableRows(statement);
@@ -64,7 +63,7 @@ CatalogTree DuckdbMetadataStore::ListCatalogTrees(bool include_dropped_catalogs,
 
 bool DuckdbMetadataStore::GetCatalogById(int64_t catalog_id, CatalogInfo& catalog) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetCatalogById);
+  DuckStatement statement(Slot(), kGetCatalogById);
   statement.BindInt64(1, catalog_id);
   Require(statement, "read catalog by id");
   return ReadSingleCatalogRow(statement, catalog);
@@ -72,7 +71,7 @@ bool DuckdbMetadataStore::GetCatalogById(int64_t catalog_id, CatalogInfo& catalo
 
 bool DuckdbMetadataStore::GetDeletedCatalog(const std::string& name, CatalogInfo& catalog) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetDeletedCatalog);
+  DuckStatement statement(Slot(), kGetDeletedCatalog);
   statement.BindText(1, name);
   Require(statement, "read dropped catalog");
   return ReadSingleCatalogRow(statement, catalog);
@@ -80,7 +79,7 @@ bool DuckdbMetadataStore::GetDeletedCatalog(const std::string& name, CatalogInfo
 
 bool DuckdbMetadataStore::GetSchemaById(int64_t schema_id, SchemaInfo& schema) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetSchemaById);
+  DuckStatement statement(Slot(), kGetSchemaById);
   statement.BindInt64(1, schema_id);
   Require(statement, "read schema by id");
   return ReadSingleSchemaRow(statement, schema);
@@ -88,7 +87,7 @@ bool DuckdbMetadataStore::GetSchemaById(int64_t schema_id, SchemaInfo& schema) {
 
 std::vector<SchemaInfo> DuckdbMetadataStore::ListSchemas(int64_t catalog_id) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListSchemas);
+  DuckStatement statement(Slot(), kListSchemas);
   statement.BindInt64(1, catalog_id);
   Require(statement, "list schemas");
   return ReadSchemaRows(statement);
@@ -96,7 +95,7 @@ std::vector<SchemaInfo> DuckdbMetadataStore::ListSchemas(int64_t catalog_id) {
 
 std::vector<SchemaInfo> DuckdbMetadataStore::ListDroppedSchemas(int64_t catalog_id) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListDroppedSchemas);
+  DuckStatement statement(Slot(), kListDroppedSchemas);
   statement.BindInt64(1, catalog_id);
   Require(statement, "list dropped schemas");
   return ReadSchemaRows(statement);
@@ -105,7 +104,7 @@ std::vector<SchemaInfo> DuckdbMetadataStore::ListDroppedSchemas(int64_t catalog_
 bool DuckdbMetadataStore::GetDeletedSchema(int64_t catalog_id, const std::string& name,
                                            SchemaInfo& schema) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetDeletedSchema);
+  DuckStatement statement(Slot(), kGetDeletedSchema);
   statement.BindInt64(1, catalog_id);
   statement.BindText(2, name);
   Require(statement, "read dropped schema");
@@ -115,7 +114,7 @@ bool DuckdbMetadataStore::GetDeletedSchema(int64_t catalog_id, const std::string
 bool DuckdbMetadataStore::GetDeletedTable(int64_t schema_id, const std::string& name,
                                           TableInfo& table) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetDeletedTable);
+  DuckStatement statement(Slot(), kGetDeletedTable);
   statement.BindInt64(1, schema_id);
   statement.BindText(2, name);
   Require(statement, "read dropped table");
@@ -124,7 +123,7 @@ bool DuckdbMetadataStore::GetDeletedTable(int64_t schema_id, const std::string& 
 
 bool DuckdbMetadataStore::GetTableById(int64_t table_id, TableInfo& table) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetTableById);
+  DuckStatement statement(Slot(), kGetTableById);
   statement.BindInt64(1, table_id);
   Require(statement, "read table by id");
   return ReadSingleTableRow(statement, table);
@@ -132,7 +131,7 @@ bool DuckdbMetadataStore::GetTableById(int64_t table_id, TableInfo& table) {
 
 std::vector<TableInfo> DuckdbMetadataStore::ListTables(int64_t schema_id) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListTables);
+  DuckStatement statement(Slot(), kListTables);
   statement.BindInt64(1, schema_id);
   Require(statement, "list tables");
   return ReadTableRows(statement);
@@ -140,7 +139,7 @@ std::vector<TableInfo> DuckdbMetadataStore::ListTables(int64_t schema_id) {
 
 std::vector<TableInfo> DuckdbMetadataStore::ListDroppedTables(int64_t schema_id) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListDroppedTables);
+  DuckStatement statement(Slot(), kListDroppedTables);
   statement.BindInt64(1, schema_id);
   Require(statement, "list dropped tables");
   return ReadTableRows(statement);
@@ -148,7 +147,7 @@ std::vector<TableInfo> DuckdbMetadataStore::ListDroppedTables(int64_t schema_id)
 
 bool DuckdbMetadataStore::GetPartitionSpec(int64_t table_id, PartitionSpecInfo& result) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetPartitionSpec);
+  DuckStatement statement(Slot(), kGetPartitionSpec);
   statement.BindInt64(1, table_id);
   Require(statement, "read partition specification");
   return ReadSinglePartitionSpecRow(statement, result);
@@ -156,7 +155,7 @@ bool DuckdbMetadataStore::GetPartitionSpec(int64_t table_id, PartitionSpecInfo& 
 
 std::vector<PartitionInfo> DuckdbMetadataStore::ListPartitions(int64_t table_id) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListPartitions);
+  DuckStatement statement(Slot(), kListPartitions);
   statement.BindInt64(1, table_id);
   Require(statement, "list partitions");
   return ReadPartitionRows(statement);
@@ -165,7 +164,7 @@ std::vector<PartitionInfo> DuckdbMetadataStore::ListPartitions(int64_t table_id)
 bool DuckdbMetadataStore::GetPartition(int64_t table_id, const std::string& name,
                                        PartitionInfo& result) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetPartition);
+  DuckStatement statement(Slot(), kGetPartition);
   statement.BindInt64(1, table_id);
   statement.BindText(2, name);
   Require(statement, "read partition");
@@ -174,7 +173,7 @@ bool DuckdbMetadataStore::GetPartition(int64_t table_id, const std::string& name
 
 std::vector<StatisticsInfo> DuckdbMetadataStore::ListStatistics(int64_t table_id) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListStatistics);
+  DuckStatement statement(Slot(), kListStatistics);
   statement.BindInt64(1, table_id);
   Require(statement, "list statistics");
   return ReadStatisticsRows(statement);
@@ -182,7 +181,7 @@ std::vector<StatisticsInfo> DuckdbMetadataStore::ListStatistics(int64_t table_id
 
 bool DuckdbMetadataStore::GetIndexById(int64_t index_id, IndexInfo& index) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetIndexById);
+  DuckStatement statement(Slot(), kGetIndexById);
   statement.BindInt64(1, index_id);
   Require(statement, "read index by id");
   return ReadSingleIndexRow(statement, index);
@@ -191,7 +190,7 @@ bool DuckdbMetadataStore::GetIndexById(int64_t index_id, IndexInfo& index) {
 bool DuckdbMetadataStore::GetIndexAtSnapshot(const std::string& name, int64_t snapshot_tsn,
                                              IndexInfo& index) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetIndexAtSnapshot);
+  DuckStatement statement(Slot(), kGetIndexAtSnapshot);
   statement.BindText(1, name);
   statement.BindInt64(2, snapshot_tsn);
   Require(statement, "read index at snapshot");
@@ -201,7 +200,7 @@ bool DuckdbMetadataStore::GetIndexAtSnapshot(const std::string& name, int64_t sn
 bool DuckdbMetadataStore::GetIndexByIdAtSnapshot(int64_t index_id, int64_t snapshot_tsn,
                                                  IndexInfo& index) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kGetIndexByIdAtSnapshot);
+  DuckStatement statement(Slot(), kGetIndexByIdAtSnapshot);
   statement.BindInt64(1, index_id);
   statement.BindInt64(2, snapshot_tsn);
   Require(statement, "read index by id at snapshot");
@@ -210,7 +209,7 @@ bool DuckdbMetadataStore::GetIndexByIdAtSnapshot(int64_t index_id, int64_t snaps
 
 std::vector<IndexInfo> DuckdbMetadataStore::ListIndexes(int64_t table_id) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListIndexes);
+  DuckStatement statement(Slot(), kListIndexes);
   statement.BindInt64(1, table_id);
   Require(statement, "list indexes");
   return ReadIndexRows(statement);
@@ -219,7 +218,7 @@ std::vector<IndexInfo> DuckdbMetadataStore::ListIndexes(int64_t table_id) {
 std::vector<IndexInfo> DuckdbMetadataStore::ListIndexesAtSnapshot(int64_t table_id,
                                                                   int64_t snapshot_tsn) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListIndexesAtSnapshot);
+  DuckStatement statement(Slot(), kListIndexesAtSnapshot);
   statement.BindInt64(1, table_id);
   statement.BindInt64(2, snapshot_tsn);
   Require(statement, "list indexes at snapshot");
@@ -229,8 +228,8 @@ std::vector<IndexInfo> DuckdbMetadataStore::ListIndexesAtSnapshot(int64_t table_
 std::vector<IndexInfo> DuckdbMetadataStore::ListIndexesForTable(int64_t table_id,
                                                                 bool include_deleted) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), include_deleted ? detail::kListIndexesForTableIncludingDeleted
-                                                  : detail::kListIndexes);
+  DuckStatement statement(Slot(),
+                          include_deleted ? kListIndexesForTableIncludingDeleted : kListIndexes);
   statement.BindInt64(1, table_id);
   Require(statement, include_deleted ? "list indexes including deleted" : "list indexes");
   return ReadIndexRows(statement);
@@ -238,7 +237,7 @@ std::vector<IndexInfo> DuckdbMetadataStore::ListIndexesForTable(int64_t table_id
 
 std::vector<IndexInfo> DuckdbMetadataStore::ListDroppedIndexes(int64_t table_id) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListDroppedIndexes);
+  DuckStatement statement(Slot(), kListDroppedIndexes);
   statement.BindInt64(1, table_id);
   Require(statement, "list dropped indexes");
   return ReadIndexRows(statement);
@@ -246,14 +245,14 @@ std::vector<IndexInfo> DuckdbMetadataStore::ListDroppedIndexes(int64_t table_id)
 
 std::vector<IndexInfo> DuckdbMetadataStore::ListIndexes() {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListAllIndexes);
+  DuckStatement statement(Slot(), kListAllIndexes);
   Require(statement, "list indexes");
   return ReadIndexRows(statement);
 }
 
 std::vector<IndexInfo> DuckdbMetadataStore::ListAllIndexesAtSnapshot(int64_t snapshot_tsn) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListAllIndexesAtSnapshot);
+  DuckStatement statement(Slot(), kListAllIndexesAtSnapshot);
   statement.BindInt64(1, snapshot_tsn);
   Require(statement, "list indexes at snapshot");
   return ReadIndexRows(statement);
@@ -261,15 +260,15 @@ std::vector<IndexInfo> DuckdbMetadataStore::ListAllIndexesAtSnapshot(int64_t sna
 
 std::vector<IndexInfo> DuckdbMetadataStore::ListIndexes(bool include_deleted) {
   const auto lease = Acquire();
-  DuckStatement statement(
-      Slot(), include_deleted ? detail::kListAllIndexesIncludingDeleted : detail::kListAllIndexes);
+  DuckStatement statement(Slot(),
+                          include_deleted ? kListAllIndexesIncludingDeleted : kListAllIndexes);
   Require(statement, include_deleted ? "list indexes including deleted" : "list indexes");
   return ReadIndexRows(statement);
 }
 
 std::vector<FunctionInfo> DuckdbMetadataStore::ListFunctions() {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kListFunctions);
+  DuckStatement statement(Slot(), kListFunctions);
   Require(statement, "list functions");
   return ReadFunctionRows(statement);
 }
@@ -277,7 +276,7 @@ std::vector<FunctionInfo> DuckdbMetadataStore::ListFunctions() {
 bool DuckdbMetadataStore::VisibleDatasetVersion(int64_t table_id, int64_t snapshot_tsn,
                                                 int64_t& version) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kTransactionVisibleVersion);
+  DuckStatement statement(Slot(), kTransactionVisibleVersion);
   statement.BindInt64(1, table_id);
   statement.BindInt64(2, snapshot_tsn);
   Require(statement, "read the visible dataset version");
@@ -295,7 +294,7 @@ MetadataBackend DuckdbMetadataStore::Backend() const {
 bool DuckdbMetadataStore::LookupCatalogSchema(int64_t catalog_id, const std::string& name,
                                               int64_t snapshot_tsn, SchemaInfo& result) {
   const auto lease = Acquire();
-  DuckStatement rows(Slot(), detail::kObjectVersionLookupSchema);
+  DuckStatement rows(Slot(), kObjectVersionLookupSchema);
   rows.BindInt64(1, catalog_id);
   rows.BindText(2, name);
   rows.BindInt64(3, snapshot_tsn);
@@ -307,7 +306,7 @@ bool DuckdbMetadataStore::LookupCatalogSchema(int64_t catalog_id, const std::str
 bool DuckdbMetadataStore::LookupCatalogTable(int64_t schema_id, const std::string& name,
                                              int64_t snapshot_tsn, TableInfo& result) {
   const auto lease = Acquire();
-  DuckStatement rows(Slot(), detail::kObjectVersionLookupTable);
+  DuckStatement rows(Slot(), kObjectVersionLookupTable);
   rows.BindInt64(1, schema_id);
   rows.BindText(2, name);
   rows.BindInt64(3, snapshot_tsn);
@@ -319,7 +318,7 @@ bool DuckdbMetadataStore::LookupCatalogTable(int64_t schema_id, const std::strin
 void DuckdbMetadataStore::ListCatalogSchemas(int64_t catalog_id, int64_t snapshot_tsn,
                                              std::vector<SchemaInfo>& out) {
   const auto lease = Acquire();
-  DuckStatement rows(Slot(), detail::kObjectVersionListSchemas);
+  DuckStatement rows(Slot(), kObjectVersionListSchemas);
   rows.BindInt64(1, catalog_id);
   rows.BindInt64(2, snapshot_tsn);
   Require(rows, "list catalog schemas");
@@ -331,7 +330,7 @@ void DuckdbMetadataStore::ListCatalogSchemas(int64_t catalog_id, int64_t snapsho
 void DuckdbMetadataStore::ListCatalogTables(int64_t schema_id, int64_t snapshot_tsn,
                                             std::vector<TableInfo>& out) {
   const auto lease = Acquire();
-  DuckStatement rows(Slot(), detail::kObjectVersionListTables);
+  DuckStatement rows(Slot(), kObjectVersionListTables);
   rows.BindInt64(1, schema_id);
   rows.BindInt64(2, snapshot_tsn);
   Require(rows, "list catalog tables");
@@ -343,7 +342,7 @@ void DuckdbMetadataStore::ListCatalogTables(int64_t schema_id, int64_t snapshot_
 void DuckdbMetadataStore::ListTransactionMemWalArtifacts(
     const std::string& txid, std::vector<std::pair<std::string, std::string>>& out) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kTransactionSelectParticipantMemWalRanges);
+  DuckStatement statement(Slot(), kTransactionSelectParticipantMemWalRanges);
   statement.BindText(1, txid);
   Require(statement, "list transaction memwal artifacts");
   for (auto& artifact : ReadTextPairRows(statement)) {
@@ -354,7 +353,7 @@ void DuckdbMetadataStore::ListTransactionMemWalArtifacts(
 void DuckdbMetadataStore::VisibleMemWalTransactions(int64_t table_id, int64_t snapshot_tsn,
                                                     std::vector<std::string>& out) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kTransactionSelectMemWalVisible);
+  DuckStatement statement(Slot(), kTransactionSelectMemWalVisible);
   statement.BindInt64(1, table_id);
   statement.BindInt64(2, snapshot_tsn);
   Require(statement, "list visible memwal transactions");
@@ -366,7 +365,7 @@ void DuckdbMetadataStore::VisibleMemWalTransactions(int64_t table_id, int64_t sn
 void DuckdbMetadataStore::VisibleMemWalRanges(int64_t table_id, int64_t snapshot_tsn,
                                               std::vector<std::string>& out) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kTransactionSelectMemWalRanges);
+  DuckStatement statement(Slot(), kTransactionSelectMemWalRanges);
   statement.BindInt64(1, table_id);
   statement.BindInt64(2, snapshot_tsn);
   Require(statement, "list visible memwal ranges");
@@ -378,7 +377,7 @@ void DuckdbMetadataStore::VisibleMemWalRanges(int64_t table_id, int64_t snapshot
 void DuckdbMetadataStore::ListVisibleVersionHistory(int64_t table_id,
                                                     std::vector<VisibleVersionRow>& out) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kTransactionListVisibleHistory);
+  DuckStatement statement(Slot(), kTransactionListVisibleHistory);
   statement.BindInt64(1, table_id);
   Require(statement, "list visible version history");
   for (auto& entry : ReadVisibleVersionRows(statement)) {
@@ -388,7 +387,7 @@ void DuckdbMetadataStore::ListVisibleVersionHistory(int64_t table_id,
 
 void DuckdbMetadataStore::ListLedgerTablePaths(std::vector<std::pair<int64_t, std::string>>& out) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kTransactionListLedgerTables);
+  DuckStatement statement(Slot(), kTransactionListLedgerTables);
   Require(statement, "list ledger tables");
   for (auto& entry : ReadLedgerTablePathRows(statement)) {
     out.push_back(std::move(entry));
@@ -398,7 +397,7 @@ void DuckdbMetadataStore::ListLedgerTablePaths(std::vector<std::pair<int64_t, st
 void DuckdbMetadataStore::ListStaleTransactions(int64_t before_unix_seconds,
                                                 std::vector<std::string>& out) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kTransactionListStaleTransactions);
+  DuckStatement statement(Slot(), kTransactionListStaleTransactions);
   statement.BindText(1, Iso8601FromUnixSeconds(before_unix_seconds));
   Require(statement, "list stale transactions");
   for (auto& txid : ReadTextRows(statement)) {
@@ -408,7 +407,7 @@ void DuckdbMetadataStore::ListStaleTransactions(int64_t before_unix_seconds,
 
 bool DuckdbMetadataStore::SnapshotAtTime(int64_t unix_seconds, int64_t& snapshot_tsn) {
   const auto lease = Acquire();
-  DuckStatement statement(Slot(), detail::kTransactionRetentionFloor);
+  DuckStatement statement(Slot(), kTransactionRetentionFloor);
   statement.BindInt64(1, unix_seconds);
   Require(statement, "read the snapshot tsn at time");
   snapshot_tsn = statement.Rows() == 0 ? 0 : statement.Int64At(0, 0, "the snapshot tsn at time");
@@ -416,7 +415,7 @@ bool DuckdbMetadataStore::SnapshotAtTime(int64_t unix_seconds, int64_t& snapshot
 }
 
 bool DuckdbMetadataStore::ReadCatalog(const std::string& name, CatalogInfo& catalog) {
-  DuckStatement statement(Slot(), detail::kGetCatalog);
+  DuckStatement statement(Slot(), kGetCatalog);
   statement.BindText(1, name);
   Require(statement, "read catalog");
   return ReadSingleCatalogRow(statement, catalog);
@@ -424,7 +423,7 @@ bool DuckdbMetadataStore::ReadCatalog(const std::string& name, CatalogInfo& cata
 
 bool DuckdbMetadataStore::ReadSchema(int64_t catalog_id, const std::string& name,
                                      SchemaInfo& schema) {
-  DuckStatement statement(Slot(), detail::kGetSchema);
+  DuckStatement statement(Slot(), kGetSchema);
   statement.BindInt64(1, catalog_id);
   statement.BindText(2, name);
   Require(statement, "read schema");
@@ -432,7 +431,7 @@ bool DuckdbMetadataStore::ReadSchema(int64_t catalog_id, const std::string& name
 }
 
 bool DuckdbMetadataStore::ReadTable(int64_t schema_id, const std::string& name, TableInfo& table) {
-  DuckStatement statement(Slot(), detail::kGetTable);
+  DuckStatement statement(Slot(), kGetTable);
   statement.BindInt64(1, schema_id);
   statement.BindText(2, name);
   Require(statement, "read table");
@@ -440,21 +439,21 @@ bool DuckdbMetadataStore::ReadTable(int64_t schema_id, const std::string& name, 
 }
 
 bool DuckdbMetadataStore::ReadTableById(int64_t table_id, TableInfo& table) {
-  DuckStatement statement(Slot(), detail::kGetTableById);
+  DuckStatement statement(Slot(), kGetTableById);
   statement.BindInt64(1, table_id);
   Require(statement, "read table by id");
   return ReadSingleTableRow(statement, table);
 }
 
 bool DuckdbMetadataStore::ReadIndex(const std::string& name, IndexInfo& index) {
-  DuckStatement statement(Slot(), detail::kGetIndex);
+  DuckStatement statement(Slot(), kGetIndex);
   statement.BindText(1, name);
   Require(statement, "read index");
   return ReadSingleIndexRow(statement, index);
 }
 
 bool DuckdbMetadataStore::ReadFunction(const std::string& name, FunctionInfo& result) {
-  DuckStatement statement(Slot(), detail::kGetFunction);
+  DuckStatement statement(Slot(), kGetFunction);
   statement.BindText(1, name);
   Require(statement, "read function");
   return ReadSingleFunctionRow(statement, result);

@@ -9,7 +9,7 @@
 #include "duckdb.hpp"
 #include "duckdb/hyleon_extension.hpp"
 
-#include "hyleon/common/detail/internal_catalog.hpp"
+#include "common/detail/internal_catalog.hpp"
 #include "hyleon/pgwire/catalog_compat.hpp"
 #include "hyleon/pgwire/catalog_display.hpp"
 #include "hyleon/pgwire/pg_compat.hpp"

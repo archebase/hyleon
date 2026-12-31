@@ -14,13 +14,21 @@
 #include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-using namespace hyleon::types;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::AggregateStateInput;
+using duckdb::InternalException;
 
+using duckdb::AggregateInputData;
+using duckdb::ArenaAllocator;
+using duckdb::child_list_t;
+using duckdb::data_ptr_t;
+using duckdb::FlatVector;
+using duckdb::idx_t;
+using duckdb::LogicalType;
+using duckdb::Value;
+using duckdb::Vector;
 using hyleon::types::AggregateField;
-
 template <idx_t FIELD_COUNT>
 LogicalType AggregateStructType(const std::array<AggregateField, FIELD_COUNT>& fields) {
   child_list_t<LogicalType> children;

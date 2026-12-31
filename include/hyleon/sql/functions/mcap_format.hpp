@@ -6,11 +6,10 @@
 #include <string_view>
 
 #include "hyleon/common/bytes/little_endian.hpp"
-using namespace ::hyleon::common;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using hyleon::common::ReadU64;
 inline constexpr std::array<char, 8> kMcapMagic = {'\x89', 'M', 'C', 'A', 'P', '0', '\r', '\n'};
 inline constexpr size_t kMcapMagicBytes = kMcapMagic.size();
 inline constexpr size_t kMcapRecordPrefixBytes = 9;

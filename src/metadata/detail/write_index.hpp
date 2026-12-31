@@ -12,7 +12,7 @@ WriteResult MetadataWrites<Backend>::CreateIndex(Backend& backend, const IndexIn
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
     outcome = backend.ExecuteWrite(
-        "create index", detail::kInsertIndex,
+        "create index", kInsertIndex,
         {ParamNumber(index.table_id), ParamText(index.name), ParamText(index.index_type),
          ParamText(index.columns_json), ParamText(index.params_json), ParamText(index.details_json),
          ParamText(now), ParamNumber(index.dataset_version), ParamText(index.metadata_json),
@@ -41,15 +41,15 @@ WriteResult MetadataWrites<Backend>::DropIndex(Backend& backend, int64_t index_i
                                                int64_t expected_version) {
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    outcome = backend.ExecuteWrite("drop index", detail::kDeleteIndex,
+    outcome = backend.ExecuteWrite("drop index", kDeleteIndex,
                                    {ParamNumber(index_id), ParamNumber(expected_version)});
     if (outcome != MetadataWriteOutcome::Changed) {
       return;
     }
     CloseIndexVersion(backend, index_id, backend.NextCommitTsn());
   });
-  return ClassifyWrite(backend, outcome, "drop index " + std::to_string(index_id),
-                       detail::kProbeIndexById, {ParamNumber(index_id)});
+  return ClassifyWrite(backend, outcome, "drop index " + std::to_string(index_id), kProbeIndexById,
+                       {ParamNumber(index_id)});
 }
 
 template <class Backend>
@@ -60,7 +60,7 @@ WriteResult MetadataWrites<Backend>::UpdateIndex(Backend& backend, int64_t index
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
     outcome = backend.ExecuteWrite(
-        "update index", detail::kUpdateIndex,
+        "update index", kUpdateIndex,
         {ParamNumber(rows_indexed), ParamNumber(size_bytes), ParamText(details_json),
          ParamText(NowIso8601()), ParamNumber(index_id), ParamNumber(expected_version)});
     if (outcome != MetadataWriteOutcome::Changed) {
@@ -71,7 +71,7 @@ WriteResult MetadataWrites<Backend>::UpdateIndex(Backend& backend, int64_t index
     RecordIndexVersion(backend, index_id, tsn);
   });
   return ClassifyWrite(backend, outcome, "update index " + std::to_string(index_id),
-                       detail::kProbeIndexById, {ParamNumber(index_id)});
+                       kProbeIndexById, {ParamNumber(index_id)});
 }
 
 template <class Backend>
@@ -83,7 +83,7 @@ WriteResult MetadataWrites<Backend>::UpdateIndexMetadata(
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
     outcome = backend.ExecuteWrite(
-        "update index metadata", detail::kUpdateIndexMetadata,
+        "update index metadata", kUpdateIndexMetadata,
         {ParamNumber(rows_indexed), ParamNumber(size_bytes), ParamText(details_json),
          ParamNumber(dataset_version), ParamText(metadata_json), ParamText(covered_fragments_json),
          ParamText(uncovered_fragments_json), ParamText(NowIso8601()), ParamNumber(index_id),
@@ -96,7 +96,7 @@ WriteResult MetadataWrites<Backend>::UpdateIndexMetadata(
     RecordIndexVersion(backend, index_id, tsn);
   });
   return ClassifyWrite(backend, outcome, "update metadata of index " + std::to_string(index_id),
-                       detail::kProbeIndexById, {ParamNumber(index_id)});
+                       kProbeIndexById, {ParamNumber(index_id)});
 }
 
 template <class Backend>
@@ -108,7 +108,7 @@ WriteResult MetadataWrites<Backend>::UpsertFunction(Backend& backend,
       ParamText(function.return_type),    ParamText(function.library),
       ParamText(function.content_digest), ParamBoolean(function.disabled),
       ParamText(function.restore_error),  ParamText(now)};
-  switch (backend.ExecuteWrite("record function", detail::kInsertFunction, insert_params)) {
+  switch (backend.ExecuteWrite("record function", kInsertFunction, insert_params)) {
     case MetadataWriteOutcome::Duplicate:
       break;
     case MetadataWriteOutcome::Changed:
@@ -122,13 +122,12 @@ WriteResult MetadataWrites<Backend>::UpsertFunction(Backend& backend,
   }
   return ClassifyWrite(
       backend,
-      backend.ExecuteWrite("replace function", detail::kUpdateFunction,
+      backend.ExecuteWrite("replace function", kUpdateFunction,
                            {ParamText(function.argument_types), ParamText(function.return_type),
                             ParamText(function.library), ParamText(function.content_digest),
                             ParamBoolean(function.disabled), ParamText(function.restore_error),
                             ParamText(now), ParamText(function.name)}),
-      "replace function '" + function.name + "'", detail::kProbeFunction,
-      {ParamText(function.name)});
+      "replace function '" + function.name + "'", kProbeFunction, {ParamText(function.name)});
 }
 
 template <class Backend>
@@ -137,10 +136,9 @@ WriteResult MetadataWrites<Backend>::SetFunctionRestoreError(Backend& backend,
                                                              const std::string& error) {
   return ClassifyWrite(
       backend,
-      backend.ExecuteWrite("record why a function was not loaded", detail::kSetFunctionRestoreError,
+      backend.ExecuteWrite("record why a function was not loaded", kSetFunctionRestoreError,
                            {ParamText(error), ParamText(NowIso8601()), ParamText(name)}),
-      "record why function '" + name + "' was not loaded", detail::kProbeFunction,
-      {ParamText(name)});
+      "record why function '" + name + "' was not loaded", kProbeFunction, {ParamText(name)});
 }
 
 template <class Backend>
@@ -148,9 +146,9 @@ WriteResult MetadataWrites<Backend>::SetFunctionDisabled(Backend& backend, const
                                                          bool disabled) {
   return ClassifyWrite(
       backend,
-      backend.ExecuteWrite("record a disabled function", detail::kSetFunctionDisabled,
+      backend.ExecuteWrite("record a disabled function", kSetFunctionDisabled,
                            {ParamBoolean(disabled), ParamText(NowIso8601()), ParamText(name)}),
-      "record function '" + name + "' as disabled", detail::kProbeFunction, {ParamText(name)});
+      "record function '" + name + "' as disabled", kProbeFunction, {ParamText(name)});
 }
 
 }

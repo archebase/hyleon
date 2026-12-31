@@ -1,5 +1,5 @@
 #include "duckdb.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
+#include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/index/column_stats.hpp"
 #include "hyleon/testing/lance_column_stats_probe.hpp"
 

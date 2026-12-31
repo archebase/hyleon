@@ -35,11 +35,9 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include "hyleon/pgwire/catalog_display.hpp"
-#include "hyleon/pgwire/catalog_internal.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 
 namespace hyleon::pgwire {
-
-namespace detail {
 
 std::string ReadDefaultDatabase(duckdb::DataChunk& args, duckdb::idx_t row);
 std::optional<duckdb::Value> NullWhenNegative(int64_t value);
@@ -435,7 +433,5 @@ duckdb::ScalarFunction MakeRoleBigintFunction();
 duckdb::ScalarFunction MakeRoleMemberBigintFunction();
 duckdb::ScalarFunction MakeDroppedColumnTextFunction();
 duckdb::ScalarFunction MakeDroppedColumnBigintFunction();
-
-}
 
 }

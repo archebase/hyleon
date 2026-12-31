@@ -1,4 +1,4 @@
-#include "hyleon/pgwire/catalog_internal.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 
 #include <duckdb/common/constants.hpp>
 #include <duckdb/common/enums/statement_type.hpp>
@@ -24,7 +24,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 
-namespace hyleon::pgwire::detail {
+namespace hyleon::pgwire {
 
 constexpr const char* kTableRegistryJoin =
     "(SELECT catalog_name AS join_catalog, schema_name AS join_schema, "

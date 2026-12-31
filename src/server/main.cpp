@@ -50,7 +50,7 @@ void ReportStartupFailure(std::string_view stage) {
       ::hyleon::common::DescribeCaughtException("the operation gave no reason").message);
 }
 
-int StartServer(::hyleon::pgwire::Server& server) {
+int StartServer(::hyleon::pgwire::PgWireServer& server) {
   std::string listen_error;
   if (!server.Start(listen_error)) {
     ::hyleon::pgwire::LogServerDiagnostic(listen_error);
@@ -67,7 +67,7 @@ int StartServer(::hyleon::pgwire::Server& server) {
 }
 
 void PrintListeningSummary(const ::hyleon::server::ServerConfig& config,
-                           const ::hyleon::pgwire::Server& server,
+                           const ::hyleon::pgwire::PgWireServer& server,
                            const ::hyleon::server::EngineRuntime& runtime) {
   std::cout << "hyleon-server: role=coordinator listening on " << config.wire.host << ":"
             << server.BoundPort()
@@ -95,7 +95,7 @@ void PrintListeningSummary(const ::hyleon::server::ServerConfig& config,
   std::cout << '\n' << std::flush;
 }
 
-int ServeUntilStopped(::hyleon::pgwire::Server& server) {
+int ServeUntilStopped(::hyleon::pgwire::PgWireServer& server) {
   if (StopRequested() == 0) {
     server.Serve();
   }
@@ -122,7 +122,7 @@ int RunCoordinator(::hyleon::server::ServerConfig& config) {
     return 1;
   }
 
-  ::hyleon::pgwire::Server server(runtime.database, config.wire);
+  ::hyleon::pgwire::PgWireServer server(runtime.database, config.wire);
   if (StartServer(server) != 0) {
     return 1;
   }

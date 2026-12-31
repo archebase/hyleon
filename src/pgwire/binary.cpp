@@ -26,9 +26,6 @@
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
 namespace {
 
 template <class T>

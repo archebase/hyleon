@@ -5,11 +5,11 @@
 
 #include "duckdb/common/exception.hpp"
 #include "hyleon/media/frame_rate.hpp"
-using namespace hyleon::media;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::InvalidInputException;
 
+using hyleon::media::TimeSpan;
 enum class McapSpanCount : uint64_t {};
 enum class McapSpanStart : uint64_t {};
 enum class McapSpanEnd : uint64_t {};

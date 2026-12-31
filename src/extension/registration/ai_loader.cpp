@@ -2,11 +2,11 @@
 #include <utility>
 #include "duckdb.hpp"
 #include "hyleon/sql/functions/ai_image_arguments.hpp"
-#include "hyleon/sql/functions/ai_internal.hpp"
 #include "hyleon/sql/functions/ai_options.hpp"
 #include "hyleon/sql/functions/ai_provider_config_cache.hpp"
 #include "hyleon/sql/optimizer/ai_optimizer_extension.hpp"
 #include "hyleon/types/hyleon_types.hpp"
+#include "sql/functions/ai/ai_internal.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -14,7 +14,7 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "hyleon/extension/scalar_function_factory.hpp"
 #include "hyleon/sql/functions/ai_provider_secrets.hpp"
-#include "hyleon/storage/sql/secrets.hpp"
+#include "hyleon/storage/location/secrets.hpp"
 
 using namespace hyleon::storage;
 using namespace ::duckdb;

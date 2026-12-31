@@ -5,11 +5,12 @@
 
 #include "duckdb/common/types/value.hpp"
 #include "hyleon/common/failure/exception_classify.hpp"
-using namespace ::hyleon::common;
 
 namespace hyleon::storage {
-using namespace ::duckdb;
+using duckdb::FatalException;
 
+using duckdb::LogicalType;
+using duckdb::Value;
 inline bool LanceProbeRethrows(const std::exception& error) {
   return HyleonIsFatalException(error, ::hyleon::common::FailureGranularity::Row);
 }

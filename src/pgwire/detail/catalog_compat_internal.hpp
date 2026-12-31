@@ -11,7 +11,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/function/scalar_function.hpp"
 
-namespace hyleon::pgwire::detail {
+namespace hyleon::pgwire {
 
 struct PgTypeAttributes {
   uint32_t oid;

@@ -12,8 +12,15 @@ class LogicalProjection;
 }
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::Expression;
+using duckdb::LogicalAggregate;
+using duckdb::LogicalGet;
+using duckdb::LogicalOrder;
+using duckdb::LogicalProjection;
+using duckdb::unique_ptr;
+using duckdb::vector;
+using std::string;
 struct LanceScanBindData;
 
 struct LanceExecIRFilterInput {

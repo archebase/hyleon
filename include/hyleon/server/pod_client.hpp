@@ -31,31 +31,32 @@ struct WorkerPodInfo {
   std::string phase;
 };
 
-class PodClient {
+class ServerlessPodClient {
 public:
-  PodClient() = default;
-  virtual ~PodClient() = default;
-  PodClient(const PodClient&) = delete;
-  PodClient& operator=(const PodClient&) = delete;
-  PodClient(PodClient&&) = delete;
-  PodClient& operator=(PodClient&&) = delete;
+  ServerlessPodClient() = default;
+  virtual ~ServerlessPodClient() = default;
+  ServerlessPodClient(const ServerlessPodClient&) = delete;
+  ServerlessPodClient& operator=(const ServerlessPodClient&) = delete;
+  ServerlessPodClient(ServerlessPodClient&&) = delete;
+  ServerlessPodClient& operator=(ServerlessPodClient&&) = delete;
   virtual std::vector<WorkerPodInfo> ListWorkerPods() = 0;
   virtual void CreateWorkerPod(const std::string& pod_name,
-                               const WorkerPodTemplate& pod_template) = 0;
+                               const ServerlessWorkerPodTemplate& pod_template) = 0;
   virtual void DeleteWorkerPod(const std::string& pod_name) = 0;
 };
 
-class KubernetesPodClient final : public PodClient {
+class ServerlessKubernetesPodClient final : public ServerlessPodClient {
 public:
-  explicit KubernetesPodClient(const CoordinatorConfig& config);
-  ~KubernetesPodClient() override;
-  KubernetesPodClient(const KubernetesPodClient&) = delete;
-  KubernetesPodClient& operator=(const KubernetesPodClient&) = delete;
-  KubernetesPodClient(KubernetesPodClient&&) = delete;
-  KubernetesPodClient& operator=(KubernetesPodClient&&) = delete;
+  explicit ServerlessKubernetesPodClient(const CoordinatorConfig& config);
+  ~ServerlessKubernetesPodClient() override;
+  ServerlessKubernetesPodClient(const ServerlessKubernetesPodClient&) = delete;
+  ServerlessKubernetesPodClient& operator=(const ServerlessKubernetesPodClient&) = delete;
+  ServerlessKubernetesPodClient(ServerlessKubernetesPodClient&&) = delete;
+  ServerlessKubernetesPodClient& operator=(ServerlessKubernetesPodClient&&) = delete;
 
   std::vector<WorkerPodInfo> ListWorkerPods() override;
-  void CreateWorkerPod(const std::string& pod_name, const WorkerPodTemplate& pod_template) override;
+  void CreateWorkerPod(const std::string& pod_name,
+                       const ServerlessWorkerPodTemplate& pod_template) override;
   void DeleteWorkerPod(const std::string& pod_name) override;
 
 private:
@@ -64,6 +65,6 @@ private:
   void* curl_ = nullptr;
 };
 
-std::unique_ptr<PodClient> MakeKubernetesPodClient(const CoordinatorConfig& config);
+std::unique_ptr<ServerlessPodClient> MakeKubernetesPodClient(const CoordinatorConfig& config);
 
 }

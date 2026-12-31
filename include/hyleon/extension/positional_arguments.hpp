@@ -6,8 +6,17 @@
 #include <string>
 
 namespace hyleon::extension {
-using namespace ::duckdb;
+using duckdb::InvalidInputException;
 
+using duckdb::BigIntValue;
+using duckdb::BooleanValue;
+using duckdb::DoubleValue;
+using duckdb::idx_t;
+using duckdb::IntegerValue;
+using duckdb::LogicalType;
+using duckdb::StringValue;
+using duckdb::TableFunctionBindInput;
+using duckdb::Value;
 inline const Value& Argument(const TableFunctionBindInput& input, idx_t index,
                              const char* function_name) {
   if (index >= input.inputs.size()) {

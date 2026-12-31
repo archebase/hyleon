@@ -3,8 +3,9 @@
 #include "duckdb/common/common.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::vector;
+using std::string;
 struct DecodedVideoFrame {
   int64_t frame_index = 0;
   string data;

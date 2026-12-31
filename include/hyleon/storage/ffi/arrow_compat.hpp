@@ -15,8 +15,16 @@ struct LogicalType;
 }
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::ArrowArrayWrapper;
+using duckdb::ArrowTableSchema;
+using duckdb::ClientContext;
+using duckdb::DataChunk;
+using duckdb::Identifier;
+using duckdb::LogicalType;
+using duckdb::shared_ptr;
+using duckdb::vector;
+using std::string;
 std::vector<std::string> LanceCoerceArrowBatchColumns(ArrowArrayWrapper& chunk,
                                                       ArrowSchema& schema);
 

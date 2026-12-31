@@ -1,6 +1,6 @@
 #include "hyleon/auth/auth_functions.hpp"
+#include "common/detail/internal_catalog.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
-#include "hyleon/common/detail/internal_catalog.hpp"
 
 #include "hyleon/auth/access_control.hpp"
 

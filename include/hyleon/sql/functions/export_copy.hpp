@@ -19,11 +19,21 @@ class Connection;
 class FileSystem;
 class QueryResult;
 }
-using namespace hyleon::extension;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::Appender;
+using duckdb::ClientContext;
+using duckdb::Connection;
+using duckdb::CopyInfo;
+using duckdb::CopyOptionsInput;
+using duckdb::DataChunk;
+using duckdb::FileSystem;
+using duckdb::Identifier;
+using duckdb::LogicalType;
+using duckdb::unique_ptr;
+using duckdb::Value;
+using duckdb::vector;
 class ExportRowOrder {
 public:
   static constexpr const char* kOptionName = "order_column";

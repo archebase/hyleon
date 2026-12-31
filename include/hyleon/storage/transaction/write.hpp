@@ -3,11 +3,13 @@
 #include "duckdb/function/function.hpp"
 
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
-using namespace hyleon::storage;
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using duckdb::FunctionData;
+using duckdb::vector;
+using std::string;
 void LanceWritePruneReplacedVersions(FunctionData& bind_data);
 
 void LanceWriteUnregisterReplacedTable(FunctionData& bind_data, RegistrationPath path);

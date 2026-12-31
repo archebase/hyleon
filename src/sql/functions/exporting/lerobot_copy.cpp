@@ -3,7 +3,7 @@
 #include "hyleon/sql/functions/export_query.hpp"
 
 #include "hyleon/common/json/json_support.hpp"
-#include "hyleon/storage/storage_path.hpp"
+#include "hyleon/storage/io/storage_path.hpp"
 
 #include <algorithm>
 #include <array>

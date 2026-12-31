@@ -30,8 +30,6 @@ using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
-namespace detail {
-
 bool CurrentTempDirectory(duckdb::Connection& connection, std::string& directory,
                           CopyError& error) {
   if (connection.context == nullptr) {
@@ -132,8 +130,6 @@ bool ReadTextRecord(std::istream& in, bool& done, std::string& record, bool& com
   return true;
 }
 
-}
-
 namespace {
 
 using Record = std::vector<std::optional<std::string>>;
@@ -158,7 +154,7 @@ public:
       }
     }
     if (message.empty()) {
-      detail::FailRead(message);
+      FailRead(message);
     }
     RejectCopy(error, hyleon::common::kBadCopyFileFormat, std::move(message));
     return Status::Error;
@@ -167,7 +163,7 @@ public:
 private:
   bool ReadRecord(std::string& record, bool& complete, std::string& message) {
     if (!csv_) {
-      return detail::ReadTextRecord(*in_, done_, record, complete, message);
+      return ReadTextRecord(*in_, done_, record, complete, message);
     }
     record.clear();
     complete = false;
@@ -179,13 +175,13 @@ private:
     bool saw_anything = false;
     for (;;) {
       if (record.size() > kCopyMaxDataSize) {
-        return detail::CopyDataTooLarge(message, "record");
+        return CopyDataTooLarge(message, "record");
       }
       const int next = in_->get();
       if (next == EOF) {
         done_ = true;
         if (in_->bad()) {
-          return detail::FailRead(message);
+          return FailRead(message);
         }
         if (!saw_anything) {
           return true;
@@ -229,7 +225,7 @@ private:
       record.pop_back();
     }
     if (record.size() > kCopyMaxDataSize) {
-      return detail::CopyDataTooLarge(message, "record");
+      return CopyDataTooLarge(message, "record");
     }
     if (record == "\\.") {
       done_ = true;

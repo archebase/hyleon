@@ -4,7 +4,6 @@
 #include <ctime>
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
 inline bool CacheEntryExpired(std::time_t now, std::time_t used, std::time_t max_age_seconds) {
   if (max_age_seconds < 0) {

@@ -1203,8 +1203,8 @@ bool WaitsClosedWithin(int fd, int milliseconds) {
 
 void RunSlowStartupIsDroppedByConnectTimeout() {
   duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
-  ::hyleon::pgwire::Server server(database,
-                                  ConnectTimeoutConfig(::hyleon::pgwire::AuthMethod::Trust));
+  ::hyleon::pgwire::PgWireServer server(database,
+                                        ConnectTimeoutConfig(::hyleon::pgwire::AuthMethod::Trust));
   std::string error;
   REQUIRE(server.Start(error));
   std::thread serving([&server]() { server.Serve(); });
@@ -1237,7 +1237,7 @@ void RunSlowPayloadIsDroppedByIdleTimeout() {
   };
   config.idle_timeout_ms = 200;
   config.shutdown_timeout_ms = 2000;
-  ::hyleon::pgwire::Server server(database, config);
+  ::hyleon::pgwire::PgWireServer server(database, config);
   std::string error;
   REQUIRE(server.Start(error));
   std::thread serving([&server]() { server.Serve(); });
@@ -1281,8 +1281,8 @@ void RunSlowRefusedStartupIsDroppedByConnectTimeout() {
 
 void RunSlowAuthenticationIsDroppedByConnectTimeout() {
   duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
-  ::hyleon::pgwire::Server server(database,
-                                  ConnectTimeoutConfig(::hyleon::pgwire::AuthMethod::SCRAM));
+  ::hyleon::pgwire::PgWireServer server(database,
+                                        ConnectTimeoutConfig(::hyleon::pgwire::AuthMethod::SCRAM));
   std::string error;
   REQUIRE(server.Start(error));
   std::thread serving([&server]() { server.Serve(); });
@@ -1365,7 +1365,7 @@ TEST_CASE("server sessions log authentication events", "[pgwire_server]") {
   {
     StderrCapture capture;
     duckdb::shared_ptr<duckdb::DuckDB> const database = MemoryDatabase();
-    ::hyleon::pgwire::Server server(
+    ::hyleon::pgwire::PgWireServer server(
         database,
         AuthConfig(::hyleon::pgwire::AuthMethod::Trust,
                    [](std::string_view user) -> std::optional<::hyleon::pgwire::LoginRole> {

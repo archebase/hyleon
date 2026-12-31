@@ -3,8 +3,12 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::OptimizerExtension;
 
+using duckdb::DatabaseInstance;
+using duckdb::LogicalOperator;
+using duckdb::OptimizerExtensionInput;
+using duckdb::unique_ptr;
 void RegisterAIOptimizer(DatabaseInstance& instance);
 
 class AIOptimizerExtension : public OptimizerExtension {

@@ -25,8 +25,6 @@
 
 namespace hyleon::pgwire {
 
-namespace detail {
-
 inline constexpr size_t kMaxStartupPacket = 10000;
 inline constexpr size_t kMaxStartupNegotiationRounds = 2;
 inline constexpr size_t kMaxStartupOptionName = 63;
@@ -201,9 +199,7 @@ private:
   int write_timeout_ms_ = 0;
 };
 
-}
-
-struct Server::SharedState {
+struct PgWireServer::SharedState {
   enum class StartupOutcome : uint8_t { Started, Cancel, Failed };
   enum class AuthFailure : uint8_t { Role, Credentials, Protocol };
   struct CancelKey {

@@ -12,11 +12,24 @@
 #include "duckdb/function/copy_function.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
-using namespace ::hyleon::common;
 
 namespace hyleon::extension {
-using namespace ::duckdb;
+using duckdb::InternalException;
+using duckdb::InvalidInputException;
 
+using duckdb::BigIntValue;
+using duckdb::BooleanValue;
+using duckdb::CopyInfo;
+using duckdb::CopyOption;
+using duckdb::CopyOptionMode;
+using duckdb::CopyOptionsInput;
+using duckdb::DConstants;
+using duckdb::DoubleValue;
+using duckdb::Identifier;
+using duckdb::idx_t;
+using duckdb::LogicalType;
+using duckdb::StringValue;
+using duckdb::vector;
 inline std::string StringOption(const CopyInfo& info, const std::string& name,
                                 const std::string& fallback) {
   const auto found = info.options.find(Identifier(name));

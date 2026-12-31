@@ -6,10 +6,10 @@
 #include <utility>
 
 #include "hyleon/common/failure/exception_classify.hpp"
-using namespace ::hyleon::common;
 
 namespace hyleon::storage {
-using namespace ::duckdb;
+using duckdb::FatalException;
+using hyleon::common::HyleonRethrowFatalAsFatal;
 
 template <class BODY>
 void HyleonRunAndRethrowFatalAsFatal(BODY&& body) {

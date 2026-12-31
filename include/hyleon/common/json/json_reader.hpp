@@ -13,7 +13,9 @@
 #include "yyjson.hpp"
 
 namespace hyleon::common {
-using namespace ::duckdb;
+using duckdb::InternalException;
+using duckdb::StringUtil;
+using std::string;
 
 [[nodiscard]] inline string FormatJSONError(const duckdb_yyjson::yyjson_read_err& error) {
   const string cause =

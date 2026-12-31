@@ -1,4 +1,4 @@
-#include "hyleon/common/detail/internal_names.hpp"
+#include "common/detail/internal_names.hpp"
 #include "hyleon/pgwire/pg_compat.hpp"
 
 #include <algorithm>
@@ -27,9 +27,6 @@
 #include "hyleon/pgwire/sql_tokens.hpp"
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
 namespace {
 
 void StageDomainChange(const RewriteScope& scope, std::string_view name, std::string_view base,

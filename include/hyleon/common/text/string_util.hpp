@@ -9,10 +9,8 @@
 #include "hyleon/common/text/whitespace.hpp"
 
 namespace hyleon::common {
-using namespace ::duckdb;
 
-using ::hyleon::common::TrimSpaceCopy;
-
+using std::string;
 inline constexpr size_t kTextPreviewBytes = 240;
 
 inline constexpr size_t kLanceSnapshotVersionWidth = 12;

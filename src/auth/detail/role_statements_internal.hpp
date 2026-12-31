@@ -10,6 +10,13 @@
 
 namespace hyleon::auth {
 
+TableFunction HyleonCreateRoleTableFunction();
+TableFunction HyleonAlterRoleTableFunction();
+TableFunction HyleonDropRoleTableFunction();
+TableFunction HyleonRenameRoleTableFunction();
+std::string ObjectTypeName(HyleonRoleObjectKind kind);
+std::string ObjectDescription(const HyleonRoleParseData& data);
+std::string JoinPrivileges(const std::vector<std::string>& privileges);
 TableFunction HyleonGrantRoleTableFunction();
 TableFunction HyleonRevokeRoleTableFunction();
 TableFunction HyleonGrantPrivilegeTableFunction();

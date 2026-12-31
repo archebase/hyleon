@@ -7,7 +7,7 @@
 #include "hyleon/common/text/identifier_char.hpp"
 #include "hyleon/common/text/utf8.hpp"
 #include "hyleon/sql/functions/export_vectors.hpp"
-#include "hyleon/storage/storage_path.hpp"
+#include "hyleon/storage/io/storage_path.hpp"
 
 #include <algorithm>
 #include <cmath>

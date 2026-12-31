@@ -15,10 +15,12 @@
 #include "duckdb/parser/parser.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/whitespace.hpp"
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
+using hyleon::common::EqualFold;
+using hyleon::common::FoldAscii;
+using hyleon::common::TrimmedEnd;
 enum class SqlBrackets : unsigned char { Parentheses, ParenthesesAndSquares };
 
 struct SqlRewriteFailure {

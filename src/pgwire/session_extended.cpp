@@ -110,7 +110,7 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
       portals_.erase(std::string());
     }
     AppendParseComplete(out_);
-    detail::SendReply(out_, sink);
+    SendReply(out_, sink);
     return;
   }
   if (copy_outcome == CopyParseOutcome::Accepted) {
@@ -142,7 +142,7 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
     portals_.erase(std::string());
   }
   AppendParseComplete(out_);
-  detail::SendReply(out_, sink);
+  SendReply(out_, sink);
 }
 
 bool Session::ValidateBind(const Statement& statement, const BindMessage& message,
@@ -229,7 +229,7 @@ void Session::Bind(const BindMessage& message, MessageSink& sink) {
   portal.result_formats = message.result_formats;
   portals_[message.portal] = std::make_shared<Portal>(std::move(portal));
   AppendBindComplete(out_);
-  detail::SendReply(out_, sink);
+  SendReply(out_, sink);
 }
 
 void Session::Describe(const DescribeMessage& message, MessageSink& sink) {
@@ -268,7 +268,7 @@ void Session::Describe(const DescribeMessage& message, MessageSink& sink) {
   } else {
     AppendNoData(out_);
   }
-  detail::SendReply(out_, sink);
+  SendReply(out_, sink);
 }
 
 void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
@@ -386,7 +386,7 @@ void Session::CloseObject(const CloseMessage& message, MessageSink& sink) {
     portals_.erase(message.name);
   }
   AppendCloseComplete(out_);
-  detail::SendReply(out_, sink);
+  SendReply(out_, sink);
 }
 
 bool Session::StartPortal(Portal& portal, Statement& statement,

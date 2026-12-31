@@ -10,7 +10,7 @@
 #include "../detail/binary_numeric.hpp"
 #include "hyleon/common/text/hex.hpp"
 
-namespace hyleon::pgwire::detail {
+namespace hyleon::pgwire {
 
 using namespace ::hyleon::common;
 

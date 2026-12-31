@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <utility>
 
-#include "hyleon/sql/functions/ai_internal.hpp"
 #include "hyleon/sql/operators/logical_ai_filter.hpp"
 #include "hyleon/sql/operators/logical_ai_projection.hpp"
+#include "sql/functions/ai/ai_internal.hpp"
 
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer.hpp"

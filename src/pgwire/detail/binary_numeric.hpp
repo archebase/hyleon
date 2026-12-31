@@ -6,7 +6,7 @@
 
 #include "hyleon/pgwire/binary.hpp"
 
-namespace hyleon::pgwire::detail {
+namespace hyleon::pgwire {
 
 inline constexpr int kMaxNumericIntegerDigits = 1000;
 inline constexpr int kMaxNumericScale = 1000;

@@ -31,7 +31,7 @@
 #include "hyleon/extension/copy_options.hpp"
 #include "hyleon/sql/functions/export_query.hpp"
 #include "hyleon/sql/functions/export_vectors.hpp"
-#include "hyleon/storage/io_transfer.hpp"
+#include "hyleon/storage/io/io_transfer.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::storage;

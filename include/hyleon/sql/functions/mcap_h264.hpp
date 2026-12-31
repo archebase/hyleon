@@ -6,7 +6,6 @@
 #include <string_view>
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
 struct McapH264Scan {
   bool has_idr = false;

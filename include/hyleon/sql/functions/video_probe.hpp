@@ -9,8 +9,10 @@ class FileSystem;
 }
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using duckdb::ExtensionLoader;
+using duckdb::FileSystem;
 struct VideoProbeStream {
   int32_t stream_index = 0;
   std::string codec;

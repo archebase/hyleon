@@ -13,8 +13,9 @@
 #include "duckdb/common/string.hpp"
 
 namespace hyleon::common {
-using namespace ::duckdb;
 
+using duckdb::InternalException;
+using std::string;
 inline string JsonEscape(const string& value) {
   string result;
   result.reserve(value.size() + 8);

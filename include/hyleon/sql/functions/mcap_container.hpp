@@ -7,13 +7,10 @@
 #include <string_view>
 #include <vector>
 
-namespace hyleon::storage {
-using namespace ::duckdb;
-struct LanceObjectLocation;
-}
-using ::hyleon::storage::LanceObjectLocation;
+#include "hyleon/storage/lance_storage.hpp"
 
 namespace hyleon::sql {
+using hyleon::storage::LanceObjectLocation;
 
 struct McapRecord {
   enum class Kind : uint8_t { Header, Statistics, Schema, Channel, Message };

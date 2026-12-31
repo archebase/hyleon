@@ -8,10 +8,8 @@
 #include <vector>
 
 #include "hyleon/media/camera_geometry.hpp"
-using namespace hyleon::media;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
 struct RectifyResult {
   std::array<double, 9> R1;

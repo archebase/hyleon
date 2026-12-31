@@ -13,15 +13,15 @@
 
 namespace hyleon::server {
 
-class Coordinator {
+class ServerlessCoordinator {
 public:
-  Coordinator(CoordinatorConfig config, TaskStore& store, PodClient& pod_client,
-              WorkerPodTemplate pod_template);
-  ~Coordinator();
-  Coordinator(const Coordinator&) = delete;
-  Coordinator& operator=(const Coordinator&) = delete;
-  Coordinator(Coordinator&&) = delete;
-  Coordinator& operator=(Coordinator&&) = delete;
+  ServerlessCoordinator(CoordinatorConfig config, ServerlessTaskStore& store,
+                        ServerlessPodClient& pod_client, ServerlessWorkerPodTemplate pod_template);
+  ~ServerlessCoordinator();
+  ServerlessCoordinator(const ServerlessCoordinator&) = delete;
+  ServerlessCoordinator& operator=(const ServerlessCoordinator&) = delete;
+  ServerlessCoordinator(ServerlessCoordinator&&) = delete;
+  ServerlessCoordinator& operator=(ServerlessCoordinator&&) = delete;
 
   void Start();
   void Stop();
@@ -31,9 +31,9 @@ private:
   void Reconcile();
 
   CoordinatorConfig config_;
-  TaskStore& store_;
-  PodClient& pod_client_;
-  WorkerPodTemplate pod_template_;
+  ServerlessTaskStore& store_;
+  ServerlessPodClient& pod_client_;
+  ServerlessWorkerPodTemplate pod_template_;
   std::atomic<bool> stopped_{false};
   std::thread reconcile_thread_;
 };

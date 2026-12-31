@@ -85,8 +85,6 @@ using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
-namespace detail {
-
 void SendReply(Buffer& reply, MessageSink& sink) {
   if (reply.Size() == 0) {
     return;
@@ -102,8 +100,6 @@ void SendReply(Buffer& reply, MessageSink& sink) {
   } catch (const std::exception& error) {
     throw ConnectionLost(DescribeFailure(error, "the client stopped accepting bytes").message);
   }
-}
-
 }
 
 namespace {
@@ -267,7 +263,7 @@ void Session::Flush(MessageSink& sink) {
 }
 
 void Session::FlushPending(MessageSink& sink) {
-  detail::SendReply(out_, sink);
+  SendReply(out_, sink);
 }
 
 void Session::Sync(MessageSink& sink) {
@@ -440,7 +436,7 @@ void Session::ReportFatal(std::string_view message, duckdb::ExceptionType type, 
 
 void Session::ReportFatal(std::string_view sqlstate, std::string_view message, MessageSink& sink) {
   AppendErrorResponse(out_, {kSeverityFatal, sqlstate, message});
-  detail::SendReply(out_, sink);
+  SendReply(out_, sink);
 }
 
 void Session::ReportFatal(const FailureReport& report, MessageSink& sink) {
@@ -449,7 +445,7 @@ void Session::ReportFatal(const FailureReport& report, MessageSink& sink) {
 
 void Session::ReportError(std::string_view sqlstate, std::string_view message, MessageSink& sink) {
   AppendErrorResponse(out_, {kSeverityError, sqlstate, message});
-  detail::SendReply(out_, sink);
+  SendReply(out_, sink);
   if (state_ == TransactionState::InTransaction) {
     state_ = TransactionState::Failed;
   }

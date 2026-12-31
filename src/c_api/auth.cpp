@@ -1,4 +1,4 @@
-#include "hyleon/common/detail/internal_names.hpp"
+#include "common/detail/internal_names.hpp"
 #include "hyleon/hyleon.h"
 
 #include <memory>

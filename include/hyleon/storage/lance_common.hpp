@@ -15,20 +15,46 @@
 
 #include "hyleon/extension/session_option.hpp"
 #include "hyleon/sql/operators/filter_ir.hpp"
+#include "hyleon/storage/cache/cache_config.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/sql/cache_config.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
+using duckdb::AlterInfo;
+using duckdb::ArrowArrayWrapper;
+using duckdb::ArrowScanGlobalState;
+using duckdb::ArrowScanLocalState;
+using duckdb::ArrowTableFunction;
+using duckdb::ArrowTableSchema;
+using duckdb::CatalogEntry;
+using duckdb::ClientContext;
+using duckdb::ClientProperties;
+using duckdb::ColumnList;
+using duckdb::Constraint;
+using duckdb::DataChunk;
+using duckdb::ExecutionContext;
+using duckdb::FunctionSignature;
+using duckdb::Identifier;
+using duckdb::LogicalType;
+using duckdb::LogicalTypeId;
+using duckdb::MinValue;
+using duckdb::NumericCast;
+using duckdb::QualifiedName;
+using duckdb::SelectionVector;
+using duckdb::TableFilter;
+using duckdb::TableFilterSet;
+using duckdb::TableFunctionInitInput;
+using duckdb::unique_ptr;
+using duckdb::Value;
+using duckdb::vector;
+using duckdb::Vector;
+using hyleon::sql::LanceFilterIRBuildResult;
+using std::pair;
+using std::string;
+using std::unordered_map;
 class LanceTableEntry;
 struct LanceNamespaceTableConfig;
 }
 namespace hyleon::storage {
-
-using ::hyleon::storage::LanceNamespaceTableConfig;
-using ::hyleon::storage::LanceTableEntry;
-using namespace hyleon::storage;
-using namespace hyleon::sql;
 
 struct LanceError {
   int32_t code = 0;

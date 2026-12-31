@@ -4,11 +4,17 @@
 
 #include "duckdb.hpp"
 #include "hyleon/extension/session_option.hpp"
-using namespace hyleon::extension;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::idx_t;
+using duckdb::Value;
 
+using duckdb::ClientContext;
+using duckdb::DatabaseInstance;
+using duckdb::LogicalType;
+using duckdb::LogicalTypeId;
+using duckdb::set_option_callback_t;
+using std::string;
 static constexpr const char* kAiOptionSecret = "ai_secret";
 static constexpr const char* kAiOptionModel = "ai_model";
 static constexpr const char* kAiOptionMaxImagesPerCall = "ai_max_images_per_call";

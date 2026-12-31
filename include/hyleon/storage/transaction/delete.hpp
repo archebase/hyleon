@@ -7,8 +7,11 @@ class PhysicalOperator;
 }
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using duckdb::LogicalDelete;
+using duckdb::PhysicalOperator;
+using duckdb::PhysicalPlanGenerator;
 PhysicalOperator& PlanLanceDelete(ClientContext& context, PhysicalPlanGenerator& planner,
                                   LogicalDelete& op, PhysicalOperator* prebuilt_child = nullptr);
 

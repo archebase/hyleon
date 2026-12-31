@@ -1,6 +1,6 @@
 #include "catch.hpp"
 
-#include "hyleon/storage/sql/location_relative.hpp"
+#include "hyleon/storage/location/location_relative.hpp"
 
 #include <string>
 using namespace hyleon::storage;

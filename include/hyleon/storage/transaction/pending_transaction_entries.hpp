@@ -9,8 +9,12 @@
 #include "duckdb/common/common.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::transaction_t;
+using duckdb::vector;
+using std::lock_guard;
+using std::mutex;
+using std::unordered_map;
 template <class ENTRY>
 class PendingTransactionEntries {
 public:

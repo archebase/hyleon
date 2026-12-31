@@ -494,20 +494,6 @@ void DropFunctionExec(ClientContext& context, TableFunctionInput& input, DataChu
   output.CheckCardinality(1);
 }
 
-TableFunction HyleonCreateFunctionTableFunction() {
-  vector<LogicalType> arguments(7, LogicalType::VARCHAR);
-  arguments[5] = LogicalType::BOOLEAN;
-  arguments[6] = LogicalType::BOOLEAN;
-  return {Identifier("__hyleon_create_function"), arguments, CreateFunctionExec, CreateFunctionBind,
-          RunOnceInit};
-}
-
-TableFunction HyleonDropFunctionTableFunction() {
-  vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::BOOLEAN};
-  return {Identifier("__hyleon_drop_function"), arguments, DropFunctionExec, DropFunctionBind,
-          RunOnceInit};
-}
-
 struct ListFunctionsBindData : public TableFunctionData {};
 
 struct ListFunctionsState : public GlobalTableFunctionState {
@@ -597,72 +583,20 @@ TableFunction HyleonFunctionsTableFunction() {
           ListFunctionsInit};
 }
 
-ParserExtensionPlanResult HyleonFunctionPlan([[maybe_unused]] ParserExtensionInfo* info,
-                                             [[maybe_unused]] ClientContext& context,
-                                             unique_ptr<ParserExtensionParseData> parse_data_p) {
-  auto* parse_data = dynamic_cast<HyleonFunctionParseData*>(parse_data_p.get());
-  if (parse_data == nullptr) {
-    throw InternalException("HyleonFunctionPlan received unexpected parse data");
-  }
-  ParserExtensionPlanResult result;
-  if (parse_data->drop) {
-    result.function = HyleonDropFunctionTableFunction();
-    result.parameters = {Value(parse_data->name), Value::BOOLEAN(parse_data->if_exists)};
-    return result;
-  }
-  if (!parse_data->catalog.empty() || !parse_data->schema.empty()) {
-    throw BinderException(
-        "a function is declared for the whole instance, so it has no catalog or schema: name it as "
-        "%s",
-        parse_data->name);
-  }
-  if (parse_data->symbol != parse_data->name) {
-    throw BinderException(
-        "the function has to be named the way the library registers it: %s registers %s, so "
-        "declare "
-        "%s",
-        parse_data->library, parse_data->symbol, parse_data->symbol);
-  }
-  result.function = HyleonCreateFunctionTableFunction();
-  result.parameters = {Value(parse_data->name),
-                       Value(parse_data->argument_types),
-                       Value(parse_data->return_type),
-                       Value(parse_data->library),
-                       Value(parse_data->symbol),
-                       Value::BOOLEAN(parse_data->or_replace),
-                       Value::BOOLEAN(parse_data->if_not_exists)};
-  return result;
 }
 
+TableFunction HyleonCreateFunctionTableFunction() {
+  vector<LogicalType> arguments(7, LogicalType::VARCHAR);
+  arguments[5] = LogicalType::BOOLEAN;
+  arguments[6] = LogicalType::BOOLEAN;
+  return {Identifier("__hyleon_create_function"), arguments, CreateFunctionExec, CreateFunctionBind,
+          RunOnceInit};
 }
 
-unique_ptr<ParserExtensionParseData> HyleonFunctionParseData::Copy() const {
-  auto copy = make_uniq<HyleonFunctionParseData>();
-  copy->drop = drop;
-  copy->or_replace = or_replace;
-  copy->if_not_exists = if_not_exists;
-  copy->if_exists = if_exists;
-  copy->catalog = catalog;
-  copy->schema = schema;
-  copy->name = name;
-  copy->argument_types = argument_types;
-  copy->return_type = return_type;
-  copy->library = library;
-  copy->symbol = symbol;
-  return copy;
-}
-
-std::string HyleonFunctionParseData::ToString() const {
-  return (drop ? "DROP FUNCTION " : "CREATE FUNCTION ") + name;
-}
-
-ParserExtension HyleonFunctionParserExtension() {
-  return hyleon::sql::StatementParserExtension(HyleonFunctionPlan);
-}
-
-void InitializeHyleonFunctionPlan() {
-  hyleon::sql::InstallStatementParserExtension(
-      hyleon::sql::StatementParserExtension(HyleonFunctionPlan), HyleonFunctionPlan);
+TableFunction HyleonDropFunctionTableFunction() {
+  vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::BOOLEAN};
+  return {Identifier("__hyleon_drop_function"), arguments, DropFunctionExec, DropFunctionBind,
+          RunOnceInit};
 }
 
 void RegisterHyleonFunctionStatements(ExtensionLoader& loader) {

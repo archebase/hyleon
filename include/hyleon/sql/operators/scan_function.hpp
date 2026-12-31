@@ -4,8 +4,9 @@
 #include "duckdb/function/table_function.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using duckdb::TableFunction;
 struct LanceScanBindData;
 
 // Builds the table function exposed by LanceTableEntry::GetScanFunction.

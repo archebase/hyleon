@@ -3,7 +3,12 @@
 #include "hyleon/media/ffmpeg_guard.hpp"
 
 namespace hyleon::media {
-using namespace ::duckdb;
+using duckdb::const_char_ptr_cast;
+using duckdb::data_ptr_cast;
+using duckdb::InternalException;
+using duckdb::InvalidInputException;
+using duckdb::OutOfMemoryException;
+using hyleon::types::kMono16Encoding;
 
 template <class T>
 T* AllocOrThrow(T* pointer, const char* what) {

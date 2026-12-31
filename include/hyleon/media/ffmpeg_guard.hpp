@@ -28,11 +28,14 @@ extern "C" {
 #include <new>
 #include <span>
 #include <stdexcept>
-using namespace hyleon::types;
-using namespace ::hyleon::common;
 
 namespace hyleon::media {
-using namespace ::duckdb;
+using duckdb::InvalidInputException;
+using duckdb::IOException;
+using duckdb::OutOfMemoryException;
+using hyleon::common::HyleonDescribeCaughtException;
+using hyleon::common::HyleonIsFatalException;
+using std::string;
 
 constexpr uint64_t kMaxDecodedPixels = 1ULL << 28U;
 

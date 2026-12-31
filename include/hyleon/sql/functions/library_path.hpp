@@ -5,11 +5,12 @@
 
 #include "duckdb.hpp"
 #include "hyleon/extension/session_option.hpp"
-using namespace hyleon::extension;
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using duckdb::LogicalTypeId;
+using duckdb::Value;
 constexpr const char* kHyleonFunctionOptionDynamicLibraryPath = "hyleon_dynamic_library_path";
 constexpr const char* kHyleonFunctionOptionDefaultCatalog = "hyleon_default_catalog";
 

@@ -14,8 +14,13 @@
 #include "duckdb/common/exception.hpp"
 
 namespace hyleon::common {
-using namespace ::duckdb;
 
+using duckdb::const_char_ptr_cast;
+using duckdb::const_data_ptr_t;
+using duckdb::hugeint_t;
+using duckdb::InvalidInputException;
+using duckdb::NumericCast;
+using std::string;
 inline constexpr bool kLittleEndianHost = std::endian::native == std::endian::little;
 
 template <class T>

@@ -16,7 +16,7 @@ WriteResult MetadataWrites<Backend>::CreateTable(Backend& backend, int64_t schem
                               ParamText(snapshot_id), ParamText(now),  ParamNumber(owner_id)};
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    outcome = backend.ExecuteWrite("create table", detail::kInsertTable, params);
+    outcome = backend.ExecuteWrite("create table", kInsertTable, params);
     if (outcome != MetadataWriteOutcome::Duplicate) {
       RecordTableVersion(backend, schema_id, name, backend.NextCommitTsn());
     }
@@ -48,18 +48,16 @@ WriteResult MetadataWrites<Backend>::ReplaceTable(Backend& backend, int64_t sche
       const auto close_tsn = backend.NextCommitTsn();
       CloseTableVersions(backend, schema_id, name, close_tsn);
       CloseIndexVersionsForTableName(backend, schema_id, name, close_tsn);
-      backend.ExecuteWrite("remove replaced table statistics",
-                           detail::kDeleteReplacedTableStatistics,
+      backend.ExecuteWrite("remove replaced table statistics", kDeleteReplacedTableStatistics,
                            {ParamNumber(schema_id), ParamText(name)});
-      backend.ExecuteWrite("remove replaced table indexes", detail::kDeleteReplacedTableIndexes,
+      backend.ExecuteWrite("remove replaced table indexes", kDeleteReplacedTableIndexes,
                            {ParamNumber(schema_id), ParamText(name)});
-      backend.ExecuteWrite("remove replaced table privileges",
-                           detail::kDeleteReplacedTablePrivileges,
+      backend.ExecuteWrite("remove replaced table privileges", kDeleteReplacedTablePrivileges,
                            {ParamNumber(schema_id), ParamText(name)});
-      backend.ExecuteWrite("remove replaced table row", detail::kDeleteReplacedTable,
+      backend.ExecuteWrite("remove replaced table row", kDeleteReplacedTable,
                            {ParamNumber(schema_id), ParamText(name)});
       outcome =
-          backend.ExecuteWrite("create table", detail::kInsertTable,
+          backend.ExecuteWrite("create table", kInsertTable,
                                {ParamNumber(schema_id), ParamText(name), ParamText(location),
                                 ParamText(snapshot_id), ParamText(now), ParamNumber(owner_id)});
       if (outcome == MetadataWriteOutcome::Duplicate) {
@@ -82,9 +80,9 @@ WriteResult MetadataWrites<Backend>::DropTable(Backend& backend, int64_t schema_
   const auto now = NowIso8601();
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    outcome = backend.ExecuteWrite("drop table", detail::kDeleteTable,
+    outcome = backend.ExecuteWrite("drop table", kDeleteTable,
                                    {ParamText(now), ParamNumber(schema_id), ParamText(name)});
-    backend.ExecuteWrite("drop table indexes", detail::kDeleteTableIndexes,
+    backend.ExecuteWrite("drop table indexes", kDeleteTableIndexes,
                          {ParamText(now), ParamNumber(schema_id), ParamText(name)});
     if (outcome == MetadataWriteOutcome::Changed) {
       const auto tsn = backend.NextCommitTsn();
@@ -92,9 +90,8 @@ WriteResult MetadataWrites<Backend>::DropTable(Backend& backend, int64_t schema_
       CloseIndexVersionsForTableName(backend, schema_id, name, tsn);
     }
   });
-  return ClassifyWriteOrAbsent(backend, outcome, "drop table '" + name + "'", detail::kProbeTable,
-                               detail::kProbeTableDropped,
-                               {ParamNumber(schema_id), ParamText(name)});
+  return ClassifyWriteOrAbsent(backend, outcome, "drop table '" + name + "'", kProbeTable,
+                               kProbeTableDropped, {ParamNumber(schema_id), ParamText(name)});
 }
 
 template <class Backend>
@@ -102,10 +99,10 @@ WriteResult MetadataWrites<Backend>::BeginPurgeTable(Backend& backend, int64_t s
                                                      const std::string& name) {
   const auto now = NowIso8601();
   return ClassifyWrite(backend,
-                       backend.ExecuteWrite("begin purge table", detail::kBeginPurgeTable,
+                       backend.ExecuteWrite("begin purge table", kBeginPurgeTable,
                                             {ParamText(now), ParamText(now), ParamNumber(schema_id),
                                              ParamText(name)}),
-                       "begin purging table '" + name + "'", detail::kProbeTableDropped,
+                       "begin purging table '" + name + "'", kProbeTableDropped,
                        {ParamNumber(schema_id), ParamText(name)});
 }
 
@@ -114,16 +111,16 @@ WriteResult MetadataWrites<Backend>::PurgeTable(Backend& backend, int64_t schema
                                                 const std::string& name) {
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    backend.ExecuteWrite("purge table privileges", detail::kPurgeTablePrivileges,
+    backend.ExecuteWrite("purge table privileges", kPurgeTablePrivileges,
                          {ParamNumber(schema_id), ParamText(name)});
-    backend.ExecuteWrite("remove dropped table statistics", detail::kDeleteDroppedTableStatistics,
+    backend.ExecuteWrite("remove dropped table statistics", kDeleteDroppedTableStatistics,
                          {ParamNumber(schema_id), ParamText(name)});
-    backend.ExecuteWrite("remove dropped table indexes", detail::kDeleteDroppedTableIndexes,
+    backend.ExecuteWrite("remove dropped table indexes", kDeleteDroppedTableIndexes,
                          {ParamNumber(schema_id), ParamText(name)});
-    outcome = backend.ExecuteWrite("remove dropped table row", detail::kDeleteDroppedTable,
+    outcome = backend.ExecuteWrite("remove dropped table row", kDeleteDroppedTable,
                                    {ParamNumber(schema_id), ParamText(name)});
   });
-  return ClassifyWrite(backend, outcome, "purge table '" + name + "'", detail::kProbeTableDropped,
+  return ClassifyWrite(backend, outcome, "purge table '" + name + "'", kProbeTableDropped,
                        {ParamNumber(schema_id), ParamText(name)});
 }
 
@@ -139,7 +136,7 @@ TableUpdateResult MetadataWrites<Backend>::RestoreTable(Backend& backend, int64_
   try {
     RunMetadataTransaction(backend, [&]() {
       outcome = backend.ExecuteWrite(
-          "restore table", detail::kRestoreTable,
+          "restore table", kRestoreTable,
           {ParamText(restored), ParamText(now), ParamNumber(schema_id), ParamText(name)});
       if (outcome == MetadataWriteOutcome::Duplicate) {
         throw MetadataRestoreNameClash{};
@@ -147,7 +144,7 @@ TableUpdateResult MetadataWrites<Backend>::RestoreTable(Backend& backend, int64_
       if (outcome != MetadataWriteOutcome::Changed) {
         return;
       }
-      if (backend.ExecuteWrite("restore table indexes", detail::kRestoreTableIndexes,
+      if (backend.ExecuteWrite("restore table indexes", kRestoreTableIndexes,
                                {ParamText(now), ParamNumber(schema_id), ParamText(restored)}) ==
           MetadataWriteOutcome::Duplicate) {
         throw MetadataRestoreNameClash{};
@@ -165,11 +162,10 @@ TableUpdateResult MetadataWrites<Backend>::RestoreTable(Backend& backend, int64_
     case MetadataWriteOutcome::Changed:
       break;
     case MetadataWriteOutcome::Unchanged:
-      if (backend.ReadExists(detail::kProbeTable, {ParamNumber(schema_id), ParamText(name)})) {
+      if (backend.ReadExists(kProbeTable, {ParamNumber(schema_id), ParamText(name)})) {
         return TableUpdateResult::NameTaken;
       }
-      return backend.ReadExists(detail::kProbeTableDropped,
-                                {ParamNumber(schema_id), ParamText(name)})
+      return backend.ReadExists(kProbeTableDropped, {ParamNumber(schema_id), ParamText(name)})
                  ? TableUpdateResult::VersionConflict
                  : TableUpdateResult::NotFound;
   }
@@ -183,16 +179,14 @@ TableUpdateResult MetadataWrites<Backend>::RenameTable(Backend& backend, int64_t
                                                        int64_t expected_version) {
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
-    outcome = backend.ExecuteWrite("rename table", detail::kRenameTable,
+    outcome = backend.ExecuteWrite("rename table", kRenameTable,
                                    {ParamText(new_name), ParamText(NowIso8601()),
                                     ParamNumber(table_id), ParamNumber(expected_version)});
     if (outcome == MetadataWriteOutcome::Changed) {
       const auto tsn = backend.NextCommitTsn();
-      (void)backend.ExecuteWrite("close renamed table version",
-                                 detail::kObjectVersionCloseTableById,
+      (void)backend.ExecuteWrite("close renamed table version", kObjectVersionCloseTableById,
                                  {ParamNumber(tsn), ParamNumber(table_id)});
-      (void)backend.ExecuteWrite("record renamed table version",
-                                 detail::kObjectVersionInsertTableById,
+      (void)backend.ExecuteWrite("record renamed table version", kObjectVersionInsertTableById,
                                  {ParamNumber(tsn), ParamNumber(table_id)});
     }
   });
@@ -207,15 +201,14 @@ TableUpdateResult MetadataWrites<Backend>::MoveTable(Backend& backend, int64_t t
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
     outcome = backend.ExecuteWrite(
-        "move table", detail::kMoveTable,
+        "move table", kMoveTable,
         {ParamNumber(new_schema_id), ParamText(new_location), ParamText(NowIso8601()),
          ParamNumber(table_id), ParamNumber(expected_version)});
     if (outcome == MetadataWriteOutcome::Changed) {
       const auto tsn = backend.NextCommitTsn();
-      (void)backend.ExecuteWrite("close moved table version", detail::kObjectVersionCloseTableById,
+      (void)backend.ExecuteWrite("close moved table version", kObjectVersionCloseTableById,
                                  {ParamNumber(tsn), ParamNumber(table_id)});
-      (void)backend.ExecuteWrite("record moved table version",
-                                 detail::kObjectVersionInsertTableById,
+      (void)backend.ExecuteWrite("record moved table version", kObjectVersionInsertTableById,
                                  {ParamNumber(tsn), ParamNumber(table_id)});
     }
   });
@@ -227,11 +220,11 @@ WriteResult MetadataWrites<Backend>::UpdateTableSnapshot(Backend& backend, int64
                                                          const std::string& snapshot_id,
                                                          int64_t expected_version) {
   return ClassifyWrite(backend,
-                       backend.ExecuteWrite("update table snapshot", detail::kUpdateTableSnapshot,
+                       backend.ExecuteWrite("update table snapshot", kUpdateTableSnapshot,
                                             {ParamText(snapshot_id), ParamText(NowIso8601()),
                                              ParamNumber(table_id), ParamNumber(expected_version)}),
-                       "update the snapshot of table " + std::to_string(table_id),
-                       detail::kProbeTableById, {ParamNumber(table_id)});
+                       "update the snapshot of table " + std::to_string(table_id), kProbeTableById,
+                       {ParamNumber(table_id)});
 }
 
 template <class Backend>
@@ -240,12 +233,12 @@ WriteResult MetadataWrites<Backend>::UpdateTableFragments(Backend& backend, int6
                                                           const std::string& fragments_json,
                                                           int64_t expected_version) {
   return ClassifyWrite(backend,
-                       backend.ExecuteWrite("update table fragments", detail::kUpdateTableFragments,
+                       backend.ExecuteWrite("update table fragments", kUpdateTableFragments,
                                             {ParamNumber(dataset_version),
                                              ParamText(fragments_json), ParamText(NowIso8601()),
                                              ParamNumber(table_id), ParamNumber(expected_version)}),
-                       "update fragments of table " + std::to_string(table_id),
-                       detail::kProbeTableById, {ParamNumber(table_id)});
+                       "update fragments of table " + std::to_string(table_id), kProbeTableById,
+                       {ParamNumber(table_id)});
 }
 
 template <class Backend>
@@ -255,10 +248,10 @@ WriteResult MetadataWrites<Backend>::UpdateTableCatalogFragments(
   return ClassifyWrite(
       backend,
       backend.ExecuteWrite(
-          "update table catalog fragments", detail::kUpdateTableCatalogFragments,
+          "update table catalog fragments", kUpdateTableCatalogFragments,
           {ParamText(fragments_json), ParamNumber(fragments_version), ParamText(NowIso8601()),
            ParamNumber(table_id), ParamNumber(expected_fragments_version)}),
-      "update the catalog fragments of table " + std::to_string(table_id), detail::kProbeTableById,
+      "update the catalog fragments of table " + std::to_string(table_id), kProbeTableById,
       {ParamNumber(table_id)});
 }
 
@@ -269,7 +262,7 @@ TableUpdateResult MetadataWrites<Backend>::SetStatisticsRetention(Backend& backe
                                                                   int64_t expected_version) {
   ValidateStatisticsRetention(retention, kStatisticsRetentionInherit);
   return TableUpdateResultOf(
-      backend.ExecuteWrite("set statistics retention", detail::kSetStatisticsRetention,
+      backend.ExecuteWrite("set statistics retention", kSetStatisticsRetention,
                            {ParamNumber(retention), ParamText(NowIso8601()), ParamNumber(table_id),
                             ParamNumber(expected_version)}));
 }
@@ -279,11 +272,11 @@ void MetadataWrites<Backend>::UpsertStatistics(Backend& backend, const Statistic
                                                int64_t retention) {
   ValidateStatisticsRetention(retention, kMinimumStatisticsRetention);
   RunMetadataTransaction(backend, [&]() {
-    backend.ExecuteWrite("write statistics", detail::kUpsertStatistics,
+    backend.ExecuteWrite("write statistics", kUpsertStatistics,
                          {ParamNumber(statistics.table_id), ParamText(statistics.snapshot_id),
                           ParamNumber(statistics.row_count), ParamText(statistics.columns_json),
                           ParamText(StatisticsCollectedAt(statistics))});
-    backend.ExecuteWrite("evict statistics", detail::kEvictStatistics,
+    backend.ExecuteWrite("evict statistics", kEvictStatistics,
                          {ParamNumber(statistics.table_id), ParamNumber(retention)});
   });
 }

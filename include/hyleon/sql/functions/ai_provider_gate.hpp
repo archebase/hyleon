@@ -14,8 +14,10 @@ class ClientContext;
 }
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using duckdb::idx_t;
+using std::string;
 class AIProviderGate : public std::enable_shared_from_this<AIProviderGate> {
 public:
   static std::shared_ptr<AIProviderGate> For(const string& provider);

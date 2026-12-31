@@ -208,7 +208,7 @@ public:
     if (options.max_message_size != 0) {
       config.max_message_size = options.max_message_size;
     }
-    server_ = std::make_unique<Server>(database_, config);
+    server_ = std::make_unique<PgWireServer>(database_, config);
     std::string error;
     REQUIRE((server_->Start(error)));
     port = server_->BoundPort();
@@ -225,11 +225,11 @@ public:
     Join();
   }
 
-  [[nodiscard]] Server* operator->() const {
+  [[nodiscard]] PgWireServer* operator->() const {
     return server_.get();
   }
 
-  [[nodiscard]] Server& operator*() const {
+  [[nodiscard]] PgWireServer& operator*() const {
     return *server_;
   }
 
@@ -255,11 +255,11 @@ public:
 
 private:
   duckdb::shared_ptr<duckdb::DuckDB> database_;
-  std::unique_ptr<Server> server_;
+  std::unique_ptr<PgWireServer> server_;
   std::thread serving_;
 };
 
-inline void WaitForActiveConnections(const Server& server, int expected, int attempts = 500) {
+inline void WaitForActiveConnections(const PgWireServer& server, int expected, int attempts = 500) {
   for (int attempt = 0; attempt < attempts && server.ActiveConnections() != expected; attempt++) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }

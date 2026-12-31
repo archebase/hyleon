@@ -1,7 +1,7 @@
-#include "hyleon/common/detail/internal_names.hpp"
+#include "common/detail/internal_names.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
-#include "hyleon/pgwire/catalog_internal.hpp"
 #include "hyleon/storage/catalog/display_cache.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 
 #include "hyleon/pgwire/catalog_display.hpp"
 #include "pg_compat_fixture.hpp"

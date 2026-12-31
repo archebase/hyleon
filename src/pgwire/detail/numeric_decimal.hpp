@@ -6,7 +6,7 @@
 
 #include "hyleon/pgwire/sql_tokens.hpp"
 
-namespace hyleon::pgwire::detail {
+namespace hyleon::pgwire {
 
 struct DecimalLiteral {
   std::string coefficient;

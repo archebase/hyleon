@@ -11,7 +11,7 @@
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/extension/session_option.hpp"
-#include "hyleon/storage/storage_path.hpp"
+#include "hyleon/storage/io/storage_path.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::sql;

@@ -4,8 +4,13 @@
 #include "duckdb/parser/parser_extension.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
+using duckdb::TableFunction;
 
+using duckdb::DatabaseInstance;
+using duckdb::ExtensionLoader;
+using duckdb::ParserExtension;
+using duckdb::ParserExtensionParseData;
+using duckdb::unique_ptr;
 struct HyleonFunctionParseData final : public ParserExtensionParseData {
   bool drop = false;
   bool or_replace = false;
@@ -26,6 +31,8 @@ struct HyleonFunctionParseData final : public ParserExtensionParseData {
 ParserExtension HyleonFunctionParserExtension();
 void InitializeHyleonFunctionPlan();
 
+TableFunction HyleonCreateFunctionTableFunction();
+TableFunction HyleonDropFunctionTableFunction();
 void RegisterHyleonFunctionStatements(ExtensionLoader& loader);
 void RegisterHyleonFunctionOptions(DatabaseInstance& db);
 

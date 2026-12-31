@@ -17,7 +17,7 @@
 #include <vector>
 
 using namespace ::hyleon::common;
-using namespace ::hyleon::metadata::detail;
+using namespace ::hyleon::metadata;
 
 namespace hyleon::metadata {
 
@@ -51,7 +51,7 @@ int64_t PostgresMetadataStore::Initialize() {
     return ReadMetadataRegistryState(
         [this](const std::string& statement) { return CountRow(statement); },
         [this] {
-          auto version = Query(detail::kSelectMetadataVersion, {});
+          auto version = Query(kSelectMetadataVersion, {});
           return version.Rows() == 0 ? kNoMetadataSchemaVersion
                                      : version.Int64At(0, 0, "the metadata schema version");
         });
@@ -60,7 +60,7 @@ int64_t PostgresMetadataStore::Initialize() {
   ReadLegacyMetadataRegistryState(
       registry, [this](const std::string& statement) { return CountRow(statement); },
       [this] {
-        auto version = Query(detail::kSelectLegacyMetadataVersion, {});
+        auto version = Query(kSelectLegacyMetadataVersion, {});
         return version.Rows() == 0 ? kNoMetadataSchemaVersion
                                    : version.Int64At(0, 0, "the legacy metadata schema version");
       });
@@ -130,13 +130,11 @@ $$)SQL");
         [this](const std::string& statement) { Execute(statement); });
   }
   if (registry.recorded_version == kNoMetadataSchemaVersion) {
-    (void)Query(detail::kInsertMetadataVersion,
-                {Number(kMetadataSchemaVersion), Text(NowIso8601())});
+    (void)Query(kInsertMetadataVersion, {Number(kMetadataSchemaVersion), Text(NowIso8601())});
   } else if (registry.recorded_version < kMetadataSchemaVersion) {
-    (void)Query(detail::kUpdateMetadataVersion,
-                {Number(kMetadataSchemaVersion), Text(NowIso8601())});
+    (void)Query(kUpdateMetadataVersion, {Number(kMetadataSchemaVersion), Text(NowIso8601())});
   }
-  (void)Query(detail::kSeedIndexVersions, {});
+  (void)Query(kSeedIndexVersions, {});
   return previous_version;
 }
 
@@ -200,7 +198,7 @@ std::string PostgresMetadataStore::StatementFailurePrefix(std::string_view opera
 
 bool PostgresMetadataStore::RenameRow(int64_t table_id, const std::string& name,
                                       int64_t expected_version) {
-  auto result = Query(detail::kRenameTable,
+  auto result = Query(kRenameTable,
                       {Text(name), Text(NowIso8601()), Number(table_id), Number(expected_version)});
   return result.ChangedRow("rename table");
 }
@@ -236,7 +234,7 @@ PgResult PostgresMetadataStore::Run(const std::string& sql, const ParamList* par
 }
 
 bool PostgresMetadataStore::ColumnPresent(const char* table, const char* column) {
-  auto result = Query(detail::kProbeColumn, {Text(table), Text(column)});
+  auto result = Query(kProbeColumn, {Text(table), Text(column)});
   return result.Rows() > 0;
 }
 

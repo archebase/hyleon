@@ -5,7 +5,7 @@
 #include "../detail/metadata_duckdb_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 
-using namespace ::hyleon::metadata::detail;
+using namespace ::hyleon::metadata;
 
 namespace hyleon::metadata {
 

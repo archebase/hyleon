@@ -7,10 +7,8 @@
 #include <optional>
 #include <string>
 #include <vector>
-using namespace ::hyleon::metadata;
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
 struct LancePartitionLeaf {
   ::hyleon::metadata::PartitionRange range;

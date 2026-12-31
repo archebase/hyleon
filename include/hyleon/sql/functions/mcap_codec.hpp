@@ -3,10 +3,10 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <string_view>
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
 struct McapVideoFraming {
   std::string prefix;

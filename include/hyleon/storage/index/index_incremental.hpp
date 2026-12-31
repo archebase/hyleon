@@ -7,12 +7,17 @@
 #include "hyleon/storage/catalog/table_entry.hpp"
 
 #include <string>
-using namespace hyleon::storage;
-using namespace ::hyleon::metadata;
 
 namespace hyleon::storage {
-using namespace ::duckdb;
+using duckdb::case_insensitive_map_t;
+using duckdb::TableFunctionInfo;
 
+using duckdb::ClientContext;
+using duckdb::SelectStatement;
+using duckdb::TableFunction;
+using duckdb::unique_ptr;
+using duckdb::Value;
+using std::string;
 struct LanceIndexPlanInfo final : public TableFunctionInfo {
   explicit LanceIndexPlanInfo(unique_ptr<SelectStatement> query_p)
       : fragment_query(std::move(query_p)) {}

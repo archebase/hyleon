@@ -3,8 +3,8 @@
 #include "duckdb/function/table_function.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::TableFunction;
 TableFunction LanceDropIndexNamedTableFunction();
 
 }

@@ -11,11 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include "hyleon/storage/object_cache_generation.hpp"
-using namespace hyleon::storage;
+#include "hyleon/storage/cache/object_cache_generation.hpp"
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
 struct LanceColumnStats {
   int64_t null_count = 0;

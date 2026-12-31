@@ -8,16 +8,29 @@
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
 
 #include <cstdint>
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::ArrowScanLocalState;
+using duckdb::ArrowSchemaWrapper;
+using duckdb::ArrowTableSchema;
+using duckdb::ClientContext;
+using duckdb::Expression;
+using duckdb::ExtensionLoader;
+using duckdb::Identifier;
+using duckdb::LogicalGet;
+using duckdb::LogicalType;
+using duckdb::shared_ptr;
+using duckdb::TableFunction;
+using duckdb::TableFunctionBindInput;
+using duckdb::vector;
+using std::string;
 inline constexpr uint32_t kLanceSearchKeywordK = 1U << 0U;
 inline constexpr uint32_t kLanceSearchKeywordNprobes = 1U << 1U;
 inline constexpr uint32_t kLanceSearchKeywordRefineFactor = 1U << 2U;

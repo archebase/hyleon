@@ -8,9 +8,6 @@
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/pgwire/server.hpp"
 #include "hyleon/server/serverless_config.hpp"
-using namespace ::hyleon::metadata;
-using namespace ::hyleon::pgwire;
-using namespace ::hyleon::server;
 
 namespace hyleon::server {
 

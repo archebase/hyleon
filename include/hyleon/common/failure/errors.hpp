@@ -8,7 +8,6 @@
 #include "duckdb.hpp"
 
 namespace hyleon::common {
-using namespace ::duckdb;
 
 constexpr std::string_view kFeatureNotSupported = "0A000";
 constexpr std::string_view kConnectionFailure = "08006";

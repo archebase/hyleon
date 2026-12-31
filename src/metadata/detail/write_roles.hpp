@@ -16,20 +16,20 @@ void MetadataWrites<Backend>::RequirePrivilegeObjectType(std::string_view object
 template <class Backend>
 bool MetadataWrites<Backend>::ReadRoleByName(Backend& backend, const std::string& name,
                                              RoleInfo& role) {
-  auto rows = backend.Read(detail::kGetRole, {ParamText(name)}, "read role");
+  auto rows = backend.Read(kGetRole, {ParamText(name)}, "read role");
   return ReadSingleRoleRow(rows, role);
 }
 
 template <class Backend>
 bool MetadataWrites<Backend>::ReadRoleById(Backend& backend, int64_t id, RoleInfo& role) {
-  auto rows = backend.Read(detail::kGetRoleById, {ParamNumber(id)}, "read role by id");
+  auto rows = backend.Read(kGetRoleById, {ParamNumber(id)}, "read role by id");
   return ReadSingleRoleRow(rows, role);
 }
 
 template <class Backend>
 bool MetadataWrites<Backend>::ReadRoleMember(Backend& backend, int64_t role_id, int64_t member_id,
                                              RoleMemberInfo& member) {
-  auto rows = backend.Read(detail::kGetRoleMember, {ParamNumber(role_id), ParamNumber(member_id)},
+  auto rows = backend.Read(kGetRoleMember, {ParamNumber(role_id), ParamNumber(member_id)},
                            "read role member");
   return ReadSingleRoleMemberRow(rows, member);
 }
@@ -40,7 +40,7 @@ WriteResult MetadataWrites<Backend>::CreateRole(Backend& backend, RoleInfo& role
   const RoleInfo input = role;
   role = RoleInfo();
   const MetadataWriteOutcome outcome = backend.ExecuteWrite(
-      "create role", detail::kInsertRole,
+      "create role", kInsertRole,
       {ParamText(input.name), ParamBoolean(input.superuser), ParamBoolean(input.can_login),
        ParamText(input.password_verifier), ParamText(now)});
   if (outcome == MetadataWriteOutcome::Duplicate) {
@@ -66,7 +66,7 @@ bool MetadataWrites<Backend>::GetRoleById(Backend& backend, int64_t id, RoleInfo
 
 template <class Backend>
 std::vector<RoleInfo> MetadataWrites<Backend>::ListRoles(Backend& backend) {
-  auto rows = backend.Read(detail::kListRoles, {}, "list roles");
+  auto rows = backend.Read(kListRoles, {}, "list roles");
   return ReadRoleRows(rows);
 }
 
@@ -77,7 +77,7 @@ WriteResult MetadataWrites<Backend>::AlterRole(Backend& backend, const std::stri
   bool found = false;
   bool changed = false;
   RunMetadataTransaction(backend, [&]() {
-    auto rows = backend.Read(detail::kGetRole, {ParamText(name)}, "read role");
+    auto rows = backend.Read(kGetRole, {ParamText(name)}, "read role");
     if (rows.Rows() == 0) {
       return;
     }
@@ -101,23 +101,23 @@ WriteResult MetadataWrites<Backend>::AlterRole(Backend& backend, const std::stri
     }
     const auto now = NowIso8601();
     if (superuser_changed) {
-      (void)backend.ExecuteWrite("set role superuser", detail::kUpdateRoleSuperuser,
+      (void)backend.ExecuteWrite("set role superuser", kUpdateRoleSuperuser,
                                  {ParamBoolean(superuser), ParamText(now), ParamText(name)});
     }
     if (can_login_changed) {
-      (void)backend.ExecuteWrite("set role can_login", detail::kUpdateRoleCanLogin,
+      (void)backend.ExecuteWrite("set role can_login", kUpdateRoleCanLogin,
                                  {ParamBoolean(can_login), ParamText(now), ParamText(name)});
     }
     if (verifier_changed) {
       if (verifier.empty()) {
-        (void)backend.ExecuteWrite("clear role password", detail::kClearRolePassword,
+        (void)backend.ExecuteWrite("clear role password", kClearRolePassword,
                                    {ParamText(now), ParamText(name)});
       } else {
-        (void)backend.ExecuteWrite("set role password", detail::kUpdateRolePassword,
+        (void)backend.ExecuteWrite("set role password", kUpdateRolePassword,
                                    {ParamText(verifier), ParamText(now), ParamText(name)});
       }
     }
-    (void)backend.ExecuteWrite("touch role", detail::kTouchRole, {ParamText(now), ParamText(name)});
+    (void)backend.ExecuteWrite("touch role", kTouchRole, {ParamText(now), ParamText(name)});
     changed = true;
   });
   if (!found) {
@@ -143,21 +143,21 @@ WriteResult MetadataWrites<Backend>::DropRole(Backend& backend, const std::strin
       return;
     }
     const MetadataParams id_params{ParamNumber(role.id)};
-    if (backend.ReadExists(detail::kRoleOwnsCatalog, id_params) ||
-        backend.ReadExists(detail::kRoleOwnsSchema, id_params) ||
-        backend.ReadExists(detail::kRoleOwnsTable, id_params)) {
+    if (backend.ReadExists(kRoleOwnsCatalog, id_params) ||
+        backend.ReadExists(kRoleOwnsSchema, id_params) ||
+        backend.ReadExists(kRoleOwnsTable, id_params)) {
       throw MetadataError("metadata: cannot drop role '" + name + "' because it still owns objects",
                           "2BP01");
     }
-    if (backend.ReadExists(detail::kRoleGrantorInMember, id_params) ||
-        backend.ReadExists(detail::kRoleGrantorInPrivilege, id_params)) {
+    if (backend.ReadExists(kRoleGrantorInMember, id_params) ||
+        backend.ReadExists(kRoleGrantorInPrivilege, id_params)) {
       throw MetadataError(
           "metadata: cannot drop role '" + name + "' because it is still recorded as a grantor",
           "2BP01");
     }
-    (void)backend.ExecuteWrite("drop role memberships", detail::kDeleteRoleMemberships, id_params);
-    (void)backend.ExecuteWrite("drop role privileges", detail::kDeleteRolePrivileges, id_params);
-    outcome = backend.ExecuteWrite("drop role", detail::kDeleteRole, {ParamText(name)});
+    (void)backend.ExecuteWrite("drop role memberships", kDeleteRoleMemberships, id_params);
+    (void)backend.ExecuteWrite("drop role privileges", kDeleteRolePrivileges, id_params);
+    outcome = backend.ExecuteWrite("drop role", kDeleteRole, {ParamText(name)});
   });
   if (missing) {
     return WriteResult::NotFound;
@@ -188,7 +188,7 @@ WriteResult MetadataWrites<Backend>::RenameRole(Backend& backend, const std::str
       return;
     }
     const MetadataWriteOutcome outcome =
-        backend.ExecuteWrite("rename role", detail::kRenameRole,
+        backend.ExecuteWrite("rename role", kRenameRole,
                              {ParamText(new_name), ParamText(NowIso8601()), ParamText(name)});
     if (outcome == MetadataWriteOutcome::Duplicate) {
       duplicate = true;
@@ -226,15 +226,15 @@ WriteResult MetadataWrites<Backend>::ReassignOwned(Backend& backend, int64_t old
         changed = true;
       }
     };
-    apply("reassign catalogs", detail::kReassignCatalogOwner,
+    apply("reassign catalogs", kReassignCatalogOwner,
           {ParamNumber(new_role_id), ParamText(now), ParamNumber(old_role_id)});
-    apply("reassign schemas", detail::kReassignSchemaOwner,
+    apply("reassign schemas", kReassignSchemaOwner,
           {ParamNumber(new_role_id), ParamText(now), ParamNumber(old_role_id)});
-    apply("reassign tables", detail::kReassignTableOwner,
+    apply("reassign tables", kReassignTableOwner,
           {ParamNumber(new_role_id), ParamText(now), ParamNumber(old_role_id)});
-    apply("reassign privilege grantors", detail::kReassignPrivilegeGrantor,
+    apply("reassign privilege grantors", kReassignPrivilegeGrantor,
           {ParamNumber(new_role_id), ParamNumber(old_role_id)});
-    apply("reassign membership grantors", detail::kReassignRoleMemberGrantor,
+    apply("reassign membership grantors", kReassignRoleMemberGrantor,
           {ParamNumber(new_role_id), ParamNumber(old_role_id)});
   });
   return changed ? WriteResult::Changed : WriteResult::Unchanged;
@@ -251,23 +251,23 @@ WriteResult MetadataWrites<Backend>::DropOwned(Backend& backend, int64_t role_id
         changed = true;
       }
     };
-    close("close owned table versions", detail::kCloseOwnedTableVersions);
-    close("close owned schema versions", detail::kCloseOwnedSchemaVersions);
-    close("close owned index versions", detail::kCloseOwnedIndexVersions);
+    close("close owned table versions", kCloseOwnedTableVersions);
+    close("close owned schema versions", kCloseOwnedSchemaVersions);
+    close("close owned index versions", kCloseOwnedIndexVersions);
     const auto apply = [&](const char* action, const char* statement) {
       if (backend.ExecuteWrite(action, statement, {ParamNumber(role_id)}) ==
           MetadataWriteOutcome::Changed) {
         changed = true;
       }
     };
-    apply("revoke privileges of an owned role", detail::kDeleteOwnedPrivileges);
-    apply("revoke membership grants of an owned role", detail::kDeleteOwnedRoleMemberGrantors);
-    apply("delete owned table statistics", detail::kDeleteOwnedTableStatistics);
-    apply("delete owned partitions", detail::kDeleteOwnedPartitions);
-    apply("delete owned partitioned tables", detail::kDeleteOwnedPartitionedTables);
-    apply("delete owned indexes", detail::kDeleteOwnedIndexes);
-    apply("delete owned tables", detail::kDeleteOwnedTables);
-    apply("delete owned schemas", detail::kDeleteOwnedSchemas);
+    apply("revoke privileges of an owned role", kDeleteOwnedPrivileges);
+    apply("revoke membership grants of an owned role", kDeleteOwnedRoleMemberGrantors);
+    apply("delete owned table statistics", kDeleteOwnedTableStatistics);
+    apply("delete owned partitions", kDeleteOwnedPartitions);
+    apply("delete owned partitioned tables", kDeleteOwnedPartitionedTables);
+    apply("delete owned indexes", kDeleteOwnedIndexes);
+    apply("delete owned tables", kDeleteOwnedTables);
+    apply("delete owned schemas", kDeleteOwnedSchemas);
   });
   return changed ? WriteResult::Changed : WriteResult::Unchanged;
 }

@@ -11,13 +11,11 @@
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
-using namespace hyleon::storage;
-using namespace hyleon::auth;
-using namespace hyleon::sql;
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using hyleon::sql::LanceScanBindData;
 inline int64_t LanceAuthorizationTableId(ClientContext& context,
                                          const TableCatalogEntry* table_entry) {
   if (table_entry == nullptr) {

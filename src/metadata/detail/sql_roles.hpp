@@ -1,6 +1,6 @@
 #pragma once
 
-namespace hyleon::metadata::detail {
+namespace hyleon::metadata {
 
 inline constexpr const char* kInsertRole =
     "INSERT INTO hyleon_role (name, superuser, can_login, password_verifier, created_at, "

@@ -15,6 +15,7 @@
 
 using namespace ::duckdb;
 namespace hyleon::storage {
+using hyleon::sql::TryEncodeLanceFilterIRMessage;
 
 void LanceAssignNames(vector<Identifier>& out, const vector<string>& names) {
   out.clear();

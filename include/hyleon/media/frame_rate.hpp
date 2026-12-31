@@ -11,7 +11,7 @@
 struct AVRational;
 
 namespace hyleon::media {
-using namespace ::duckdb;
+using duckdb::InvalidInputException;
 
 class TimeSpan {
 public:

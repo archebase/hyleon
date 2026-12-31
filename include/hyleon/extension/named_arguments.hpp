@@ -8,8 +8,12 @@
 #include "duckdb/function/table_function.hpp"
 
 namespace hyleon::extension {
-using namespace ::duckdb;
+using duckdb::InvalidInputException;
 
+using duckdb::Identifier;
+using duckdb::LogicalType;
+using duckdb::TableFunctionBindInput;
+using duckdb::Value;
 inline const Value* NamedArgument(const TableFunctionBindInput& input, const char* name) {
   const auto found = input.named_parameters.find(Identifier(name));
   if (found == input.named_parameters.end() || found->second.IsNull()) {

@@ -31,8 +31,8 @@
 #include "hyleon/pgwire/server_diagnostics.hpp"
 #include "hyleon/server/config.hpp"
 #include "hyleon/server/startup.hpp"
+#include "hyleon/storage/cache/cache_config.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/sql/cache_config.hpp"
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;

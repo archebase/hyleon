@@ -1,13 +1,12 @@
 #pragma once
 
-#include "hyleon/sql/functions/ai_internal.hpp"
+#include "sql/functions/ai/ai_internal.hpp"
 
 #include "duckdb/main/client_context_state.hpp"
 
 #include <mutex>
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
 class AIProviderConfigCache final : public ClientContextState {
 public:

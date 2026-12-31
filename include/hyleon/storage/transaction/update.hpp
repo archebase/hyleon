@@ -8,8 +8,11 @@ class PhysicalPlanGenerator;
 }
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
+using duckdb::ClientContext;
+using duckdb::LogicalUpdate;
+using duckdb::PhysicalOperator;
+using duckdb::PhysicalPlanGenerator;
 PhysicalOperator& PlanLanceUpdateOverwrite(ClientContext& context, PhysicalPlanGenerator& planner,
                                            LogicalUpdate& op);
 

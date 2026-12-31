@@ -3,8 +3,8 @@
 #include "duckdb.hpp"
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
+using duckdb::DatabaseInstance;
 void RegisterAIProviderSecrets(DatabaseInstance& instance);
 
 }

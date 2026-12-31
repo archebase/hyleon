@@ -1,5 +1,5 @@
+#include "common/detail/internal_names.hpp"
 #include "detail/numeric_compat.hpp"
-#include "hyleon/common/detail/internal_names.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
 
 #include <algorithm>

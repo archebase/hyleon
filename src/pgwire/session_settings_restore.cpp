@@ -38,9 +38,6 @@
 using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
-
-using namespace detail;
-
 void Session::RememberTransactionSetting(std::string_view setting, std::string previous,
                                          std::optional<std::string> session_value) {
   if (state_ != TransactionState::InTransaction) {

@@ -10,8 +10,6 @@
 
 namespace hyleon::pgwire {
 
-namespace detail {
-
 bool TryRewriteLikeClause(TokenView& tokens, const Words& words, std::vector<bool>& dropped);
 
 bool DropOnCommitClause(const TokenView& tokens, const Words& words, std::vector<bool>& dropped,
@@ -32,8 +30,6 @@ bool RewriteSetConfigCalls(TokenView& tokens, const RewriteScope& scope, std::ve
                            SqlRewriteErrorOutlet failure);
 
 std::string RewriteExplainTiming(std::string_view sql);
-
-}
 
 std::optional<std::string> RewriteUseSystem(std::string_view sql);
 

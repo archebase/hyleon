@@ -1,9 +1,9 @@
-#include "hyleon/common/detail/internal_catalog.hpp"
-#include "hyleon/common/detail/internal_names.hpp"
+#include "common/detail/internal_catalog.hpp"
+#include "common/detail/internal_names.hpp"
 #include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/common/text/sql_quote.hpp"
-#include "hyleon/pgwire/catalog_internal.hpp"
 #include "hyleon/pgwire/types.hpp"
+#include "pgwire/detail/catalog_internal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,7 +37,7 @@
 using namespace ::hyleon::common;
 #include "../detail/catalog_compat_internal.hpp"
 
-namespace hyleon::pgwire::detail {
+namespace hyleon::pgwire {
 
 void ResolveBareNumeric(duckdb::ResolveScalarFunctionTypesInput& input) {
   const auto& source = input.GetArgumentType(0);

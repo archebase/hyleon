@@ -1,6 +1,6 @@
 #include "catch.hpp"
 
-#include "hyleon/storage/sql/dataset_name.hpp"
+#include "hyleon/storage/location/dataset_name.hpp"
 
 #include <string>
 #include <vector>
