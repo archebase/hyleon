@@ -1,12 +1,15 @@
-#include "statement_text.hpp"
+#include "hyleon/pgwire/statement_text.hpp"
 
 #include <cstddef>
 #include <optional>
 #include <string_view>
 
-#include "pgwire/ascii_case.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
 
-#include "session_internal.hpp"
+#include "detail/session_helpers.hpp"
+#include "detail/session_scan.hpp"
+
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -20,7 +23,7 @@ bool IsCreateObjectModifier(std::string_view word) {
 }
 
 bool FillsFromQueryLexeme(const SqlLexeme& lexeme) {
-  if (lexeme.kind != SqlLexemeKind::kWord) {
+  if (lexeme.kind != SqlLexemeKind::Word) {
     return false;
   }
   return EqualFold(lexeme.text, "SELECT") || EqualFold(lexeme.text, "VALUES") ||
@@ -46,7 +49,7 @@ SqlLexeme Step(std::string_view sql, ScanState& state, bool& stopped) {
   const size_t begin = state.pos;
   const SqlLexeme next = NextLexeme(sql, state.pos);
   state.lexeme_begin = begin;
-  if (next.kind != SqlLexemeKind::kEnd) {
+  if (next.kind != SqlLexemeKind::End) {
     state.spent++;
   }
   state.lexeme = next;
@@ -57,7 +60,7 @@ std::optional<std::string_view> FindWithTarget(std::string_view sql) {
   ScanState state;
   bool stopped = false;
   const SqlLexeme first = Step(sql, state, stopped);
-  if (first.kind != SqlLexemeKind::kWord || !EqualFold(first.text, "WITH")) {
+  if (first.kind != SqlLexemeKind::Word || !EqualFold(first.text, "WITH")) {
     return std::nullopt;
   }
   const size_t after_with = state.pos;
@@ -66,24 +69,24 @@ std::optional<std::string_view> FindWithTarget(std::string_view sql) {
   for (;;) {
     const SqlLexeme name = Step(sql, state, stopped);
     if (stopped ||
-        (name.kind != SqlLexemeKind::kWord && name.kind != SqlLexemeKind::kQuotedIdentifier)) {
+        (name.kind != SqlLexemeKind::Word && name.kind != SqlLexemeKind::QuotedIdentifier)) {
       return std::nullopt;
     }
     const SqlLexeme as = Step(sql, state, stopped);
-    if (stopped || as.kind != SqlLexemeKind::kWord || !EqualFold(as.text, "AS")) {
+    if (stopped || as.kind != SqlLexemeKind::Word || !EqualFold(as.text, "AS")) {
       return std::nullopt;
     }
     SqlLexeme next = Step(sql, state, stopped);
     if (stopped) {
       return std::nullopt;
     }
-    if (next.kind == SqlLexemeKind::kWord && EqualFold(next.text, "NOT")) {
+    if (next.kind == SqlLexemeKind::Word && EqualFold(next.text, "NOT")) {
       next = Step(sql, state, stopped);
       if (stopped) {
         return std::nullopt;
       }
     }
-    if (next.kind == SqlLexemeKind::kWord && EqualFold(next.text, "MATERIALIZED")) {
+    if (next.kind == SqlLexemeKind::Word && EqualFold(next.text, "MATERIALIZED")) {
       next = Step(sql, state, stopped);
       if (stopped) {
         return std::nullopt;
@@ -105,7 +108,7 @@ std::optional<std::string_view> FindWithTarget(std::string_view sql) {
     if (after.IsSymbol(',')) {
       continue;
     }
-    if (after.kind != SqlLexemeKind::kWord) {
+    if (after.kind != SqlLexemeKind::Word) {
       return std::nullopt;
     }
     return after.text;
@@ -117,10 +120,10 @@ bool FillsFromQuery(std::string_view sql) {
   NextLexeme(sql, pos);
   for (size_t lexemes = 0; lexemes < StatementText::kLexemeBudget; lexemes++) {
     const SqlLexeme lexeme = NextLexeme(sql, pos);
-    if (lexeme.kind == SqlLexemeKind::kEnd) {
+    if (lexeme.kind == SqlLexemeKind::End) {
       return false;
     }
-    if (lexeme.kind != SqlLexemeKind::kWord || !EqualFold(lexeme.text, "AS")) {
+    if (lexeme.kind != SqlLexemeKind::Word || !EqualFold(lexeme.text, "AS")) {
       continue;
     }
     return FillsFromQueryLexeme(NextLexeme(sql, pos));
@@ -188,13 +191,13 @@ bool StatementText::IsTransactionChain() const {
 std::optional<CommandTagKind> StatementText::TransactionControl() const {
   if ((FirstIs("BEGIN") || FirstIs("START")) &&
       (FirstIs("BEGIN") || second_.empty() || SecondIs("TRANSACTION") || SecondIs("WORK"))) {
-    return CommandTagKind::kBegin;
+    return CommandTagKind::Begin;
   }
   if ((FirstIs("ROLLBACK") || FirstIs("ABORT")) && !SecondIs("TO")) {
-    return CommandTagKind::kRollback;
+    return CommandTagKind::Rollback;
   }
   if (FirstIs("COMMIT") || FirstIs("END")) {
-    return CommandTagKind::kCommit;
+    return CommandTagKind::Commit;
   }
   return std::nullopt;
 }
@@ -250,7 +253,7 @@ void StatementText::ReadCreateObject() {
   NextWord(sql_, pos);
   for (size_t lexemes = 0; lexemes < kLexemeBudget; lexemes++) {
     const SqlLexeme lexeme = NextLexeme(sql_, pos);
-    if (lexeme.kind != SqlLexemeKind::kWord) {
+    if (lexeme.kind != SqlLexemeKind::Word) {
       return;
     }
     if (IsCreateObjectModifier(lexeme.text)) {

@@ -1,4 +1,4 @@
-#include "pgwire/binary.hpp"
+#include "hyleon/pgwire/binary.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -15,10 +15,12 @@
 #include <vector>
 
 #include "duckdb/common/string_util.hpp"
-#include "pgwire/copy.hpp"
+#include "hyleon/pgwire/copy.hpp"
 
 #include <array>
-#include "pgwire/errors.hpp"
+#include "hyleon/common/failure/errors.hpp"
+
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -28,14 +30,14 @@ constexpr int32_t kBinaryFlagHasOids = 0x00010000;
 constexpr size_t kBinaryBatchRows = 256;
 
 bool RejectBinary(CopyError& error, std::string message) {
-  return RejectCopy(error, sqlstate::BAD_COPY_FILE_FORMAT, std::move(message));
+  return RejectCopy(error, hyleon::common::kBadCopyFileFormat, std::move(message));
 }
 
 enum class ReadStatus : uint8_t { Ok, EndOfFile, IoError };
 
 bool RejectRead(CopyError& error, ReadStatus status) {
   if (status == ReadStatus::IoError) {
-    return RejectCopy(error, sqlstate::IO_ERROR, std::string(kCopyReadFailedMessage));
+    return RejectCopy(error, hyleon::common::kIoError, std::string(kCopyReadFailedMessage));
   }
   return RejectBinary(error, "unexpected EOF in COPY data");
 }
@@ -58,7 +60,7 @@ bool DecodeCopyBinaryField(const CopyTargetColumn& column, std::string_view payl
       return RejectBinary(error, "field with type ID " + std::to_string(column.type_oid) +
                                      " does not match its declared type");
     case BinaryValueStatus::OutOfRange:
-      return RejectCopy(error, sqlstate::DATETIME_FIELD_OVERFLOW,
+      return RejectCopy(error, hyleon::common::kDatetimeFieldOverflow,
                         "the time value of column \"" + column.name +
                             "\" is outside the range this server can represent");
   }

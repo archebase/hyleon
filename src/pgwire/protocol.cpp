@@ -1,4 +1,4 @@
-#include "pgwire/protocol.hpp"
+#include "hyleon/pgwire/protocol.hpp"
 
 #include <array>
 #include <cstddef>
@@ -9,9 +9,11 @@
 #include <vector>
 
 #include "duckdb/common/typedefs.hpp"
-#include "little_endian.hpp"
-#include "pgwire/binary.hpp"
-#include "pgwire/buffer.hpp"
+#include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "hyleon/pgwire/buffer.hpp"
+
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -87,7 +89,7 @@ void EndMessage(Buffer& out, size_t message_start) {
   const size_t length_offset = message_start + 1;
   const size_t length = out.Size() - length_offset;
   std::string& data = out.Data();
-  duckdb::WriteBigEndianU32At(data.data(), length_offset, static_cast<uint32_t>(length));
+  ::hyleon::common::WriteBigEndianU32At(data.data(), length_offset, static_cast<uint32_t>(length));
   std::string error;
   if (!CheckWireLength(length, "message length", error)) {
     out.Data().resize(message_start);

@@ -1,4 +1,4 @@
-#include "pgwire/values.hpp"
+#include "hyleon/pgwire/values.hpp"
 
 #include <cstdint>
 #include <duckdb/common/enums/statement_type.hpp>
@@ -14,13 +14,15 @@
 #include <string>
 #include <utility>
 #include <vector>
-#include "pgwire/errors.hpp"
+#include "hyleon/common/failure/errors.hpp"
 
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
 #endif
 
 #include "duckdb/common/allocator.hpp"
+
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

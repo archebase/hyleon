@@ -1,4 +1,4 @@
-#include "pgwire/security_observability.hpp"
+#include "hyleon/pgwire/security_observability.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,8 +10,10 @@
 #include <utility>
 #include <vector>
 
-#include "json_support.hpp"
-#include "pgwire/server_diagnostics.hpp"
+#include "hyleon/common/json/json_support.hpp"
+#include "hyleon/pgwire/server_diagnostics.hpp"
+
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -23,11 +25,11 @@ std::mutex& LogMutex() {
 }
 
 std::string Quoted(std::string_view value) {
-  return duckdb::physical_ai::JsonQuote(std::string(value));
+  return ::hyleon::common::JsonQuote(std::string(value));
 }
 
 void EmitJsonLog(const std::vector<std::pair<std::string, std::string>>& fields) {
-  const std::string json = duckdb::physical_ai::JsonObjectElements(fields);
+  const std::string json = ::hyleon::common::JsonObjectElements(fields);
   const std::lock_guard<std::mutex> guard(LogMutex());
   EmitServerDiagnostic(json);
 }

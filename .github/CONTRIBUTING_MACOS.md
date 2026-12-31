@@ -17,7 +17,7 @@ brew install cmake ninja pkg-config autoconf automake libtool nasm \
 export PATH="$HOME/.local/bin:$(brew --prefix rustup)/bin:$(brew --prefix postgresql@16)/bin:$(brew --prefix python@3.12)/libexec/bin:$(brew --prefix)/bin:$PATH"
 ```
 
-Use rustup, not Homebrew rust; keep Homebrew's `bin` ahead of `/bin` for Bash 5. The Rust toolchain is pinned in `src/physical_ai/lance/rust-toolchain.toml`.
+Use rustup, not Homebrew rust; keep Homebrew's `bin` ahead of `/bin` for Bash 5. The Rust toolchain is pinned in `src/storage/rust-toolchain.toml`.
 
 ## Build and run
 
@@ -32,7 +32,7 @@ cmake --build build/macos --target hyleon_server hyleon_tests
 Use the `macos` preset for local builds and checks. The example configuration uses the built-in DuckDB metadata store and a local disk catalog:
 
 ```bash
-./build/macos/src/hyleon_server/hyleon-server --config config.example.toml
+./build/macos/src/server/hyleon-server --config config.example.toml
 ```
 
 In another terminal, create the catalog and connect:

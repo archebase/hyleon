@@ -1,4 +1,4 @@
-#include "pgwire/session.hpp"
+#include "hyleon/pgwire/session.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -13,13 +13,15 @@
 #include <utility>
 #include <vector>
 
-#include "command_tag.hpp"
-#include "pgwire/copy.hpp"
-#include "pgwire/errors.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/session_identity.hpp"
-#include "pgwire/values.hpp"
-#include "session_internal.hpp"
+#include "detail/command_tag.hpp"
+#include "detail/session_helpers.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/pgwire/copy.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/session_identity.hpp"
+#include "hyleon/pgwire/values.hpp"
+
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -45,7 +47,8 @@ std::optional<std::string> CapacityError(size_t count, std::string_view objects,
 Session::StatementPtr Session::FindStatement(std::string_view name, MessageSink& sink) {
   const auto entry = statements_.find(name);
   if (entry == statements_.end()) {
-    ReportError(sqlstate::INVALID_SQL_STATEMENT_NAME, "prepared statement does not exist", sink);
+    ReportError(hyleon::common::kInvalidSqlStatementName, "prepared statement does not exist",
+                sink);
     extended_failed_ = true;
     return nullptr;
   }
@@ -55,7 +58,7 @@ Session::StatementPtr Session::FindStatement(std::string_view name, MessageSink&
 Session::PortalPtr Session::FindPortal(std::string_view name, MessageSink& sink) {
   const auto entry = portals_.find(name);
   if (entry == portals_.end()) {
-    ReportError(sqlstate::INVALID_CURSOR_NAME, "portal does not exist", sink);
+    ReportError(hyleon::common::kInvalidCursorName, "portal does not exist", sink);
     extended_failed_ = true;
     return nullptr;
   }
@@ -73,14 +76,14 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
   }
   const bool replaces_statement = statements_.find(message.name) != statements_.end();
   if (!message.name.empty() && replaces_statement) {
-    FailExtended(sqlstate::DUPLICATE_PREPARED_STATEMENT,
+    FailExtended(hyleon::common::kDuplicatePreparedStatement,
                  "prepared statement \"" + message.name + "\" already exists", sink);
     return;
   }
   if (!replaces_statement) {
     if (const auto capacity =
-            CapacityError(statements_.size(), "prepared statements", MAX_PREPARED_STATEMENTS)) {
-      FailExtended(sqlstate::PROGRAM_LIMIT_EXCEEDED, *capacity, sink);
+            CapacityError(statements_.size(), "prepared statements", kMaxPreparedStatements)) {
+      FailExtended(hyleon::common::kProgramLimitExceeded, *capacity, sink);
       return;
     }
   }
@@ -95,7 +98,7 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
       (copy_syntax.statement.direction == CopyDirection::ToFile ||
        copy_syntax.statement.direction == CopyDirection::FromFile) &&
       !CopyFileAccessAllowed(*connection_.context)) {
-    FailExtended(sqlstate::INSUFFICIENT_PRIVILEGE,
+    FailExtended(hyleon::common::kInsufficientPrivilege,
                  "permission denied: COPY to or from a server file requires a superuser", sink);
     return;
   }
@@ -108,7 +111,7 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
       portals_.erase(std::string());
     }
     AppendParseComplete(out_);
-    internal::SendReply(out_, sink);
+    SendReply(out_, sink);
     return;
   }
   if (copy_outcome == CopyParseOutcome::Accepted) {
@@ -140,19 +143,19 @@ void Session::Parse(const ParseMessage& message, MessageSink& sink) {
     portals_.erase(std::string());
   }
   AppendParseComplete(out_);
-  internal::SendReply(out_, sink);
+  SendReply(out_, sink);
 }
 
 bool Session::ValidateBind(const Statement& statement, const BindMessage& message,
                            MessageSink& sink) {
   if (message.params.size() != statement.param_oids.size()) {
-    FailExtended(sqlstate::PROTOCOL_VIOLATION,
+    FailExtended(hyleon::common::kProtocolViolation,
                  "bind message supplies the wrong number of parameters", sink);
     return false;
   }
   const size_t param_count = message.params.size();
   if (message.param_formats.size() > 1 && message.param_formats.size() != param_count) {
-    FailExtended(sqlstate::PROTOCOL_VIOLATION,
+    FailExtended(hyleon::common::kProtocolViolation,
                  "bind message has " + std::to_string(message.param_formats.size()) +
                      " parameter formats but " + std::to_string(param_count) + " parameters",
                  sink);
@@ -161,19 +164,19 @@ bool Session::ValidateBind(const Statement& statement, const BindMessage& messag
   const size_t column_count = statement.returns_rows ? statement.fields.size() : 0;
   if (!statement.metadata_deferred && message.result_formats.size() > 1 &&
       message.result_formats.size() != column_count) {
-    FailExtended(sqlstate::PROTOCOL_VIOLATION,
+    FailExtended(hyleon::common::kProtocolViolation,
                  ResultFormatCountMessage(message.result_formats.size(), column_count), sink);
     return false;
   }
   for (const int16_t format : message.param_formats) {
     if (!IsFormatCode(format)) {
-      FailExtended(sqlstate::INVALID_PARAMETER_VALUE, UnsupportedFormatCode(format), sink);
+      FailExtended(hyleon::common::kInvalidParameterValue, UnsupportedFormatCode(format), sink);
       return false;
     }
   }
   for (const int16_t format : message.result_formats) {
     if (!IsFormatCode(format)) {
-      FailExtended(sqlstate::INVALID_PARAMETER_VALUE, UnsupportedFormatCode(format), sink);
+      FailExtended(hyleon::common::kInvalidParameterValue, UnsupportedFormatCode(format), sink);
       return false;
     }
   }
@@ -184,7 +187,7 @@ bool Session::RefuseInFailedTransaction(MessageSink& sink) {
   if (state_ != TransactionState::Failed) {
     return false;
   }
-  FailExtended(sqlstate::IN_FAILED_SQL_TRANSACTION, ABORTED_TRANSACTION_MESSAGE, sink);
+  FailExtended(hyleon::common::kInFailedSqlTransaction, kAbortedTransactionMessage, sink);
   return true;
 }
 
@@ -200,8 +203,8 @@ void Session::Bind(const BindMessage& message, MessageSink& sink) {
   const bool replaces_unnamed_portal =
       message.portal.empty() && portals_.find(message.portal) != portals_.end();
   if (!message.portal.empty() && portals_.find(message.portal) != portals_.end()) {
-    FailExtended(sqlstate::DUPLICATE_CURSOR, "cursor \"" + message.portal + "\" already exists",
-                 sink);
+    FailExtended(hyleon::common::kDuplicateCursor,
+                 "cursor \"" + message.portal + "\" already exists", sink);
     return;
   }
   if (!ValidateBind(*statement, message, sink)) {
@@ -212,8 +215,8 @@ void Session::Bind(const BindMessage& message, MessageSink& sink) {
     return;
   }
   if (portals_.find(message.portal) == portals_.end()) {
-    if (const auto capacity = CapacityError(portals_.size(), "portals", MAX_PORTALS)) {
-      FailExtended(sqlstate::PROGRAM_LIMIT_EXCEEDED, *capacity, sink);
+    if (const auto capacity = CapacityError(portals_.size(), "portals", kMaxPortals)) {
+      FailExtended(hyleon::common::kProgramLimitExceeded, *capacity, sink);
       return;
     }
   }
@@ -227,7 +230,7 @@ void Session::Bind(const BindMessage& message, MessageSink& sink) {
   portal.result_formats = message.result_formats;
   portals_[message.portal] = std::make_shared<Portal>(std::move(portal));
   AppendBindComplete(out_);
-  internal::SendReply(out_, sink);
+  SendReply(out_, sink);
 }
 
 void Session::Describe(const DescribeMessage& message, MessageSink& sink) {
@@ -251,7 +254,7 @@ void Session::Describe(const DescribeMessage& message, MessageSink& sink) {
   }
 
   if (statement->metadata_deferred) {
-    FailExtended(sqlstate::FEATURE_NOT_SUPPORTED, DeferredMetadataMessage(), sink);
+    FailExtended(hyleon::common::kFeatureNotSupported, DeferredMetadataMessage(), sink);
     return;
   }
   if (message.target == 'S') {
@@ -266,7 +269,7 @@ void Session::Describe(const DescribeMessage& message, MessageSink& sink) {
   } else {
     AppendNoData(out_);
   }
-  internal::SendReply(out_, sink);
+  SendReply(out_, sink);
 }
 
 void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
@@ -275,7 +278,7 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
   }
   if (message.max_rows < 0) {
     FailExtended(
-        sqlstate::PROTOCOL_VIOLATION,
+        hyleon::common::kProtocolViolation,
         "Execute message row limit must not be negative: " + std::to_string(message.max_rows),
         sink);
     return;
@@ -285,7 +288,7 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
     return;
   }
   if (portal->failed) {
-    FailExtended(sqlstate::INVALID_CURSOR_NAME, "portal does not exist", sink);
+    FailExtended(hyleon::common::kInvalidCursorName, "portal does not exist", sink);
     return;
   }
   const StatementPtr statement = portal->statement;
@@ -312,7 +315,7 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
     portal->started = true;
     portal->exhausted = true;
     if (TryStartCopy(statement->copy_syntax.statement, statement->sql, true, sink) !=
-        CopyOutcome::kHandled) {
+        CopyOutcome::Handled) {
       extended_failed_ = true;
     }
     return;
@@ -336,12 +339,12 @@ void Session::Execute(const ExecuteMessage& message, MessageSink& sink) {
     }
     std::vector<std::vector<std::string>> variable_rows;
     const SessionStatementOutcome outcome = TrySessionOption(statement->sql, sink, &variable_rows);
-    if (outcome == SessionStatementOutcome::kFailed) {
+    if (outcome == SessionStatementOutcome::Failed) {
       portal->failed = true;
       extended_failed_ = true;
       return;
     }
-    if (outcome == SessionStatementOutcome::kHandled) {
+    if (outcome == SessionStatementOutcome::Handled) {
       portal->started = true;
       if (!statement->returns_rows) {
         portal->exhausted = true;
@@ -384,7 +387,7 @@ void Session::CloseObject(const CloseMessage& message, MessageSink& sink) {
     portals_.erase(message.name);
   }
   AppendCloseComplete(out_);
-  internal::SendReply(out_, sink);
+  SendReply(out_, sink);
 }
 
 bool Session::StartPortal(Portal& portal, Statement& statement,
@@ -392,7 +395,7 @@ bool Session::StartPortal(Portal& portal, Statement& statement,
   portal.started = true;
   if (!statement.returns_rows) {
     const SkippedCreation skipped = RunNonRowStatement(statement, portal.values, sink);
-    const bool ok = skipped != SkippedCreation::kFailed;
+    const bool ok = skipped != SkippedCreation::Failed;
     if (ok) {
       ApplyDomainChanges(statement);
     }
@@ -454,7 +457,7 @@ bool Session::FillPortalRows(Portal& portal, Statement& statement,
         out_.Data().resize(row_offset);
         NoteStatement(statement_type, statement.text, false);
         portal.exhausted = true;
-        ReportError(sqlstate::FEATURE_NOT_SUPPORTED, row_error, sink);
+        ReportError(hyleon::common::kFeatureNotSupported, row_error, sink);
         return false;
       }
       portal.rows_sent_in_chunk++;
@@ -485,7 +488,7 @@ bool Session::DrainVariableRows(Portal& portal, int32_t max_rows, MessageSink& s
     }
     std::string error;
     if (!AppendRowTextFields(out_, fields, error)) {
-      ReportError(sqlstate::FEATURE_NOT_SUPPORTED, error, sink);
+      ReportError(hyleon::common::kFeatureNotSupported, error, sink);
       portal.exhausted = true;
       return false;
     }
@@ -502,8 +505,8 @@ bool Session::DrainVariableRows(Portal& portal, int32_t max_rows, MessageSink& s
 }
 
 bool Session::RunPortal(Portal& portal, Statement& statement, int32_t max_rows, MessageSink& sink) {
-  hyleon::auth::TruncateStatementScope const scope(*connection_.context,
-                                                   statement.truncate_statement);
+  ::hyleon::pgwire::TruncateStatementScope const scope(*connection_.context,
+                                                       statement.truncate_statement);
   const duckdb::StatementType statement_type = statement.handle->GetStatementType();
   if (!portal.started &&
       RefuseWriteInReadOnlyTransaction(statement_type, statement.writes, statement.sql, sink)) {

@@ -60,15 +60,15 @@ function assetExists(url) {
 }
 
 function checkBilingual() {
-  const zhDir = contentDir;
-  const enDir = path.join(contentDir, "en");
-  if (!fs.existsSync(zhDir)) {
+  const enDir = contentDir;
+  const zhDir = path.join(contentDir, "zh");
+  if (!fs.existsSync(enDir) || !fs.existsSync(zhDir)) {
     errors.push("content not prepared: run `npm run content` first (" + contentDir + ")");
     return;
   }
   const SCAFFOLD_PAGES = new Set(["404.mdx"]);
-  const zh = new Set(pageFiles(zhDir).map(relPage).filter((rel) => !rel.startsWith("en/") && !SCAFFOLD_PAGES.has(rel)));
-  const en = new Set(pageFiles(enDir).map(relPage).map((rel) => rel.replace(/^en\//, "")));
+  const zh = new Set(pageFiles(zhDir).map(relPage).map((rel) => rel.replace(/^zh\//, "")).filter((rel) => !SCAFFOLD_PAGES.has(rel)));
+  const en = new Set(pageFiles(enDir).map(relPage).filter((rel) => !rel.startsWith("zh/") && !SCAFFOLD_PAGES.has(rel)));
   for (const rel of zh) if (!en.has(rel)) errors.push("missing en page for " + rel);
   for (const rel of en) if (!zh.has(rel)) errors.push("missing zh page for " + rel);
   console.log("check: " + zh.size + " zh pages, " + en.size + " en pages");

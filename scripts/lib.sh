@@ -12,7 +12,7 @@ hyleon_build_dir() {
 
 rust_pinned_channel() {
   local repo_root="${1:-}"
-  local toolchain_file="$repo_root/src/physical_ai/lance/rust-toolchain.toml"
+  local toolchain_file="$repo_root/src/storage/rust-toolchain.toml"
   local channel
   [[ -n "$repo_root" && -f "$toolchain_file" ]] || return 1
   channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$toolchain_file" | head -n 1)"

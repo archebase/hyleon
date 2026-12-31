@@ -1,0 +1,10 @@
+#pragma once
+
+#include <cstdint>
+
+namespace hyleon::storage {
+
+inline constexpr const char* kLanceOptionWriterCacheEnabled = "lance_writer_cache_enabled";
+inline constexpr const char* kLanceOptionWriterCacheMaxEntries = "lance_writer_cache_max_entries";
+
+}

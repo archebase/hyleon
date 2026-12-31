@@ -15,31 +15,33 @@
 #include <system_error>
 #include <vector>
 
-#include "command_tag.hpp"
+#include "detail/command_tag.hpp"
+#include "detail/session_helpers.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "pgwire/binary.hpp"
-#include "pgwire/buffer.hpp"
-#include "pgwire/copy.hpp"
-#include "pgwire/errors.hpp"
-#include "pgwire/hex.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/session.hpp"
-#include "pgwire/temp_file.hpp"
-#include "pgwire/types.hpp"
-#include "pgwire/values.hpp"
-#include "session_internal.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/text/hex.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "hyleon/pgwire/buffer.hpp"
+#include "hyleon/pgwire/copy.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/session.hpp"
+#include "hyleon/pgwire/temp_file.hpp"
+#include "hyleon/pgwire/types.hpp"
+#include "hyleon/pgwire/values.hpp"
+
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
 namespace {
 
-constexpr size_t FLUSH_THRESHOLD = static_cast<size_t>(64) * 1024;
+constexpr size_t kCopyOutFlushThreshold = static_cast<size_t>(64) * 1024;
 
 std::string StagesCopyOutPath(const std::string& path) {
   return path + ".hyleon-copy-tmp";
 }
 
-enum class CopyOutPayloadStatus : std::uint8_t { kOk, kFailed };
+enum class CopyOutPayloadStatus : std::uint8_t { Ok, Failed };
 
 struct RenderedCopyRow {
   bool ok = false;
@@ -118,14 +120,14 @@ public:
           const std::string& column_name = read_types_[column].name;
           const duckdb::LogicalTypeId type_id = read_types_[column].type.id();
           if (type_id != duckdb::LogicalTypeId::LIST && type_id != duckdb::LogicalTypeId::ARRAY) {
-            row_result.error = {std::string(sqlstate::FEATURE_NOT_SUPPORTED),
+            row_result.error = {std::string(hyleon::common::kFeatureNotSupported),
                                 "the binary format of column \"" + column_name +
                                     "\" cannot represent this value: it falls outside the range "
                                     "the binary format can carry"};
             return row_result;
           }
           row_result.error = {
-              std::string(sqlstate::FEATURE_NOT_SUPPORTED),
+              std::string(hyleon::common::kFeatureNotSupported),
               status == BinaryValueStatus::OutOfRange
                   ? "an array element of column \"" + column_name +
                         "\" is larger than the 4-byte length prefix of the binary format can "
@@ -137,7 +139,7 @@ public:
         }
         if (!CheckWireLength(payload.size(), "binary COPY field length",
                              row_result.error.message)) {
-          row_result.error.sqlstate = std::string(sqlstate::FEATURE_NOT_SUPPORTED);
+          row_result.error.sqlstate = std::string(hyleon::common::kFeatureNotSupported);
           return row_result;
         }
         AppendBigEndian32(out, static_cast<uint32_t>(payload.size()));
@@ -272,7 +274,7 @@ CopyOutPayloadStatus WriteCopyOutPayload(ResultStream& stream, const CopyOutRend
       }
       return;
     }
-    pgwire::AppendCopyData(out, bytes);
+    ::hyleon::pgwire::AppendCopyData(out, bytes);
   };
   const std::string preamble = renderer.Preamble();
   if (!preamble.empty()) {
@@ -284,29 +286,29 @@ CopyOutPayloadStatus WriteCopyOutPayload(ResultStream& stream, const CopyOutRend
       if (!rendered.ok) {
         progress.failure->sqlstate = rendered.error.sqlstate;
         progress.failure->message = rendered.error.message;
-        return CopyOutPayloadStatus::kFailed;
+        return CopyOutPayloadStatus::Failed;
       }
       emit(rendered.bytes);
       (*progress.exported)++;
-      if (!destination.to_file && out.Size() >= FLUSH_THRESHOLD) {
-        internal::SendReply(out, sink);
+      if (!destination.to_file && out.Size() >= kCopyOutFlushThreshold) {
+        SendReply(out, sink);
       }
     }
   }
   if (progress.stream_failure->has_value()) {
     *progress.failure = **progress.stream_failure;
-    return CopyOutPayloadStatus::kFailed;
+    return CopyOutPayloadStatus::Failed;
   }
   const std::string epilogue = renderer.Epilogue();
   if (!epilogue.empty()) {
     emit(epilogue);
   }
   if (write_failed) {
-    progress.failure->sqlstate = std::string(sqlstate::IO_ERROR);
+    progress.failure->sqlstate = std::string(hyleon::common::kIoError);
     progress.failure->message = "could not write the COPY data";
-    return CopyOutPayloadStatus::kFailed;
+    return CopyOutPayloadStatus::Failed;
   }
-  return CopyOutPayloadStatus::kOk;
+  return CopyOutPayloadStatus::Ok;
 }
 
 Session::CopyOutcome Session::TryStartCopyOut(std::string_view sql, MessageSink& sink) {
@@ -314,11 +316,11 @@ Session::CopyOutcome Session::TryStartCopyOut(std::string_view sql, MessageSink&
   CopyError error;
   const CopyParseOutcome outcome = ParseCopyStatement(sql, statement, error);
   if (outcome == CopyParseOutcome::NotCopy) {
-    return CopyOutcome::kNotCopy;
+    return CopyOutcome::NotCopy;
   }
   if (outcome == CopyParseOutcome::Rejected) {
     ReportError(error.sqlstate, error.message, sink);
-    return CopyOutcome::kFailed;
+    return CopyOutcome::Failed;
   }
   return StartCopyOut(statement, sink);
 }
@@ -328,16 +330,16 @@ Session::CopyOutcome Session::StartCopyOut(const CopyRequest& parsed, MessageSin
   CopyError error;
   const bool to_file = statement.direction == CopyDirection::ToFile;
   if (statement.direction != CopyDirection::ToStdout && !to_file) {
-    return CopyOutcome::kNotCopy;
+    return CopyOutcome::NotCopy;
   }
   if (to_file && !CopyFileAccessAllowed(*connection_.context)) {
-    ReportError(sqlstate::INSUFFICIENT_PRIVILEGE,
+    ReportError(hyleon::common::kInsufficientPrivilege,
                 "permission denied: COPY TO a server file requires a superuser", sink);
-    return CopyOutcome::kFailed;
+    return CopyOutcome::Failed;
   }
   if (to_file &&
       RefuseWriteInReadOnlyTransaction(duckdb::StatementType::COPY_STATEMENT, true, {}, sink)) {
-    return CopyOutcome::kFailed;
+    return CopyOutcome::Failed;
   }
 
   std::string source;
@@ -357,19 +359,19 @@ Session::CopyOutcome Session::StartCopyOut(const CopyRequest& parsed, MessageSin
   if (Failed(handle.get())) {
     const FailureReport report = DescribeFailure(handle.get());
     ReportError(report.sqlstate, report.message, sink);
-    return CopyOutcome::kFailed;
+    return CopyOutcome::Failed;
   }
   if (PreparedStatementRunsCheckpoint(*handle)) {
-    ReportError(sqlstate::FEATURE_NOT_SUPPORTED, CheckpointRefusalMessage(), sink);
-    return CopyOutcome::kFailed;
+    ReportError(hyleon::common::kFeatureNotSupported, CheckpointRefusalMessage(), sink);
+    return CopyOutcome::Failed;
   }
   const size_t wire_columns = handle->ColumnCount();
-  if ((!to_file || binary) && wire_columns > MAX_WIRE_COUNT) {
-    ReportError(sqlstate::PROGRAM_LIMIT_EXCEEDED,
+  if ((!to_file || binary) && wire_columns > kMaxWireCount) {
+    ReportError(hyleon::common::kProgramLimitExceeded,
                 "COPY has " + std::to_string(wire_columns) + " columns, more than the " +
-                    std::to_string(MAX_WIRE_COUNT) + " the 16-bit COPY field count can carry",
+                    std::to_string(kMaxWireCount) + " the 16-bit COPY field count can carry",
                 sink);
-    return CopyOutcome::kFailed;
+    return CopyOutcome::Failed;
   }
   ResultStream stream;
   std::vector<ColumnDescription> read_types;
@@ -377,17 +379,17 @@ Session::CopyOutcome Session::StartCopyOut(const CopyRequest& parsed, MessageSin
   std::optional<FailureReport> stream_failure;
   if (const auto failure = stream.Start(*handle, no_params, read_types)) {
     ReportError(failure->sqlstate, failure->message, sink);
-    return CopyOutcome::kFailed;
+    return CopyOutcome::Failed;
   }
   if ((!to_file || binary) && !FitsWireCount(read_types.size())) {
-    ReportError(sqlstate::PROGRAM_LIMIT_EXCEEDED,
+    ReportError(hyleon::common::kProgramLimitExceeded,
                 WireCountExceeded("COPY field count", read_types.size()), sink);
-    return CopyOutcome::kFailed;
+    return CopyOutcome::Failed;
   }
   const CopyOutRenderer renderer(statement, read_types, ExtraFloatDigits());
   if (!renderer.Supports(error)) {
     ReportError(error.sqlstate, error.message, sink);
-    return CopyOutcome::kFailed;
+    return CopyOutcome::Failed;
   }
 
   int file_descriptor = -1;
@@ -398,15 +400,15 @@ Session::CopyOutcome Session::StartCopyOut(const CopyRequest& parsed, MessageSin
     if (file_descriptor < 0) {
       const std::error_code open_error(errno, std::system_category());
       if (open_error == std::errc::file_exists) {
-        ReportError(sqlstate::IO_ERROR,
+        ReportError(hyleon::common::kIoError,
                     "could not write file \"" + statement.path + "\": the staging file \"" +
                         staged_path + "\" already exists",
                     sink);
       } else {
-        ReportError(sqlstate::UNDEFINED_FILE,
+        ReportError(hyleon::common::kUndefinedFile,
                     "could not open file \"" + statement.path + "\" for writing", sink);
       }
-      return CopyOutcome::kFailed;
+      return CopyOutcome::Failed;
     }
   } else {
     AppendCopyOutResponse(out_, binary ? CopyWireFormat::Binary : CopyWireFormat::Text,
@@ -423,35 +425,36 @@ Session::CopyOutcome Session::StartCopyOut(const CopyRequest& parsed, MessageSin
       close_failed = true;
     }
   }
-  if (payload_status != CopyOutPayloadStatus::kOk) {
+  if (payload_status != CopyOutPayloadStatus::Ok) {
     if (to_file) {
       std::error_code ignored;
       std::filesystem::remove(staged_path, ignored);
     }
     ReportError(payload_failure.sqlstate, payload_failure.message, sink);
-    return CopyOutcome::kFailed;
+    return CopyOutcome::Failed;
   }
   if (to_file) {
     if (close_failed) {
       std::error_code ignored;
       std::filesystem::remove(staged_path, ignored);
-      ReportError(sqlstate::IO_ERROR, "could not write file \"" + statement.path + "\"", sink);
-      return CopyOutcome::kFailed;
+      ReportError(hyleon::common::kIoError, "could not write file \"" + statement.path + "\"",
+                  sink);
+      return CopyOutcome::Failed;
     }
     std::error_code move_error;
     std::filesystem::rename(staged_path, statement.path, move_error);
     if (move_error) {
       std::error_code ignored;
       std::filesystem::remove(staged_path, ignored);
-      ReportError(sqlstate::IO_ERROR,
+      ReportError(hyleon::common::kIoError,
                   "could not write file \"" + statement.path + "\": " + move_error.message(), sink);
-      return CopyOutcome::kFailed;
+      return CopyOutcome::Failed;
     }
   } else {
     AppendCopyDone(out_);
   }
   AppendCommandComplete(out_, RowCountTag("COPY", exported));
-  return CopyOutcome::kHandled;
+  return CopyOutcome::Handled;
 }
 
 }

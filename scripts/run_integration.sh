@@ -88,15 +88,15 @@ run_pg_regress() {
   rm -rf "$pg_regress_data_root"
   mkdir -p "$data_dir/lake" "$data_dir/lake-ro" "$data_dir/copy" "$output_dir" \
     "$data_dir/scratch" "$data_dir/lance/test/.tmp" "$data_dir/video/test"
-  cp -R "$repo_root/src/physical_ai/lance/test/data" "$data_dir/lance/test/data"
-  cp -R "$repo_root/src/physical_ai/video/test/data" "$data_dir/video/test/data"
+  cp -R "$repo_root/tests/storage/data" "$data_dir/lance/test/data"
+  cp -R "$repo_root/tests/sql/functions/video/data" "$data_dir/video/test/data"
   for suite in "$regress_dir"/sql/*.sql; do
     mkdir -p "$data_dir/scratch/$(basename "$suite" .sql)/tmp"
   done
   printf 'id,note\n1,first\n2,second\n' >"$data_dir/copy/rows.csv"
   "$repo_root/integration_test/library/build_library.sh" "$data_dir/library" > /dev/null
 
-  cp -R "$repo_root/src/physical_ai/lance/test/data/test_data.lance" "$data_dir/lake-ro/items.lance"
+  cp -R "$repo_root/tests/storage/data/test_data.lance" "$data_dir/lake-ro/items.lance"
 
   launcher="$work_dir/pg_regress_psql.sh"
   cat >"$launcher" <<'LAUNCHER'
@@ -370,7 +370,7 @@ TOML
   report "ON CONFLICT without the key names what it needs" \
     "$(sql "INSERT INTO upserts VALUES ('d', 4) ON CONFLICT DO NOTHING;" | grep -c 'conflict columns' | report_count)"
 
-  frame="$repo/src/physical_ai/video/test/data/frames.h264"
+  frame="$repo/tests/sql/functions/video/data/frames.h264"
   report "an Annex-B frame decodes to a JPEG" \
     "$(sql "SELECT starts_with(hex(decode_h264_frame((SELECT content FROM read_blob('$frame')), 0)), 'FFD8FF')::INTEGER;" |
       grep -c '^1$' | report_count)"

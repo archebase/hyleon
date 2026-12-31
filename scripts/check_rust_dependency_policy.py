@@ -2,7 +2,7 @@
 """Gates the Rust dependency graph on registry provenance, licenses and lockfile agreement.
 
 `liblance_duckdb_ffi.a` is statically linked into the Hyleon extension and is built from the crates
-pinned in `src/physical_ai/lance/Cargo.lock`, but `verify:rust` reads none of that graph: `cargo fmt`
+pinned in `src/storage/Cargo.lock`, but `verify:rust` reads none of that graph: `cargo fmt`
 and `cargo clippy --no-deps` only see this repository's own Rust sources. A GPL or AGPL crate, a
 `git =` or `path =` dependency, and a lockfile that no longer matches `Cargo.toml` all merge green
 and ship inside the release artifact this repository publishes under Apache-2.0.
@@ -14,7 +14,7 @@ job, and the mode actually used is printed. The script calls no network command 
 only the Python standard library.
 
 Every package outside the workspace must come from a registry the policy lists. Cargo reports the
-canonical crates.io source even when `src/physical_ai/lance/.cargo/config.toml` replaces it with a
+canonical crates.io source even when `src/storage/.cargo/config.toml` replaces it with a
 mirror, so a `git =` or
 `path =` dependency, whose source is not a registry, is what fails. The `license` field is read as
 an SPDX expression: `AND` requires every operand to be allowed, `OR` (and cargo's legacy `/`
@@ -47,7 +47,7 @@ from pathlib import Path
 import gate_cli
 from gate_cli import GateError
 
-DEFAULT_MANIFEST = Path("src/physical_ai/lance/Cargo.toml")
+DEFAULT_MANIFEST = Path("src/storage/Cargo.toml")
 DEFAULT_POLICY = Path("scripts/rust-dependency-policy.toml")
 TOKEN = re.compile(r"\s+|[()/]|\bAND\b|\bOR\b|\bWITH\b|[A-Za-z0-9][A-Za-z0-9.+-]*")
 STDERR_TAIL = 10

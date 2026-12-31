@@ -48,7 +48,7 @@ def test_default_config_comes_from_packaged_hyleon_toml():
     assert 1 <= config.threads <= 32
     assert config.memory_limit == "8GB"
     assert config.temp_directory.endswith("hyleon/tmp")
-    assert config.grammar_extensions == ("physical_ai",)
+    assert config.grammar_extensions == ("hyleon",)
     assert config.settings.get("allow_community_extensions") is False
     assert config.object_store == ObjectStoreSettings()
 

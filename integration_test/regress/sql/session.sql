@@ -23,7 +23,7 @@ RESET application_name;
 -- The metadata store is opened once per process, from the deployment's TOML, and shared by every
 -- session. A session that sets one of its parameters either decides the registry for every other
 -- session or changes nothing, and both are refused while the statement runs (55P02) instead of
--- being stored and echoed. Merged from src/physical_ai/lance/test/sql/metadata_store_scope.test:
+-- being stored and echoed. Merged from tests/storage/sql/metadata_store_scope.test:
 -- the spec asserted that a second SET is refused because the store is already open; here the store
 -- is the deployment's from the first statement, so every SET is the second one. That includes the
 -- value the deployment opened with, which no longer has a "not a change" path, and RESET, which
@@ -48,6 +48,6 @@ SELECT database_name FROM duckdb_databases() WHERE database_name IN ('hyleon', '
 -- CREATE TABLE ... LOCATION, ALTER TABLE ... SET SCHEMA and the rest, so changing it is refused like the store.
 \set VERBOSITY sqlstate
 SET active_grammar_extensions = [];
-SET active_grammar_extensions = ['physical_ai'];
+SET active_grammar_extensions = ['hyleon'];
 RESET active_grammar_extensions;
 \set VERBOSITY default
