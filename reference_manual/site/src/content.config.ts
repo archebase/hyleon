@@ -21,7 +21,7 @@ export const collections = {
       }),
     }),
   }),
-  // UI strings; Starlight warns when the collection is missing. zh-CN falls back to
-  // Starlight built-in translations, en is the built-in default.
+  // UI strings; Starlight warns when the collection is missing. en is the root locale
+  // and zh-CN falls back to Starlight built-in translations.
   i18n: defineCollection({ loader: i18nLoader(), schema: i18nSchema() }),
 };
