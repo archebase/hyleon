@@ -488,9 +488,44 @@ void LanceSchemaEntry::InvalidateTableEntryDefaults() {
 }
 
 void LanceSchemaEntry::InvalidateSnapshotEntries() {
-  lock_guard<mutex> const guard(snapshot_entries_lock);
-  snapshot_entries.clear();
-  snapshot_name_entries.clear();
+  snapshot_cache.Clear();
+}
+
+LanceTableEntry* LanceSchemaEntry::SnapshotTableCache::LookupName(const string& name_key) {
+  lock_guard<mutex> const guard(lock);
+  auto found = names.find(name_key);
+  if (found == names.end()) {
+    return nullptr;
+  }
+  return found->second;
+}
+
+LanceTableEntry* LanceSchemaEntry::SnapshotTableCache::LookupKey(const string& key) {
+  lock_guard<mutex> const guard(lock);
+  auto found = entries.find(key);
+  if (found == entries.end()) {
+    return nullptr;
+  }
+  return found->second.get();
+}
+
+LanceTableEntry* LanceSchemaEntry::SnapshotTableCache::Insert(const string& key,
+                                                              const string& name_key,
+                                                              unique_ptr<LanceTableEntry> entry) {
+  lock_guard<mutex> const guard(lock);
+  auto [it, inserted] = entries.emplace(key, std::move(entry));
+  if (!inserted) {
+    return it->second.get();
+  }
+  auto* ptr = it->second.get();
+  names.emplace(name_key, ptr);
+  return ptr;
+}
+
+void LanceSchemaEntry::SnapshotTableCache::Clear() {
+  lock_guard<mutex> const guard(lock);
+  entries.clear();
+  names.clear();
 }
 
 void LanceSchemaEntry::InvalidateTableDefaults() {
@@ -504,24 +539,16 @@ optional_ptr<CatalogEntry> LanceSchemaEntry::LookupRegistryTable(ClientContext& 
                                                                  const string& name,
                                                                  int64_t snapshot_tsn) {
   const auto name_key = name + ":" + to_string(snapshot_tsn);
-  {
-    lock_guard<mutex> const guard(snapshot_entries_lock);
-    auto found = snapshot_name_entries.find(name_key);
-    if (found != snapshot_name_entries.end()) {
-      return found->second;
-    }
+  if (auto* cached = snapshot_cache.LookupName(name_key)) {
+    return cached;
   }
   ::hyleon::metadata::TableInfo row;
   if (!registry_catalog->store->LookupCatalogTable(RegistrySchemaId(), name, snapshot_tsn, row)) {
     return nullptr;
   }
   const auto key = to_string(row.id) + ":" + to_string(snapshot_tsn);
-  {
-    lock_guard<mutex> const guard(snapshot_entries_lock);
-    auto found = snapshot_entries.find(key);
-    if (found != snapshot_entries.end()) {
-      return found->second.get();
-    }
+  if (auto* cached = snapshot_cache.LookupKey(key)) {
+    return cached;
   }
   const auto path = LanceResolveRegistryLocation(registry_catalog->location, row.location);
   LanceResolvedStorageOptions const options(context, path);
@@ -539,14 +566,7 @@ optional_ptr<CatalogEntry> LanceSchemaEntry::LookupRegistryTable(ClientContext& 
     unreadable->SetDisplayUri(path);
     unreadable->SetRegistryMetadata(registry_catalog->store, row.id);
     unreadable->SetUnreadableDataset(LanceErrorText(LanceConsumeLastError()));
-    lock_guard<mutex> const guard(snapshot_entries_lock);
-    auto [it, inserted] = snapshot_entries.emplace(key, std::move(unreadable));
-    if (!inserted) {
-      return it->second.get();
-    }
-    auto* ptr = it->second.get();
-    snapshot_name_entries.emplace(name_key, ptr);
-    return ptr;
+    return snapshot_cache.Insert(key, name_key, std::move(unreadable));
   }
   CreateTableInfo info(*this, Identifier(row.name));
   info.internal = true;
@@ -565,14 +585,7 @@ optional_ptr<CatalogEntry> LanceSchemaEntry::LookupRegistryTable(ClientContext& 
   entry->SetRegistryMetadata(registry_catalog->store, row.id);
   entry->SetCoercedColumnNames(std::move(coerced));
   LanceApplyTableCommentMetadata(dataset.Handle(), *entry);
-  lock_guard<mutex> const guard(snapshot_entries_lock);
-  auto [it, inserted] = snapshot_entries.emplace(key, std::move(entry));
-  if (!inserted) {
-    return it->second.get();
-  }
-  auto* ptr = it->second.get();
-  snapshot_name_entries.emplace(name_key, ptr);
-  return ptr;
+  return snapshot_cache.Insert(key, name_key, std::move(entry));
 }
 
 void LanceSchemaEntry::Scan(ClientContext& context, CatalogType type,

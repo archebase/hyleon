@@ -73,6 +73,20 @@ public:
   void InvalidateSnapshotEntries();
 
 private:
+  class SnapshotTableCache {
+  public:
+    LanceTableEntry* LookupName(const string& name_key);
+    LanceTableEntry* LookupKey(const string& key);
+    LanceTableEntry* Insert(const string& key, const string& name_key,
+                            unique_ptr<LanceTableEntry> entry);
+    void Clear();
+
+  private:
+    mutex lock;
+    unordered_map<string, unique_ptr<LanceTableEntry>> entries;
+    unordered_map<string, LanceTableEntry*> names;
+  };
+
   void InvalidateTableDefaults();
 
   bool PrepareCreateTableDataset(ClientContext& context, CreateTableInfo& create_info,
@@ -89,9 +103,7 @@ private:
   shared_ptr<LanceRegistryCatalog> registry_catalog;
   ::hyleon::metadata::SchemaInfo registry_schema;
   DefaultGenerator* table_default_generator = nullptr;
-  mutex snapshot_entries_lock;
-  unordered_map<string, unique_ptr<LanceTableEntry>> snapshot_entries;
-  unordered_map<string, LanceTableEntry*> snapshot_name_entries;
+  SnapshotTableCache snapshot_cache;
 };
 
 }
