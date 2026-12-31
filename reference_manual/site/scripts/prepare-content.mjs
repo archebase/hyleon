@@ -25,10 +25,10 @@ import {
 } from "./lib/content.mjs";
 
 const pageSources = [
-  { dir: path.join(docsRoot, "zh"), target: "", label: "zh (handwritten)" },
-  { dir: path.join(docsRoot, "en"), target: "en", label: "en (handwritten)" },
-  { dir: path.join(docsRoot, "_generated", "pages", "zh"), target: "", label: "zh (generated)" },
-  { dir: path.join(docsRoot, "_generated", "pages", "en"), target: "en", label: "en (generated)" },
+  { dir: path.join(docsRoot, "en"), target: "", label: "en (handwritten)", lang: "en" },
+  { dir: path.join(docsRoot, "zh"), target: "zh", label: "zh (handwritten)", lang: "zh" },
+  { dir: path.join(docsRoot, "_generated", "pages", "en"), target: "", label: "en (generated)", lang: "en" },
+  { dir: path.join(docsRoot, "_generated", "pages", "zh"), target: "zh", label: "zh (generated)", lang: "zh" },
 ];
 
 /**
@@ -64,6 +64,67 @@ function isPage(file) {
   return /\.(md|mdx)$/.test(file) && !path.basename(file).startsWith("_");
 }
 
+function routeKey(pathname) {
+  if (pathname === "" || pathname === "/") return "/";
+  const normalized = pathname.startsWith("/") ? pathname : "/" + pathname;
+  return normalized.replace(/\/+$/, "") || "/";
+}
+
+function collectRoutes() {
+  const routes = new Set(["/"]);
+  for (const source of pageSources) {
+    if (!fs.existsSync(source.dir)) continue;
+    for (const file of walkFiles(source.dir, isPage)) {
+      const rel = path.relative(source.dir, file).split(path.sep).join("/");
+      const noext = rel.replace(/\.mdx?$/, "");
+      const route = noext === "index" ? "/" : noext.endsWith("/index") ? "/" + noext.slice(0, -6) : "/" + noext;
+      routes.add(routeKey(route));
+    }
+  }
+  return routes;
+}
+
+function rewriteLocaleUrl(url, lang, routes) {
+  if (!url.startsWith("/") || url.startsWith("//")) return url;
+  const match = /^([^?#]*)([?#].*)?$/.exec(url);
+  const pathname = match[1];
+  const suffix = match[2] || "";
+  if (lang === "en") {
+    if (pathname === "/en" || pathname.startsWith("/en/")) {
+      return (pathname === "/en" ? "/" : pathname.slice(3)) + suffix;
+    }
+    return url;
+  }
+  if (pathname === "/zh" || pathname.startsWith("/zh/")) return url;
+  if (!routes.has(routeKey(pathname))) return url;
+  if (pathname === "/") return "/zh/" + suffix;
+  return "/zh" + pathname + suffix;
+}
+
+/**
+ * Source pages keep their locale-relative prefixes (`/` for Chinese, `/en/` for English).
+ * Translate them to the published locale paths: English at `/` and Chinese at `/zh/`.
+ */
+function applyLocaleToMarkdown(source, lang, routes) {
+  let fence = null;
+  return source
+    .split("\n")
+    .map((line) => {
+      const fenceMatch = /^\s*(```+|~~~+)/.exec(line);
+      if (fenceMatch) {
+        if (fence === null) fence = fenceMatch[1][0];
+        else if (fenceMatch[1][0] === fence) fence = null;
+        return line;
+      }
+      if (fence !== null) return line;
+      return line
+        .replace(/(\]\(\s*)(\/(?!\/)[^)\s]+)/g, (_, pre, url) => pre + rewriteLocaleUrl(url, lang, routes))
+        .replace(/((?:src|href)=")(\/(?!\/)[^"]*)(")/g, (_, pre, url, post) => pre + rewriteLocaleUrl(url, lang, routes) + post)
+        .replace(/^(\s+(?:link|url|href):\s*)(\/(?!\/)[^\s]+)/, (_, pre, url) => pre + rewriteLocaleUrl(url, lang, routes));
+    })
+    .join("\n");
+}
+
 function main() {
   const base = basePath();
   console.log("prepare-content: docs root = " + docsRoot);
@@ -71,6 +132,7 @@ function main() {
 
   fs.rmSync(contentDir, { recursive: true, force: true });
   ensureDir(contentDir);
+  const routes = collectRoutes();
 
   const written = new Map();
   const collisions = [];
@@ -93,7 +155,7 @@ function main() {
       }
       let raw = fs.readFileSync(file, "utf8");
       if (path.basename(file).replace(/\.mdx?$/, "") === "index" && rel.split(path.sep).length > 1) {
-        raw = normalizeIndexFrontmatter(raw, source.target === "en");
+        raw = normalizeIndexFrontmatter(raw, source.lang === "en");
       }
       const cleaned = stripRenderOnlyDirectives(raw);
       stripped += cleaned.removed;
@@ -103,7 +165,8 @@ function main() {
         cleaned.body = anchored.body;
         anchors += anchored.injected;
       }
-      const rewritten = applyBaseToMarkdown(applyBaseToFrontmatter(cleaned.body, base), base);
+      const localized = applyLocaleToMarkdown(cleaned.body, source.lang, routes);
+      const rewritten = applyBaseToMarkdown(applyBaseToFrontmatter(localized, base), base);
       ensureDir(path.dirname(target));
       fs.writeFileSync(target, rewritten);
       written.set(target, source.label);

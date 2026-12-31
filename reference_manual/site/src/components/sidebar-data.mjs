@@ -2,8 +2,8 @@
 //
 // Starlight writes the whole navigation tree into every page (about 25 KB of markup per
 // page, ~14 MB across the manual) and only the `aria-current` attribute differs between
-// pages. The tree is serialized once per locale into `sidebar-tree.json` (root) and
-// `en/sidebar-tree.json` (English), shared cached assets under the site root, and rebuilt
+// pages. The tree is serialized once per locale into `sidebar-tree.json` (English root)
+// and `zh/sidebar-tree.json` (Chinese), shared cached assets under the site root, and rebuilt
 // in the browser by the script in SidebarTree.astro.
 //
 // Serialized shape:
