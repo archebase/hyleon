@@ -13,4 +13,4 @@ The manual is a product surface. The site turns committed content into a searcha
 - Generated pages come from committed sources and verification data; checks fail when they drift.
 - Prefer static output and build-time processing over client-side JavaScript or runtime dependencies.
 - Keep the published artifact within the hosting limit and make builds deterministic.
-- Build, check, and publish through the package scripts and `.github/workflows/docs.yml`.
+- Build, check, and publish through the package scripts and `.github/workflows/reference-manual.yml`.
