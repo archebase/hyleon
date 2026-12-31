@@ -176,8 +176,7 @@ void LanceApplySamplingAndFilterPushdown(LanceScanGlobalState& scan_state,
     scan_state.filter_pushed_down = false;
     scan_state.lance_filter_ir.clear();
 
-    scan_state.use_dataset_scanner = true;
-    scan_state.max_threads = 1;
+    scan_state.UseDatasetScanner();
   } else {
     auto table_filters =
         BuildLanceTableFilterIRParts(bind_data.names, bind_data.types, input, false);
@@ -248,14 +247,7 @@ bool LanceApplyTakeRowIdsScan(LanceScanGlobalState& scan_state,
   if (bind_data.limit_offset_pushed_down) {
     throw IOException("Lance point lookup does not support limit/offset pushdown");
   }
-  scan_state.lance_filter_ir.clear();
-  scan_state.filter_pushed_down = false;
-  scan_state.pushed_predicates.clear();
-  scan_state.rejected_predicates.clear();
-  scan_state.use_dataset_scanner = true;
-  scan_state.use_dataset_take = true;
-  scan_state.max_threads = 1;
-  scan_state.take_row_ids = bind_data.take_row_ids;
+  scan_state.UseTakeRowIdsScan(bind_data.take_row_ids);
   return true;
 }
 
@@ -269,24 +261,18 @@ bool LanceApplyRowIdPointLookupScan(LanceScanGlobalState& scan_state,
       break;
     }
   }
+  vector<uint64_t> take_row_ids;
   if (row_id_col_idx == DConstants::INVALID_INDEX || !input.filters ||
-      !TryExtractTakeRowIdsFromFilters(*input.filters, row_id_col_idx, scan_state.take_row_ids)) {
+      !TryExtractTakeRowIdsFromFilters(*input.filters, row_id_col_idx, take_row_ids)) {
     return false;
   }
   if (scan_state.sampling_pushed_down) {
-    scan_state.take_row_ids.clear();
     return false;
   }
   if (bind_data.limit_offset_pushed_down) {
     throw IOException("Lance point lookup does not support limit/offset pushdown");
   }
-  scan_state.lance_filter_ir.clear();
-  scan_state.filter_pushed_down = false;
-  scan_state.pushed_predicates.clear();
-  scan_state.rejected_predicates.clear();
-  scan_state.use_dataset_scanner = true;
-  scan_state.use_dataset_take = true;
-  scan_state.max_threads = 1;
+  scan_state.UseTakeRowIdsScan(std::move(take_row_ids));
   return true;
 }
 
@@ -484,13 +470,11 @@ bool LanceApplyDatasetScannerEarlyExit(LanceScanGlobalState& scan_state,
     if (input.filters && input.filters->HasFilters() && !scan_state.filter_pushed_down) {
       throw IOException("Lance limit/offset pushdown requires filter pushdown");
     }
-    scan_state.use_dataset_scanner = true;
-    scan_state.max_threads = 1;
+    scan_state.UseDatasetScanner();
     return true;
   }
   if (scan_state.sampling_pushed_down) {
-    scan_state.use_dataset_scanner = true;
-    scan_state.max_threads = 1;
+    scan_state.UseDatasetScanner();
     return true;
   }
   return false;
@@ -599,8 +583,7 @@ void LanceApplySmallFragmentScanner(ClientContext& context, LanceScanGlobalState
   }
 
   scan_state.small_fragment_scanner = true;
-  scan_state.use_dataset_scanner = true;
-  scan_state.max_threads = 1;
+  scan_state.UseDatasetScanner();
   scan_state.fragment_readahead =
       LanceReadaheadSetting(context, kLanceOptionSmallFragmentReadahead);
 }
@@ -630,8 +613,7 @@ unique_ptr<GlobalTableFunctionState> LanceScanInitGlobal(ClientContext& context,
         !scan_state.filter_pushed_down) {
       throw IOException("Lance limit/offset pushdown requires filter pushdown");
     }
-    scan_state.use_dataset_scanner = true;
-    scan_state.max_threads = 1;
+    scan_state.UseDatasetScanner();
     return state;
   }
 
@@ -655,8 +637,7 @@ unique_ptr<GlobalTableFunctionState> LanceScanInitGlobal(ClientContext& context,
   }
 
   if (!scan_state.lance_filter_ir.empty() && LanceHasScalarIndexedFilterColumn(bind_data, input)) {
-    scan_state.use_dataset_scanner = true;
-    scan_state.max_threads = 1;
+    scan_state.UseDatasetScanner();
     return state;
   }
 
