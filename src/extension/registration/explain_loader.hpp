@@ -5,7 +5,8 @@ namespace duckdb {
 class ExtensionLoader;
 }
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
+using namespace ::duckdb;
 
 void RegisterExplain(ExtensionLoader& loader);
 

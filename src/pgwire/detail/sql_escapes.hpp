@@ -8,7 +8,7 @@
 #include "hyleon/common/text/hex.hpp"
 #include "hyleon/common/text/sql_quote.hpp"
 #include "hyleon/common/text/utf8.hpp"
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

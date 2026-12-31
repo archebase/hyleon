@@ -65,7 +65,7 @@ public:
   bool ChangedRow(std::string_view statement = "the statement");
   bool IsDuplicate();
   std::string Error();
-  ::hyleon::common::failure::FailureReport ErrorReport();
+  ::hyleon::common::FailureReport ErrorReport();
 
 private:
   void Prepare();
@@ -283,8 +283,8 @@ private:
   [[nodiscard]] bool TransactionOpen() const;
   duckdb::Connection& Conn();
   bool RebuildConnection(std::string& failure);
-  ::hyleon::common::failure::FailureReport CleanupTransaction();
-  ::hyleon::common::failure::FailureReport RollbackTransaction();
+  ::hyleon::common::FailureReport CleanupTransaction();
+  ::hyleon::common::FailureReport RollbackTransaction();
   bool TryExecute(const std::string& statement_text, std::string& failure);
   bool TryExecuteCommit(std::string& failure);
   void Execute(const std::string& statement_text);

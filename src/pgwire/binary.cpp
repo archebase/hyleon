@@ -23,7 +23,7 @@
 #include "hyleon/pgwire/copy.hpp"
 #include "hyleon/pgwire/protocol.hpp"
 #include "hyleon/pgwire/types.hpp"
-using namespace ::hyleon::common::bytes;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -62,11 +62,11 @@ BinaryValueStatus EncodeInteger(int64_t value, std::string& out) {
     return BinaryValueStatus::ValueOutOfRange;
   }
   if constexpr (sizeof(T) == sizeof(uint16_t)) {
-    ::hyleon::common::bytes::WriteBigEndianU16(out, static_cast<uint16_t>(value));
+    ::hyleon::common::WriteBigEndianU16(out, static_cast<uint16_t>(value));
   } else if constexpr (sizeof(T) == sizeof(uint32_t)) {
-    ::hyleon::common::bytes::WriteBigEndianU32(out, static_cast<uint32_t>(value));
+    ::hyleon::common::WriteBigEndianU32(out, static_cast<uint32_t>(value));
   } else {
-    ::hyleon::common::bytes::WriteBigEndianU64(out, static_cast<uint64_t>(value));
+    ::hyleon::common::WriteBigEndianU64(out, static_cast<uint64_t>(value));
   }
   return BinaryValueStatus::Ok;
 }
@@ -87,11 +87,11 @@ BinaryValueStatus ReadInteger(std::string_view payload, CopyValue& value, CopyVa
   }
   T encoded = 0;
   if constexpr (sizeof(T) == sizeof(uint16_t)) {
-    encoded = static_cast<T>(::hyleon::common::bytes::ReadBigEndianU16(payload, 0));
+    encoded = static_cast<T>(::hyleon::common::ReadBigEndianU16(payload, 0));
   } else if constexpr (sizeof(T) == sizeof(uint32_t)) {
-    encoded = static_cast<T>(::hyleon::common::bytes::ReadBigEndianU32(payload, 0));
+    encoded = static_cast<T>(::hyleon::common::ReadBigEndianU32(payload, 0));
   } else {
-    encoded = static_cast<T>(::hyleon::common::bytes::ReadBigEndianU64(payload, 0));
+    encoded = static_cast<T>(::hyleon::common::ReadBigEndianU64(payload, 0));
   }
   value.kind = kind;
   value.integer = static_cast<int64_t>(encoded);
@@ -108,27 +108,27 @@ BinaryValueStatus ReadInteger(std::string_view payload, CopyValue& value, CopyVa
 }
 
 uint16_t ReadBigEndianUInt16(std::string_view bytes, size_t offset) {
-  return ::hyleon::common::bytes::ReadBigEndianU16(bytes, offset);
+  return ::hyleon::common::ReadBigEndianU16(bytes, offset);
 }
 
 uint32_t ReadBigEndianUInt32(std::string_view bytes, size_t offset) {
-  return ::hyleon::common::bytes::ReadBigEndianU32(bytes, offset);
+  return ::hyleon::common::ReadBigEndianU32(bytes, offset);
 }
 
 uint64_t ReadBigEndianUInt64(std::string_view bytes, size_t offset) {
-  return ::hyleon::common::bytes::ReadBigEndianU64(bytes, offset);
+  return ::hyleon::common::ReadBigEndianU64(bytes, offset);
 }
 
 void AppendBigEndian16(std::string& out, uint16_t value) {
-  ::hyleon::common::bytes::WriteBigEndianU16(out, value);
+  ::hyleon::common::WriteBigEndianU16(out, value);
 }
 
 void AppendBigEndian32(std::string& out, uint32_t value) {
-  ::hyleon::common::bytes::WriteBigEndianU32(out, value);
+  ::hyleon::common::WriteBigEndianU32(out, value);
 }
 
 void AppendBigEndian64(std::string& out, uint64_t value) {
-  ::hyleon::common::bytes::WriteBigEndianU64(out, value);
+  ::hyleon::common::WriteBigEndianU64(out, value);
 }
 
 bool SupportsBinaryType(uint32_t type_oid) {

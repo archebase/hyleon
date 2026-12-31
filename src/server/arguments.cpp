@@ -7,7 +7,7 @@
 #include <string_view>
 
 #include "hyleon/common/text/ascii_case.hpp"
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 namespace hyleon::server {
 
@@ -24,11 +24,11 @@ void PrintUsage(std::string_view program, std::ostream& out) {
 }
 
 bool ParseRole(std::string_view value, ServerRole& role) {
-  if (::hyleon::common::text::EqualFold(value, "coordinator")) {
+  if (::hyleon::common::EqualFold(value, "coordinator")) {
     role = ServerRole::Coordinator;
     return true;
   }
-  if (::hyleon::common::text::EqualFold(value, "worker")) {
+  if (::hyleon::common::EqualFold(value, "worker")) {
     role = ServerRole::Worker;
     return true;
   }

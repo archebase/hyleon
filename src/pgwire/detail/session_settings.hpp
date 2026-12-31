@@ -20,7 +20,7 @@
 
 namespace hyleon::pgwire {
 
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 enum class SettingOwner : unsigned char {
   Session,

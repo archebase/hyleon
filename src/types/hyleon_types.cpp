@@ -1,4 +1,4 @@
-#include "duckdb/hyleon/types/hyleon_types.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
@@ -19,9 +19,10 @@
 #include <span>
 #include <string_view>
 #include <utility>
-using namespace ::hyleon::common::bytes;
+using namespace ::hyleon::common;
 
-namespace duckdb::hyleon::types {
+using namespace ::duckdb;
+namespace hyleon::types {
 
 namespace {
 

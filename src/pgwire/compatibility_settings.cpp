@@ -10,7 +10,7 @@
 #include "detail/session_settings.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/bool_text.hpp"
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 namespace {

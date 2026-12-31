@@ -4,56 +4,57 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "duckdb/hyleon/extension/session_option.hpp"
-#include "duckdb/hyleon/storage/lance/dataset/json_arrow.hpp"
-#include "duckdb/hyleon/storage/lance/lance_common.hpp"
-#include "duckdb/hyleon/storage/lance/sql/analyze.hpp"
-#include "duckdb/hyleon/storage/lance/sql/lance_metadata_store.hpp"
-#include "duckdb/hyleon/storage/lance/sql/secrets.hpp"
+#include "hyleon/extension/session_option.hpp"
+#include "hyleon/storage/dataset/json_arrow.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/sql/analyze.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
+#include "hyleon/storage/sql/secrets.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "lance_grammar.hpp"
-namespace duckdb::hyleon::storage::lance::dataset {}
-using namespace duckdb::hyleon::storage::lance::dataset;
-namespace duckdb::hyleon::storage::lance::sql {}
-using namespace duckdb::hyleon::storage::lance::sql;
-namespace duckdb::hyleon::extension {}
-using namespace duckdb::hyleon::extension;
-using namespace duckdb::hyleon::storage::lance;
+using namespace ::duckdb;
+namespace hyleon::storage {}
+using namespace hyleon::storage;
+namespace hyleon::storage {}
+using namespace hyleon::storage;
+namespace hyleon::extension {}
+using namespace hyleon::extension;
+using namespace hyleon::storage;
 
-namespace duckdb::hyleon::operators::lance {
+namespace hyleon::sql {
 void RegisterLanceScan(ExtensionLoader& loader);
 void RegisterLanceScanOptimizer(DBConfig& config);
 }
-namespace duckdb::hyleon::storage::lance::index {
+namespace hyleon::storage {
 void RegisterLanceSearch(ExtensionLoader& loader);
 void RegisterLanceIndex(DBConfig& config, ExtensionLoader& loader);
 }
-namespace duckdb::hyleon::storage::lance::transaction {
+namespace hyleon::storage {
 void RegisterLanceWrite(ExtensionLoader& loader);
 }
-namespace duckdb::hyleon::storage::lance::maintenance {
+namespace hyleon::storage {
 void RegisterLanceMaintenance(ExtensionLoader& loader);
 void InitializeLanceMaintenancePlan();
 }
-namespace duckdb::hyleon::storage::lance::sql {
+namespace hyleon::storage {
 void RegisterLanceReplacement(DBConfig& config);
 }
-namespace duckdb::hyleon::storage::lance::catalog {
+namespace hyleon::storage {
 void InitializeHyleonCatalogPlan();
 }
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
 
 void RegisterLanceStorage(DBConfig& config);
 
 namespace {
 
 void RegisterInternal(ExtensionLoader& loader) {
-  ::duckdb::hyleon::operators::lance::RegisterLanceScan(loader);
-  ::duckdb::hyleon::storage::lance::index::RegisterLanceSearch(loader);
-  ::duckdb::hyleon::storage::lance::transaction::RegisterLanceWrite(loader);
-  ::duckdb::hyleon::storage::lance::maintenance::RegisterLanceMaintenance(loader);
+  ::hyleon::sql::RegisterLanceScan(loader);
+  ::hyleon::storage::RegisterLanceSearch(loader);
+  ::hyleon::storage::RegisterLanceWrite(loader);
+  ::hyleon::storage::RegisterLanceMaintenance(loader);
 }
 
 }
@@ -64,16 +65,16 @@ void RegisterLance(ExtensionLoader& loader) {
   auto& instance = loader.GetDatabaseInstance();
   RegisterLanceSecrets(instance);
   auto& config = DBConfig::GetConfig(instance);
-  duckdb::hyleon::extension::RegisterSessionOptions(config, LANCE_OPTIONS());
-  duckdb::hyleon::extension::RegisterSessionOptions(config, CACHE_OPTIONS());
+  hyleon::extension::RegisterSessionOptions(config, LANCE_OPTIONS());
+  hyleon::extension::RegisterSessionOptions(config, CACHE_OPTIONS());
   RegisterLanceJsonArrow(config);
-  ::duckdb::hyleon::operators::lance::RegisterLanceScanOptimizer(config);
+  ::hyleon::sql::RegisterLanceScanOptimizer(config);
   RegisterMetadataOptions(config);
   RegisterLanceStorage(config);
-  ::duckdb::hyleon::storage::lance::sql::RegisterLanceReplacement(config);
-  ::duckdb::hyleon::storage::lance::index::RegisterLanceIndex(config, loader);
-  ::duckdb::hyleon::storage::lance::maintenance::InitializeLanceMaintenancePlan();
-  ::duckdb::hyleon::storage::lance::catalog::InitializeHyleonCatalogPlan();
+  ::hyleon::storage::RegisterLanceReplacement(config);
+  ::hyleon::storage::RegisterLanceIndex(config, loader);
+  ::hyleon::storage::InitializeLanceMaintenancePlan();
+  ::hyleon::storage::InitializeHyleonCatalogPlan();
   InitializeHyleonAnalyzePlan();
   RegisterLanceGrammar(instance);
 }

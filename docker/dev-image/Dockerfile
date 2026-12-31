@@ -94,7 +94,7 @@ ENV RUSTUP_UPDATE_ROOT=${RUSTUP_DIST_SERVER}/rustup
 
 COPY --from=tools /usr/local/rustup/ /usr/local/rustup/
 COPY --from=tools /usr/local/cargo/bin/ /usr/local/cargo/bin/
-COPY src/storage/lance/rust-toolchain.toml /tmp/rust-toolchain.toml
+COPY src/storage/rust-toolchain.toml /tmp/rust-toolchain.toml
 RUN set -eux; \
     if ! rustc --version | grep -q " ${RUST_TOOLCHAIN}"; then \
       curl -fLsS --retry 5 --retry-all-errors -o /tmp/rustup-init \

@@ -1,33 +1,34 @@
 #include "ai_loader.hpp"
 #include <utility>
 #include "duckdb.hpp"
-#include "duckdb/hyleon/functions/ai/ai_image_arguments.hpp"
-#include "duckdb/hyleon/functions/ai/ai_internal.hpp"
-#include "duckdb/hyleon/functions/ai/ai_options.hpp"
-#include "duckdb/hyleon/functions/ai/ai_provider_config_cache.hpp"
-#include "duckdb/hyleon/operators/ai/ai_optimizer_extension.hpp"
-#include "duckdb/hyleon/types/hyleon_types.hpp"
+#include "hyleon/sql/functions/ai_image_arguments.hpp"
+#include "hyleon/sql/functions/ai_internal.hpp"
+#include "hyleon/sql/functions/ai_options.hpp"
+#include "hyleon/sql/functions/ai_provider_config_cache.hpp"
+#include "hyleon/sql/optimizer/ai_optimizer_extension.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/hyleon/extension/scalar_function_factory.hpp"
-#include "duckdb/hyleon/functions/ai/ai_provider_secrets.hpp"
-#include "duckdb/hyleon/storage/lance/sql/secrets.hpp"
+#include "hyleon/extension/scalar_function_factory.hpp"
+#include "hyleon/sql/functions/ai_provider_secrets.hpp"
+#include "hyleon/storage/sql/secrets.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
-using namespace duckdb::hyleon::storage::lance::sql;
-namespace duckdb::hyleon::extension {}
-using namespace duckdb::hyleon::extension;
-namespace duckdb::hyleon::functions::ai {}
-using namespace duckdb::hyleon::functions::ai;
-namespace duckdb::hyleon::operators::ai {}
-using namespace duckdb::hyleon::operators::ai;
-using namespace duckdb::hyleon::storage::lance;
-namespace duckdb::hyleon::types {}
-using namespace duckdb::hyleon::types;
+using namespace hyleon::storage;
+using namespace ::duckdb;
+namespace hyleon::extension {}
+using namespace hyleon::extension;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
+using namespace hyleon::storage;
+namespace hyleon::types {}
+using namespace hyleon::types;
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
 
 namespace {
 
@@ -40,10 +41,10 @@ bool ReadPromptArguments(DataChunk& args, idx_t row, vector<string>& arguments,
   arguments.clear();
   arguments.reserve(last_argument_column - first_argument_column);
   for (idx_t column = first_argument_column; column < last_argument_column; column++) {
-    if (duckdb::hyleon::types::RowIsNull(args, column, row)) {
+    if (hyleon::types::RowIsNull(args, column, row)) {
       return false;
     }
-    arguments.push_back(duckdb::hyleon::types::ReadString(args, column, row));
+    arguments.push_back(hyleon::types::ReadString(args, column, row));
   }
   return true;
 }
@@ -110,7 +111,7 @@ void RunAIPredBatch(DataChunk& args, ExpressionState& state, Vector& result) {
   bool shared_system = true;
   for (idx_t row = 0; row < args.size(); row++) {
     const auto system_prompt = ReadRowSystemPrompt(args, row, has_options);
-    if (duckdb::hyleon::types::RowIsNull(args, 0, row)) {
+    if (hyleon::types::RowIsNull(args, 0, row)) {
       result.SetValue(row, Value(LogicalType::BOOLEAN));
       continue;
     }
@@ -121,7 +122,7 @@ void RunAIPredBatch(DataChunk& args, ExpressionState& state, Vector& result) {
     if (!prompts.empty() && system_prompt != system_prompts.front()) {
       shared_system = false;
     }
-    prompts.push_back(RenderAIPrompt(duckdb::hyleon::types::ReadString(args, 0, row), arguments));
+    prompts.push_back(RenderAIPrompt(hyleon::types::ReadString(args, 0, row), arguments));
     system_prompts.push_back(system_prompt);
     rows.push_back(row);
   }
@@ -160,14 +161,14 @@ void RunAIScalar(DataChunk& args, ExpressionState& state, Vector& result, AIResu
     const auto system_prompt = ReadRowSystemPrompt(args, row, has_options);
     string schema;
     if (prompt_column > 0) {
-      if (duckdb::hyleon::types::RowIsNull(args, 0, row)) {
+      if (hyleon::types::RowIsNull(args, 0, row)) {
         result.SetValue(row, NullAIResult(kind));
         continue;
       }
-      schema = duckdb::hyleon::types::ReadString(args, 0, row);
+      schema = hyleon::types::ReadString(args, 0, row);
     }
 
-    if (duckdb::hyleon::types::RowIsNull(args, prompt_column, row)) {
+    if (hyleon::types::RowIsNull(args, prompt_column, row)) {
       result.SetValue(row, NullAIResult(kind));
       continue;
     }
@@ -182,7 +183,7 @@ void RunAIScalar(DataChunk& args, ExpressionState& state, Vector& result, AIResu
     }
 
     auto prompt =
-        RenderAIPrompt(duckdb::hyleon::types::ReadString(args, prompt_column, row), arguments);
+        RenderAIPrompt(hyleon::types::ReadString(args, prompt_column, row), arguments);
     if (kind == AIResultKind::BOOL) {
       result.SetValue(
           row, Value::BOOLEAN(ExecuteAIPred(context, *config, prompt, images, system_prompt)));
@@ -195,7 +196,7 @@ void RunAIScalar(DataChunk& args, ExpressionState& state, Vector& result, AIResu
 
 ScalarFunction MakeAiFunctionWithArgs(const string& name, vector<LogicalType> arguments,
                                       LogicalType return_type, AIResultKind kind, bool with_image) {
-  auto function = duckdb::hyleon::extension::MakeScalarFunction(
+  auto function = hyleon::extension::MakeScalarFunction(
       name, std::move(arguments), std::move(return_type),
       [kind, with_image](DataChunk& args, ExpressionState& state, Vector& result) {
         RunAIScalar(args, state, result, kind, with_image);
@@ -213,7 +214,7 @@ void RunAIRefreshConfig(DataChunk& args, ExpressionState& state, Vector& result)
 }
 
 ScalarFunction MakeAiRefreshConfigFunction() {
-  auto function = duckdb::hyleon::extension::MakeScalarFunction(
+  auto function = hyleon::extension::MakeScalarFunction(
       kAiFuncRefreshConfig, {}, LogicalType::BOOLEAN,
       [](DataChunk& args, ExpressionState& state, Vector& result) {
         RunAIRefreshConfig(args, state, result);
@@ -245,7 +246,7 @@ void RegisterAIFunctions(ExtensionLoader& loader) {
 void InvalidateAIConfig(ClientContext& context, SetScope scope, Value& parameter) {
   (void)scope;
   (void)parameter;
-  ::duckdb::hyleon::functions::ai::InvalidateAIConfig(context);
+  ::hyleon::sql::InvalidateAIConfig(context);
 }
 
 void RegisterAI(ExtensionLoader& loader) {

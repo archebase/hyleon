@@ -1,13 +1,13 @@
 #include "duckdb/planner/planner_extension.hpp"
 
-#include "duckdb/hyleon/auth/access_control.hpp"
+#include "hyleon/auth/access_control.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
-#include "duckdb/hyleon/operators/lance/scan_bind_data.hpp"
-#include "duckdb/hyleon/storage/lance/catalog/table_entry.hpp"
-#include "duckdb/hyleon/storage/lance/sql/lance_metadata_store.hpp"
+#include "hyleon/sql/operators/scan_bind_data.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_attach.hpp"
@@ -54,19 +54,19 @@
 #include "hyleon/pgwire/security_observability.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
 
-using namespace duckdb::hyleon::storage::lance::catalog;
-namespace duckdb::hyleon::storage::lance::sql {}
-using namespace duckdb::hyleon::storage::lance::sql;
-namespace duckdb::hyleon::operators::lance {}
-using namespace duckdb::hyleon::operators::lance;
-using namespace duckdb::hyleon::storage::lance;
+using namespace hyleon::storage;
+using namespace ::duckdb;
+namespace hyleon::storage {}
+using namespace hyleon::storage;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
+using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 #include "detail/access_control_detail.hpp"
 
-namespace duckdb::hyleon::auth {
+namespace hyleon::auth {
 
-namespace detail {
 
 using duckdb::ClientContext;
 using duckdb::PermissionException;
@@ -204,9 +204,7 @@ bool CheckExplicitPrivilege(MetadataStore& store, const std::vector<int64_t>& ef
   });
 }
 
-}
 
-using namespace detail;
 
 bool IsInternalSession(ClientContext& context) {
   const auto* identity = FindSessionIdentity(context);
@@ -240,10 +238,10 @@ std::optional<int64_t> CurrentRoleId(ClientContext& context) {
 
 MetadataStore& RequireMetadataStore(ClientContext& context) {
   try {
-    if (!duckdb::hyleon::storage::lance::sql::MetadataStoreConfigured(context)) {
+    if (!hyleon::storage::MetadataStoreConfigured(context)) {
       throw PermissionException("permission denied: the metadata store is not configured");
     }
-    return duckdb::hyleon::storage::lance::sql::GetAuthMetadataStore(context);
+    return hyleon::storage::GetAuthMetadataStore(context);
   } catch (const PermissionException&) {
     LogDenial(context, AuthorizationRoleName(context), "operation", 0, "METADATA");
     throw;

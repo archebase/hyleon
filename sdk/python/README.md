@@ -12,7 +12,7 @@ Build a wheel with the native libraries from the repository root:
     cmake --build build/release --target hyleon
     cd sdk/python
     scripts/build_wheel.sh \
-        --lib ../../build/release/src/embedding/libhyleon.so \
+        --lib ../../build/release/src/c_api/libhyleon.so \
         --duckdb-lib ../../build/release/vendor/duckdb/src/libduckdb.so
     pip install dist/hyleon_python-*.whl
 

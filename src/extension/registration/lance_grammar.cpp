@@ -1,19 +1,19 @@
 #include "lance_grammar.hpp"
 
-#include "duckdb/hyleon/auth/role_grammar.hpp"
-#include "duckdb/hyleon/functions/library/function_grammar.hpp"
-#include "hyleon/common/detail/statement_grammar.hpp"
+#include "hyleon/auth/role_grammar.hpp"
+#include "hyleon/sql/functions/function_grammar.hpp"
+#include "hyleon/sql/parser/statement_grammar.hpp"
 
 #include "duckdb/parser/grammar_extension.hpp"
 
 #include <utility>
-namespace duckdb::hyleon::auth {}
-using namespace duckdb::hyleon::auth;
-namespace duckdb::hyleon::functions::library {}
-using namespace duckdb::hyleon::functions::library;
-using namespace ::hyleon::common::detail;
+using namespace ::duckdb;
+namespace hyleon::auth {}
+using namespace hyleon::auth;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
 namespace {
 
 class LanceGrammarExtension final : public GrammarExtension {

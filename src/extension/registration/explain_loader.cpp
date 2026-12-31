@@ -1,14 +1,15 @@
 #include "explain_loader.hpp"
 
-#include "duckdb/hyleon/operators/explain/explain_tree_renderer.hpp"
+#include "hyleon/sql/operators/explain_tree_renderer.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/profiler_extension.hpp"
-namespace duckdb::hyleon::operators::explain {}
-using namespace duckdb::hyleon::operators::explain;
+using namespace ::duckdb;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
 
 namespace {
 

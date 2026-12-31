@@ -10,7 +10,7 @@
 
 namespace hyleon::pgwire {
 
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 struct ScannedQuote {
   size_t end = 0;

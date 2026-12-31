@@ -19,7 +19,7 @@
 #include "hyleon/pgwire/copy.hpp"
 #include "hyleon/pgwire/protocol.hpp"
 #include "hyleon/pgwire/types.hpp"
-using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

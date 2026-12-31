@@ -34,7 +34,7 @@
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 #include "../detail/catalog_compat_internal.hpp"
 
 namespace hyleon::pgwire::detail {
@@ -67,7 +67,7 @@ void CreateBareNumeric(duckdb::CatalogTransaction transaction,
                                   duckdb::ScalarFunction::NopFunction);
   function.SetResolveTypesCallback(ResolveBareNumeric);
   duckdb::CreateScalarFunctionInfo info(function);
-  ::hyleon::common::detail::RegisterHelperFunction(*transaction.db, info, "__hyleon_numeric");
+  ::hyleon::common::RegisterHelperFunction(*transaction.db, info, "__hyleon_numeric");
 }
 
 void CreatePgCatalogType(duckdb::CatalogTransaction transaction, duckdb::SchemaCatalogEntry& schema,
@@ -80,7 +80,7 @@ void CreatePgCatalogType(duckdb::CatalogTransaction transaction, duckdb::SchemaC
 void CreatePgCatalogParsedMacro(duckdb::CatalogTransaction transaction,
                                 duckdb::SchemaCatalogEntry& schema, const std::string& name,
                                 const std::string& definition) {
-  const std::string qualified = ::hyleon::common::detail::QualifyHelperSql(definition);
+  const std::string qualified = ::hyleon::common::QualifyHelperSql(definition);
   auto parser = duckdb::Parser::GetBuiltinParser();
   parser.ParseQuery("CREATE MACRO __dummy__" + qualified);
   if (parser.statements.size() != 1 ||
@@ -90,8 +90,8 @@ void CreatePgCatalogParsedMacro(duckdb::CatalogTransaction transaction,
   auto& statement = parser.statements[0]->Cast<duckdb::CreateStatement>();
   auto info = duckdb::unique_ptr_cast<duckdb::CreateInfo, duckdb::CreateMacroInfo>(
       std::move(statement.info));
-  if (::hyleon::common::detail::IsHelperName(name)) {
-    ::hyleon::common::detail::RegisterHelperFunction(*transaction.db, *info, name);
+  if (::hyleon::common::IsHelperName(name)) {
+    ::hyleon::common::RegisterHelperFunction(*transaction.db, *info, name);
     return;
   }
   PrepareInternalEntry(*info, schema, name);
@@ -236,7 +236,7 @@ std::string PgTypeByValueExpression(std::string_view subject, const char* fallba
   return PgTypeAttributeExpression(
       subject,
       [](const PgTypeAttributes& attributes) {
-        return std::string(::hyleon::common::text::BoolText(attributes.by_value));
+        return std::string(::hyleon::common::BoolText(attributes.by_value));
       },
       fallback);
 }

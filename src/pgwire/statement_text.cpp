@@ -8,7 +8,7 @@
 
 #include "detail/session_helpers.hpp"
 #include "detail/session_scan.hpp"
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

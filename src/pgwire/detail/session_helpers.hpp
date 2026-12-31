@@ -13,7 +13,7 @@
 
 namespace hyleon::pgwire {
 
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 inline bool CopyFileAccessAllowed(duckdb::ClientContext& context) {
   const auto* identity = ::hyleon::pgwire::FindSessionIdentity(context);

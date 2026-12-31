@@ -1,13 +1,13 @@
 #include "duckdb/planner/planner_extension.hpp"
 
-#include "duckdb/hyleon/auth/access_control.hpp"
+#include "hyleon/auth/access_control.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
-#include "duckdb/hyleon/operators/lance/scan_bind_data.hpp"
-#include "duckdb/hyleon/storage/lance/catalog/table_entry.hpp"
-#include "duckdb/hyleon/storage/lance/sql/lance_metadata_store.hpp"
+#include "hyleon/sql/operators/scan_bind_data.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_attach.hpp"
@@ -48,17 +48,18 @@
 
 #include "hyleon/metadata/metadata_types.hpp"
 
-using namespace duckdb::hyleon::storage::lance::catalog;
-namespace duckdb::hyleon::storage::lance::sql {}
-using namespace duckdb::hyleon::storage::lance::sql;
-namespace duckdb::hyleon::operators::lance {}
-using namespace duckdb::hyleon::operators::lance;
-using namespace duckdb::hyleon::storage::lance;
+using namespace hyleon::storage;
+using namespace ::duckdb;
+namespace hyleon::storage {}
+using namespace hyleon::storage;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
+using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 #include "detail/access_control_detail.hpp"
 
-namespace duckdb::hyleon::auth::detail {
+namespace hyleon::auth {
 
 using duckdb::CatalogType;
 using duckdb::LogicalOperator;
@@ -78,7 +79,7 @@ std::optional<int64_t> ResolveHyleonTableId(MetadataStore& store, const TableCat
     return std::nullopt;
   }
   if (const auto* lance_entry =
-          dynamic_cast<const ::duckdb::hyleon::storage::lance::catalog::LanceTableEntry*>(entry)) {
+          dynamic_cast<const ::hyleon::storage::LanceTableEntry*>(entry)) {
     if (lance_entry->RegistryTableId() > 0) {
       return lance_entry->RegistryTableId();
     }
@@ -287,7 +288,7 @@ void AuthorizeLogicalGet(AuthorizationState& state, const duckdb::LogicalGet& ge
                          SkipTarget* skip) {
   const TableCatalogEntry* entry = get.GetTable().get();
   if (entry == nullptr) {
-    if (const auto* scan = dynamic_cast<const duckdb::hyleon::operators::lance::LanceScanBindData*>(
+    if (const auto* scan = dynamic_cast<const hyleon::sql::LanceScanBindData*>(
             get.bind_data.get())) {
       if (scan->table_entry) {
         entry = scan->table_entry.get();

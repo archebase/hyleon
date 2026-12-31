@@ -52,14 +52,14 @@ void RunMetadataTransaction(Backend& backend, Body&& body) {
     std::forward<Body>(body)();
   } catch (...) {
     const std::exception_ptr thrown = std::current_exception();
-    const ::hyleon::common::failure::FailureReport original =
-        ::hyleon::common::failure::DescribeCaughtException("metadata: the transaction body failed");
-    const ::hyleon::common::failure::FailureReport cleanup = backend.CleanupTransaction();
-    if (::hyleon::common::failure::IsFatalException(thrown)) {
+    const ::hyleon::common::FailureReport original =
+        ::hyleon::common::DescribeCaughtException("metadata: the transaction body failed");
+    const ::hyleon::common::FailureReport cleanup = backend.CleanupTransaction();
+    if (::hyleon::common::IsFatalException(thrown)) {
       std::rethrow_exception(thrown);
     }
     if (!cleanup.message.empty()) {
-      const ::hyleon::common::failure::FailureReport merged =
+      const ::hyleon::common::FailureReport merged =
           MergeTransactionFailure(original, kMetadataTransactionName, cleanup, cleanup.sqlstate);
       throw MetadataError(merged.message, merged.sqlstate);
     }
@@ -67,12 +67,12 @@ void RunMetadataTransaction(Backend& backend, Body&& body) {
   }
   std::string commit_failure;
   if (!backend.TryExecuteCommit(commit_failure)) {
-    const ::hyleon::common::failure::FailureReport cleanup = backend.CleanupTransaction();
+    const ::hyleon::common::FailureReport cleanup = backend.CleanupTransaction();
     const std::string message =
         "metadata: cannot commit the metadata transaction: " + commit_failure;
     const std::string_view commit_sqlstate = TransactionFailureSqlstate(commit_failure);
-    const ::hyleon::common::failure::FailureReport merged = MergeTransactionFailure(
-        ::hyleon::common::failure::FailureReport{message, std::string(commit_sqlstate)},
+    const ::hyleon::common::FailureReport merged = MergeTransactionFailure(
+        ::hyleon::common::FailureReport{message, std::string(commit_sqlstate)},
         kMetadataTransactionName, cleanup, commit_sqlstate);
     throw MetadataError(merged.message, merged.sqlstate);
   }

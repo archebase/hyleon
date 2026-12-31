@@ -1,4 +1,4 @@
-#include "duckdb/hyleon/auth/role_statements.hpp"
+#include "hyleon/auth/role_statements.hpp"
 
 #include <cctype>
 #include <cstdint>
@@ -12,12 +12,12 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types.hpp"
-#include "duckdb/hyleon/auth/access_control.hpp"
-#include "duckdb/hyleon/extension/parser_extension_plan.hpp"
-#include "duckdb/hyleon/extension/positional_arguments.hpp"
-#include "duckdb/hyleon/storage/lance/lance_common.hpp"
-#include "duckdb/hyleon/storage/lance/lance_metadata.hpp"
-#include "duckdb/hyleon/storage/lance/sql/lance_metadata_store.hpp"
+#include "hyleon/auth/access_control.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/extension/positional_arguments.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -27,17 +27,17 @@
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
 
-using namespace duckdb::hyleon::storage::lance::sql;
-namespace duckdb::hyleon::extension {}
-using namespace duckdb::hyleon::extension;
-using namespace duckdb::hyleon::storage::lance;
+using namespace hyleon::storage;
+using namespace ::duckdb;
+namespace hyleon::extension {}
+using namespace hyleon::extension;
+using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 #include "../detail/role_statements_internal.hpp"
 
-namespace duckdb::hyleon::auth {
+namespace hyleon::auth {
 
-namespace detail {
 
 struct RoleListBindData final : public TableFunctionData {
   std::vector<std::string> roles;
@@ -50,8 +50,8 @@ unique_ptr<FunctionData> ReassignOwnedBind([[maybe_unused]] ClientContext& conte
                                            vector<Identifier>& names) {
   auto bind_data = make_uniq<RoleListBindData>();
   bind_data->roles =
-      SplitPrivileges(duckdb::hyleon::extension::ArgumentString(input, 0, "ReassignOwnedBind"));
-  bind_data->target = duckdb::hyleon::extension::ArgumentString(input, 1, "ReassignOwnedBind");
+      SplitPrivileges(hyleon::extension::ArgumentString(input, 0, "ReassignOwnedBind"));
+  bind_data->target = hyleon::extension::ArgumentString(input, 1, "ReassignOwnedBind");
   return FinishRoleBind(std::move(bind_data), return_types, names);
 }
 
@@ -60,8 +60,8 @@ void ReassignOwnedExec(ClientContext& context, TableFunctionInput& data, DataChu
   if (bind_data == nullptr) {
     return;
   }
-  duckdb::hyleon::auth::RequireSuperuser(context, "reassign owned");
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  hyleon::auth::RequireSuperuser(context, "reassign owned");
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   RoleInfo target;
   const auto target_name = ResolveRoleSpec(context, bind_data->target);
   if (!store.GetRole(target_name, target)) {
@@ -90,7 +90,7 @@ unique_ptr<FunctionData> DropOwnedBind([[maybe_unused]] ClientContext& context,
                                        vector<Identifier>& names) {
   auto bind_data = make_uniq<RoleListBindData>();
   bind_data->roles =
-      SplitPrivileges(duckdb::hyleon::extension::ArgumentString(input, 0, "DropOwnedBind"));
+      SplitPrivileges(hyleon::extension::ArgumentString(input, 0, "DropOwnedBind"));
   return FinishRoleBind(std::move(bind_data), return_types, names);
 }
 
@@ -139,8 +139,8 @@ void DropOwnedExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
   if (bind_data == nullptr) {
     return;
   }
-  duckdb::hyleon::auth::RequireSuperuser(context, "drop owned");
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  hyleon::auth::RequireSuperuser(context, "drop owned");
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   const auto before = TakeCatalogTreeSnapshot(store);
   std::vector<RoleInfo> targets;
   targets.reserve(bind_data->roles.size());
@@ -244,8 +244,8 @@ unique_ptr<FunctionData> RoleMemberBind([[maybe_unused]] ClientContext& context,
                                         vector<LogicalType>& return_types,
                                         vector<Identifier>& names) {
   auto bind_data = make_uniq<RoleMemberBindData>();
-  bind_data->role = duckdb::hyleon::extension::ArgumentString(input, 0, "RoleMemberBind");
-  bind_data->member = duckdb::hyleon::extension::ArgumentString(input, 1, "RoleMemberBind");
+  bind_data->role = hyleon::extension::ArgumentString(input, 0, "RoleMemberBind");
+  bind_data->member = hyleon::extension::ArgumentString(input, 1, "RoleMemberBind");
   return FinishRoleBind(std::move(bind_data), return_types, names);
 }
 
@@ -254,8 +254,8 @@ void GrantRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
   if (bind_data == nullptr) {
     return;
   }
-  duckdb::hyleon::auth::RequireSuperuser(context, "grant roles");
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  hyleon::auth::RequireSuperuser(context, "grant roles");
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   RoleInfo role;
   if (!store.GetRole(bind_data->role, role)) {
     ThrowRoleNotFound(bind_data->role);
@@ -288,8 +288,8 @@ void RevokeRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk&
   if (bind_data == nullptr) {
     return;
   }
-  duckdb::hyleon::auth::RequireSuperuser(context, "revoke roles");
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  hyleon::auth::RequireSuperuser(context, "revoke roles");
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   RoleInfo role;
   if (!store.GetRole(bind_data->role, role)) {
     ThrowRoleNotFound(bind_data->role);
@@ -304,9 +304,7 @@ void RevokeRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk&
   output.SetChildCardinality(0);
 }
 
-}
 
-using namespace detail;
 
 TableFunction HyleonGrantRoleTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::VARCHAR};

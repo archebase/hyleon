@@ -22,7 +22,7 @@
 #include "hyleon/common/text/whitespace.hpp"
 #include "hyleon/pgwire/pg_settings_catalog.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
-using namespace ::hyleon::common::bytes;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -415,7 +415,7 @@ std::string RewriteExplainTiming(std::string_view sql) {
 std::optional<std::string> RewriteUseSystem(std::string_view sql) {
   const std::string statement = TrimTrailingSemicolons(sql);
   const auto lowered = FoldAscii(statement);
-  if (!::hyleon::common::bytes::HasPrefix(lowered, "use ")) {
+  if (!::hyleon::common::HasPrefix(lowered, "use ")) {
     return std::nullopt;
   }
   const auto target = std::string_view(statement).substr(SkipSpace(statement, 4));

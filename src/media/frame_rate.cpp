@@ -1,8 +1,9 @@
-#include "duckdb/hyleon/media/frame_rate.hpp"
+#include "hyleon/media/frame_rate.hpp"
 #include <cmath>
 #include <cstdint>
 #include <vector>
 
+using namespace ::duckdb;
 extern "C" {
 #include <libavutil/rational.h>
 }
@@ -11,7 +12,7 @@ extern "C" {
 #include <limits>
 #include <numeric>
 
-namespace duckdb::hyleon::media {
+namespace hyleon::media {
 
 TimeSpan TimeSpan::Between(uint64_t start_ns, uint64_t end_ns, const char* what) {
   constexpr auto kLimit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());

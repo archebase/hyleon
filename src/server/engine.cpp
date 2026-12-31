@@ -19,8 +19,8 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 
-#include "duckdb/hyleon/storage/lance/ffi/lance_ffi.hpp"
-#include "duckdb/hyleon/storage/lance/sql/cache_config.hpp"
+#include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/storage/sql/cache_config.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/common/text/sql_quote.hpp"
@@ -33,13 +33,13 @@
 #include "hyleon/pgwire/server_diagnostics.hpp"
 #include "hyleon/server/config.hpp"
 #include "hyleon/server/startup.hpp"
-namespace duckdb::hyleon::storage::lance::ffi {}
-using namespace duckdb::hyleon::storage::lance::ffi;
-namespace duckdb::hyleon::storage::lance::sql {}
-using namespace duckdb::hyleon::storage::lance::sql;
-using namespace duckdb::hyleon::storage::lance;
-using namespace ::hyleon::common::failure;
-using namespace ::hyleon::common::text;
+namespace hyleon::storage {}
+using namespace hyleon::storage;
+namespace hyleon::storage {}
+using namespace hyleon::storage;
+using namespace hyleon::storage;
+using namespace ::hyleon::common;
+using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 
@@ -49,8 +49,8 @@ namespace {
 
 bool RunSql(duckdb::Connection& connection, const std::string& sql, std::string& error) {
   const auto result = connection.Query(sql);
-  if (::hyleon::common::failure::Failed(result.get())) {
-    error = ::hyleon::common::failure::DescribeFailure(result.get()).message;
+  if (::hyleon::common::Failed(result.get())) {
+    error = ::hyleon::common::DescribeFailure(result.get()).message;
     return false;
   }
   return true;
@@ -70,7 +70,7 @@ std::string BuildAttachSql(const metadata::CatalogInfo& catalog) {
   return "ATTACH IF NOT EXISTS " + duckdb::SQLString::ToString(catalog.location) + " AS " +
          duckdb::SQLQuotedIdentifier::ToString(catalog.name) +
          " (TYPE LANCE, READ_ONLY false, LANCE_READ_ONLY " +
-         std::string(::hyleon::common::text::BoolText(catalog.ReadOnly())) +
+         std::string(::hyleon::common::BoolText(catalog.ReadOnly())) +
          ", HYLEON_CATALOG_ID " + std::to_string(catalog.id) + ");";
 }
 
@@ -305,7 +305,7 @@ EngineRuntime StartEngine(ServerConfig& config) {
   } catch (...) {
     throw EngineStartupError(
         "could not open the query engine: " +
-        ::hyleon::common::failure::DescribeCaughtException("the operation gave no reason").message);
+        ::hyleon::common::DescribeCaughtException("the operation gave no reason").message);
   }
   duckdb::Connection bootstrap(*runtime.database);
 
@@ -321,7 +321,7 @@ EngineRuntime StartEngine(ServerConfig& config) {
   } catch (...) {
     throw EngineStartupError(
         "could not open the metadata store: " +
-        ::hyleon::common::failure::DescribeCaughtException("the operation gave no reason").message);
+        ::hyleon::common::DescribeCaughtException("the operation gave no reason").message);
   }
 
   BootstrapInput bootstrap_input;
@@ -424,9 +424,9 @@ std::vector<std::string> ListRegisteredTables(metadata::MetadataStore& store,
       if (table.deleted) {
         continue;
       }
-      tables.push_back(::hyleon::common::text::QuoteDoubleQuoted(catalog.name) + "." +
-                       ::hyleon::common::text::QuoteDoubleQuoted(schema.name) + "." +
-                       ::hyleon::common::text::QuoteDoubleQuoted(table.name));
+      tables.push_back(::hyleon::common::QuoteDoubleQuoted(catalog.name) + "." +
+                       ::hyleon::common::QuoteDoubleQuoted(schema.name) + "." +
+                       ::hyleon::common::QuoteDoubleQuoted(table.name));
     }
   }
   return tables;

@@ -12,7 +12,7 @@
 
 namespace hyleon::pgwire::detail {
 
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 constexpr uint16_t kNumericSignPositive = 0x0000;
 constexpr uint16_t kNumericSignNegative = 0x4000;

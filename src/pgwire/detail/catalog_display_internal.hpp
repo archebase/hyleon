@@ -312,7 +312,7 @@ inline void CreateDisplayScalar(duckdb::CatalogTransaction transaction,
     throw duckdb::InternalException("display helper registration needs a database instance");
   }
   duckdb::CreateScalarFunctionInfo info(std::move(function));
-  ::hyleon::common::detail::RegisterHelperFunction(*transaction.db, info, name);
+  ::hyleon::common::RegisterHelperFunction(*transaction.db, info, name);
 }
 
 inline void CreateDisplayTableFunction(duckdb::CatalogTransaction transaction,
@@ -322,7 +322,7 @@ inline void CreateDisplayTableFunction(duckdb::CatalogTransaction transaction,
     throw duckdb::InternalException("display helper registration needs a database instance");
   }
   duckdb::CreateTableFunctionInfo info(std::move(function));
-  ::hyleon::common::detail::RegisterHelperFunction(*transaction.db, info, name);
+  ::hyleon::common::RegisterHelperFunction(*transaction.db, info, name);
 }
 
 inline void SetNull(duckdb::Vector& result, duckdb::idx_t row, const duckdb::LogicalType& type) {

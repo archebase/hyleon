@@ -22,8 +22,8 @@
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/server.hpp"
 #include "hyleon/pgwire/temp_file.hpp"
-using namespace ::hyleon::common::failure;
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
+using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 
@@ -176,7 +176,7 @@ std::string AssignThreadCount(const toml::table& table, std::string_view key, in
     return value;
   }
   int32_t parsed = 0;
-  if (!::hyleon::common::text::ParseDecimalInteger(value, parsed) || parsed <= 0 ||
+  if (!::hyleon::common::ParseDecimalInteger(value, parsed) || parsed <= 0 ||
       parsed > kMaximumEngineThreads) {
     throw std::runtime_error(ThreadCountMessage(key, path));
   }
@@ -676,7 +676,7 @@ ServerConfig LoadConfigFile(const std::string& path) {
   } catch (...) {
     throw std::runtime_error(
         path + ": " +
-        ::hyleon::common::failure::DescribeCaughtException("the parser gave no reason").message);
+        ::hyleon::common::DescribeCaughtException("the parser gave no reason").message);
   }
 
   ServerConfig config;

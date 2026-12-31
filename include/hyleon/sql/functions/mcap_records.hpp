@@ -1,0 +1,13 @@
+#pragma once
+
+#include "duckdb/common/common.hpp"
+namespace duckdb {
+class ExtensionLoader;
+}
+
+namespace hyleon::sql {
+using namespace ::duckdb;
+
+void RegisterMcapRecordFunctions(ExtensionLoader& loader);
+
+}

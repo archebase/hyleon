@@ -17,9 +17,9 @@
 #include <string_view>
 
 #include "duckdb/common/exception.hpp"
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
-namespace hyleon::common::failure {
+namespace hyleon::common {
 
 namespace {
 

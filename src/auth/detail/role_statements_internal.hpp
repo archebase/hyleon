@@ -5,10 +5,10 @@
 #include <string_view>
 #include <vector>
 
-#include "duckdb/hyleon/auth/role_statements.hpp"
+#include "hyleon/auth/role_statements.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 
-namespace duckdb::hyleon::auth {
+namespace hyleon::auth {
 
 TableFunction HyleonGrantRoleTableFunction();
 TableFunction HyleonRevokeRoleTableFunction();
@@ -20,7 +20,7 @@ TableFunction HyleonDropOwnedTableFunction();
 
 }
 
-namespace duckdb::hyleon::auth::detail {
+namespace hyleon::auth {
 
 [[noreturn]] void ThrowRoleNotFound(const std::string& name);
 [[noreturn]] void ThrowRoleAlreadyExists(const std::string& name);

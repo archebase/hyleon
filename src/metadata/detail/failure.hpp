@@ -12,33 +12,33 @@
 #include <string_view>
 #include <utility>
 
-using namespace ::hyleon::common::failure;
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
+using namespace ::hyleon::common;
 namespace hyleon::metadata::detail {}
 using namespace ::hyleon::metadata::detail;
 
 namespace hyleon::metadata {
 
-using ::hyleon::common::failure::MergeTransactionFailure;
-using ::hyleon::common::failure::TransactionFailure;
-using ::hyleon::common::failure::TransactionFailureSqlstate;
-using ::hyleon::common::failure::TransactionStatementFailure;
+using ::hyleon::common::MergeTransactionFailure;
+using ::hyleon::common::TransactionFailure;
+using ::hyleon::common::TransactionFailureSqlstate;
+using ::hyleon::common::TransactionStatementFailure;
 
 template <class Rollback>
-::hyleon::common::failure::FailureReport CleanupTransactionFailure(
+::hyleon::common::FailureReport CleanupTransactionFailure(
     Rollback&& rollback, std::string_view transaction_name, std::string_view unreported_reason,
     std::string& broken_reason) {
   try {
     return std::forward<Rollback>(rollback)();
   } catch (...) {
     const std::exception_ptr thrown_error = std::current_exception();
-    const ::hyleon::common::failure::FailureReport thrown =
-        ::hyleon::common::failure::DescribeCaughtException(unreported_reason);
-    broken_reason = "metadata: " + ::hyleon::common::failure::CleanupFailure(transaction_name) +
+    const ::hyleon::common::FailureReport thrown =
+        ::hyleon::common::DescribeCaughtException(unreported_reason);
+    broken_reason = "metadata: " + ::hyleon::common::CleanupFailure(transaction_name) +
                     ": " + thrown.message;
-    const ::hyleon::common::failure::FailureReport cleanup{
+    const ::hyleon::common::FailureReport cleanup{
         broken_reason, std::string(TransactionFailureSqlstate(thrown.sqlstate))};
-    if (::hyleon::common::failure::IsFatalException(thrown_error)) {
+    if (::hyleon::common::IsFatalException(thrown_error)) {
       throw duckdb::FatalException("metadata: a fatal error escaped " + cleanup.message);
     }
     return cleanup;
@@ -51,7 +51,7 @@ inline int64_t ParseMetadataInteger(const std::string& text, std::string_view wh
                         " holds no text to read an integer from");
   }
   int64_t value = 0;
-  if (!::hyleon::common::text::ParseDecimalInteger(text, value)) {
+  if (!::hyleon::common::ParseDecimalInteger(text, value)) {
     throw MetadataError("metadata: " + std::string(where) + " holds '" + text +
                         "', which is not a decimal integer");
   }
@@ -60,10 +60,10 @@ inline int64_t ParseMetadataInteger(const std::string& text, std::string_view wh
 
 inline std::string DescribeCurrentException() {
   const std::exception_ptr thrown = std::current_exception();
-  if (::hyleon::common::failure::IsFatalException(thrown)) {
+  if (::hyleon::common::IsFatalException(thrown)) {
     std::rethrow_exception(thrown);
   }
-  return ::hyleon::common::failure::DescribeCaughtException("metadata: the transaction body failed")
+  return ::hyleon::common::DescribeCaughtException("metadata: the transaction body failed")
       .message;
 }
 
@@ -81,7 +81,7 @@ inline bool IsUniqueConstraintViolation(const std::string& message) {
 }
 
 inline std::string PgErrorText(const char* message) {
-  return std::string(::hyleon::common::text::TrimTrailingNewlines(
+  return std::string(::hyleon::common::TrimTrailingNewlines(
       message != nullptr ? std::string_view(message) : std::string_view()));
 }
 
@@ -94,7 +94,7 @@ inline void ValidateStatisticsRetention(int64_t retention, int64_t minimum) {
   throw MetadataError("metadata: statistics_retention must be between " + std::to_string(minimum) +
                           " and " + std::to_string(kMaximumStatisticsRetention) + ", not " +
                           std::to_string(retention),
-                      ::hyleon::common::failure::sqlstate::kInvalidParameterValue);
+                      ::hyleon::common::sqlstate::kInvalidParameterValue);
 }
 
 inline void ValidatePartitionBounds(int64_t lower, int64_t upper) {
@@ -116,12 +116,12 @@ inline MetadataError UnexpectedConstraintViolation(std::string_view what) {
 
 inline MetadataError MetadataTransactionConflict() {
   return {"metadata: transaction conflict",
-          ::hyleon::common::failure::sqlstate::kSerializationFailure};
+          ::hyleon::common::sqlstate::kSerializationFailure};
 }
 
 inline MetadataError MetadataTransactionDisappearedBeforePrepare() {
   return {"metadata: transaction disappeared before prepare",
-          ::hyleon::common::failure::sqlstate::kSerializationFailure};
+          ::hyleon::common::sqlstate::kSerializationFailure};
 }
 
 }

@@ -2,7 +2,8 @@
 
 #include "duckdb.hpp"
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
+using namespace ::duckdb;
 
 void RegisterLanceGrammar(DatabaseInstance& db);
 

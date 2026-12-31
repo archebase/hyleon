@@ -6,9 +6,9 @@
 #include <unordered_set>
 #include <vector>
 
-#include "duckdb/hyleon/auth/access_control.hpp"
+#include "hyleon/auth/access_control.hpp"
 
-namespace duckdb::hyleon::auth::detail {
+namespace hyleon::auth {
 
 std::string LowerAscii(std::string_view text);
 std::string UpperAscii(std::string_view text);

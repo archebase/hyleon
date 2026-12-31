@@ -12,7 +12,7 @@
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

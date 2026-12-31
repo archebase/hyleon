@@ -170,7 +170,7 @@ are not part of this vocabulary.
 ### ASCII case folding
 
 Folding an identifier, keyword or option value to compare it regardless of letter case is one
-operation, and `src/common/include/hyleon/common/text/ascii_case.hpp` is its only definition: `FoldAscii` maps
+operation, and `include/hyleon/common/text/ascii_case.hpp` is its only definition: `FoldAscii` maps
 uppercase letters to lowercase, `UnfoldAscii` maps lowercase to uppercase, and `EqualFold`,
 `StartsWithFold` and `ContainsFold` compare two strings under that folding. All five fold the ASCII
 letter ranges only and return every other byte unchanged, so a result does not follow the host

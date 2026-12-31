@@ -37,7 +37,7 @@ An export also has to be reachable from inside the crate. The C++ side is the on
 these symbols, so an export that no Rust code calls is never exercised by `cargo test` and its failure
 contract (what a null argument returns, whether `lance_last_error_code` is set, which function frees the
 returned handle or string) is pinned by nothing. Every `#[no_mangle]` export is therefore required to
-appear at least once under `src/storage/lance/rust` outside its own definition: a call written as
+appear at least once under `src/storage/rust` outside its own definition: a call written as
 `lance_<name>(` whose preceding token is not `fn`. The test crate is what supplies those call sites, so
 deleting an export's tests takes the export back out of coverage and fails this check.
 
@@ -54,14 +54,14 @@ cross-boundary structs even though the `arrow` crates define them: the C side ow
 borrows them, so an access to either has to satisfy the same alignment requirement. A pointer the C
 side hands over inside an argument struct reaches the body through the struct's destructuring
 pattern, so those fields count as parameters too. Every function body under
-`src/storage/lance/rust` is read with its parameter and destructured field types, and every
+`src/storage/rust` is read with its parameter and destructured field types, and every
 pointer access that does not go through those two functions is reported with its file and line.
 
 A whole-struct read is that channel's other half. `ptr::read` copies every byte of `T`, padding
 included, and a `#[repr(C)]` struct's padding bytes are uninitialised whenever the C side builds it
 field by field instead of value-initialising it; turning them into a `T` is undefined behaviour the
 alignment check cannot catch, and two of the cross-boundary structs have padding. Every function body
-under `src/storage/lance/rust` that takes a `*const` to a struct defined in the same tree is
+under `src/storage/rust` that takes a `*const` to a struct defined in the same tree is
 therefore reported when it reads its parameter whole through `ptr::read`, and has to read it field by
 field through `std::ptr::addr_of!((*ptr).field)` plus `std::ptr::read_unaligned` instead.
 `FFI_ArrowSchema` and `FFI_ArrowArray` keep their ownership-transfer rules above.
@@ -102,9 +102,9 @@ from pathlib import Path
 
 import gate_cli
 
-HEADER = Path("src/storage/include/duckdb/hyleon/storage/lance/ffi/lance_ffi.hpp")
-RUST_ROOT = Path("src/storage/lance/rust")
-CARGO_MANIFEST = Path("src/storage/lance/Cargo.toml")
+HEADER = Path("include/hyleon/storage/ffi/lance_ffi.hpp")
+RUST_ROOT = Path("src/storage/rust")
+CARGO_MANIFEST = Path("src/storage/Cargo.toml")
 PROFILES = ("release", "dev")
 EXPECTED_PANIC = "unwind"
 C_DATA_INTERFACE_STRUCTS = frozenset({"FFI_ArrowSchema", "FFI_ArrowArray"})

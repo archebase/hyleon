@@ -9,16 +9,16 @@
 #include <utility>
 #include <vector>
 
-#include "duckdb/hyleon/functions/library/function_statements.hpp"
+#include "hyleon/sql/functions/function_statements.hpp"
 #include "duckdb/main/database.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/scram.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
-namespace duckdb::hyleon::functions::library {}
-using namespace duckdb::hyleon::functions::library;
-using namespace ::hyleon::common::failure;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
+using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 
@@ -55,12 +55,12 @@ CatalogRegistry ReadCatalogRegistry(const CatalogReader& read) {
     registry.catalogs = read();
   } catch (...) {
     const std::exception_ptr thrown = std::current_exception();
-    if (::hyleon::common::failure::IsFatalException(thrown)) {
+    if (::hyleon::common::IsFatalException(thrown)) {
       std::rethrow_exception(thrown);
     }
     registry.ok = false;
     registry.error =
-        ::hyleon::common::failure::DescribeCaughtException("metadata tables could not be read")
+        ::hyleon::common::DescribeCaughtException("metadata tables could not be read")
             .message;
   }
   return registry;
@@ -145,7 +145,7 @@ BootstrapOutcome BootstrapSuperuser(metadata::MetadataStore& store, const Bootst
 FunctionRestore RestoreFunctionLibrary(duckdb::Connection& connection) {
   FunctionRestore restore;
   try {
-    const auto result = duckdb::hyleon::functions::library::RestoreRegisteredFunctions(
+    const auto result = hyleon::sql::RestoreRegisteredFunctions(
         duckdb::DatabaseInstance::GetDatabase(*connection.context));
     restore.restored = result.restored;
     restore.disabled = result.disabled;
@@ -153,11 +153,11 @@ FunctionRestore RestoreFunctionLibrary(duckdb::Connection& connection) {
     restore.skipped = result.skipped;
   } catch (...) {
     const std::exception_ptr thrown = std::current_exception();
-    if (::hyleon::common::failure::IsFatalException(thrown)) {
+    if (::hyleon::common::IsFatalException(thrown)) {
       std::rethrow_exception(thrown);
     }
     restore.ok = false;
-    restore.error = ::hyleon::common::failure::DescribeCaughtException(
+    restore.error = ::hyleon::common::DescribeCaughtException(
                         "the function library could not be restored")
                         .message;
   }

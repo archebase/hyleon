@@ -1,13 +1,13 @@
-#include "duckdb/hyleon/auth/auth_functions.hpp"
+#include "hyleon/auth/auth_functions.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "hyleon/common/detail/internal_catalog.hpp"
 
-#include "duckdb/hyleon/auth/access_control.hpp"
+#include "hyleon/auth/access_control.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "duckdb/hyleon/extension/value_row_emitter.hpp"
-#include "duckdb/hyleon/storage/lance/sql/lance_metadata_store.hpp"
+#include "hyleon/extension/value_row_emitter.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
@@ -19,16 +19,17 @@
 #include <string>
 #include <utility>
 #include <vector>
-namespace duckdb::hyleon::storage::lance::sql {}
-using namespace duckdb::hyleon::storage::lance::sql;
-namespace duckdb::hyleon::extension {}
-using namespace duckdb::hyleon::extension;
-using namespace duckdb::hyleon::storage::lance;
-using namespace ::hyleon::common::detail;
+using namespace ::duckdb;
+namespace hyleon::storage {}
+using namespace hyleon::storage;
+namespace hyleon::extension {}
+using namespace hyleon::extension;
+using namespace hyleon::storage;
+using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 
-namespace duckdb::hyleon::auth {
+namespace hyleon::auth {
 
 namespace {
 
@@ -68,17 +69,17 @@ void RequireAuthFunctionAccess(ClientContext& context, const char* name) {
 }
 
 MetadataStore& RequireFunctionMetadataStore(ClientContext& context, const char* name) {
-  if (!duckdb::hyleon::storage::lance::sql::MetadataStoreConfigured(context)) {
+  if (!hyleon::storage::MetadataStoreConfigured(context)) {
     throw CatalogException("%s requires the metadata store to be configured", name);
   }
-  return duckdb::hyleon::storage::lance::sql::GetAuthMetadataStore(context);
+  return hyleon::storage::GetAuthMetadataStore(context);
 }
 
 void EmitAuthRows(ClientContext& context, TableFunctionInput& data, DataChunk& output,
                   const char* name) {
   (void)context;
   auto& state = data.global_state->Cast<AuthRowsGlobalState>();
-  duckdb::hyleon::extension::EmitValueRows(output, state.rows, state.offset, name);
+  hyleon::extension::EmitValueRows(output, state.rows, state.offset, name);
 }
 
 unique_ptr<FunctionData> RoleListBind(ClientContext& context, TableFunctionBindInput& input,
@@ -86,7 +87,7 @@ unique_ptr<FunctionData> RoleListBind(ClientContext& context, TableFunctionBindI
                                       vector<Identifier>& names) {
   (void)input;
   RequireAuthFunctionAccess(context, "__hyleon_role_list");
-  if (!duckdb::hyleon::storage::lance::sql::MetadataStoreConfigured(context)) {
+  if (!hyleon::storage::MetadataStoreConfigured(context)) {
     throw CatalogException("__hyleon_role_list requires the metadata store to be configured");
   }
   return_types = {LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::BOOLEAN,
@@ -126,7 +127,7 @@ unique_ptr<FunctionData> RoleMemberListBind(ClientContext& context, TableFunctio
                                             vector<Identifier>& names) {
   (void)input;
   RequireAuthFunctionAccess(context, "__hyleon_role_member_list");
-  if (!duckdb::hyleon::storage::lance::sql::MetadataStoreConfigured(context)) {
+  if (!hyleon::storage::MetadataStoreConfigured(context)) {
     throw CatalogException(
         "__hyleon_role_member_list requires the metadata "
         "store to be configured");
@@ -161,7 +162,7 @@ unique_ptr<FunctionData> PrivilegeListBind(ClientContext& context, TableFunction
                                            vector<Identifier>& names) {
   (void)input;
   RequireAuthFunctionAccess(context, "__hyleon_privilege_list");
-  if (!duckdb::hyleon::storage::lance::sql::MetadataStoreConfigured(context)) {
+  if (!hyleon::storage::MetadataStoreConfigured(context)) {
     throw CatalogException("__hyleon_privilege_list requires the metadata store to be configured");
   }
   return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT,
@@ -243,7 +244,7 @@ unique_ptr<FunctionData> BootstrapRoleBind(ClientContext& context, TableFunction
   if (bind_data->verifier.empty()) {
     throw duckdb::BinderException("__hyleon_bootstrap_role requires a non-empty verifier");
   }
-  if (!duckdb::hyleon::storage::lance::sql::MetadataStoreConfigured(context)) {
+  if (!hyleon::storage::MetadataStoreConfigured(context)) {
     throw CatalogException("__hyleon_bootstrap_role requires the metadata store to be configured");
   }
   return_types = {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::BOOLEAN,
@@ -300,7 +301,7 @@ void RegisterAuthFunctions(duckdb::ExtensionLoader& loader) {
   auto& db = loader.GetDatabaseInstance();
   auto register_hidden = [&](const char* name, TableFunction function) {
     duckdb::CreateTableFunctionInfo info(std::move(function));
-    ::hyleon::common::detail::RegisterHelperFunction(db, info, name);
+    ::hyleon::common::RegisterHelperFunction(db, info, name);
   };
   register_hidden(
       "__hyleon_role_list",

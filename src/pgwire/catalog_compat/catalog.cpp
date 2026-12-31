@@ -31,7 +31,7 @@
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
-using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common;
 #include "../detail/catalog_compat_internal.hpp"
 
 namespace hyleon::pgwire {
@@ -80,7 +80,7 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
 
         entry = "__hyleon_sum_numeric_quotient";
         duckdb::CreateScalarFunctionInfo quotient_info(IntegralSumQuotientFunction());
-        ::hyleon::common::detail::RegisterHelperFunction(*transaction.db, quotient_info, entry);
+        ::hyleon::common::RegisterHelperFunction(*transaction.db, quotient_info, entry);
 
         const std::string owner = user.empty() ? "hyleon" : std::string(user);
 
@@ -94,7 +94,7 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
 
         for (const auto& macro : kScalarMacros) {
           entry = macro.name;
-          if (::hyleon::common::detail::IsHelperName(macro.name)) {
+          if (::hyleon::common::IsHelperName(macro.name)) {
             CreatePgCatalogParsedMacro(transaction, schema, macro.name, macro.definition);
           } else {
             CreatePgCatalogMacro(transaction, schema, macro.name, macro.definition);
@@ -143,7 +143,7 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
             "pg_catalog.pg_constraint AS con WHERE con.oid = constraint_oid LIMIT 1)");
         entry = "__hyleon_regclass";
         duckdb::CreateScalarFunctionInfo regclass_info(RegclassScalarFunction());
-        ::hyleon::common::detail::RegisterHelperFunction(*transaction.db, regclass_info, entry);
+        ::hyleon::common::RegisterHelperFunction(*transaction.db, regclass_info, entry);
         entry = "__hyleon_regtype";
         CreatePgCatalogMacro(
             transaction, schema, "__hyleon_regtype",

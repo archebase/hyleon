@@ -1,4 +1,4 @@
-#include "duckdb/hyleon/auth/role_grammar.hpp"
+#include "hyleon/auth/role_grammar.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -8,15 +8,17 @@
 #include <vector>
 
 #include "duckdb/common/exception.hpp"
-#include "duckdb/hyleon/auth/role_statements.hpp"
+#include "hyleon/auth/role_statements.hpp"
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
 #include "duckdb/parser/qualified_name.hpp"
-#include "hyleon/common/detail/statement_grammar.hpp"
+#include "hyleon/sql/parser/statement_grammar.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
-using namespace ::hyleon::common::detail;
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
+using namespace ::hyleon::common;
 
-namespace duckdb::hyleon::auth {
+using namespace ::duckdb;
+using namespace hyleon::sql;
+namespace hyleon::auth {
 
 namespace {
 
@@ -69,7 +71,7 @@ std::vector<std::string> NormalizePrivileges(const std::vector<std::string>& pri
   std::vector<std::string> normalized;
   normalized.reserve(privileges.size());
   for (const auto& raw : privileges) {
-    auto privilege = ::hyleon::common::text::UnfoldAscii(raw);
+    auto privilege = ::hyleon::common::UnfoldAscii(raw);
     if (privilege == "ALL") {
       throw NotImplementedException("GRANT ALL is not supported; name each privilege explicitly");
     }
@@ -99,10 +101,10 @@ void GatherOptionTokens(PEGTransformer& transformer, ParseResult& result, Option
   switch (result.type) {
     case ParseResultType::KEYWORD:
       tokens.words.push_back(
-          ::hyleon::common::text::UnfoldAscii(result.Cast<KeywordParseResult>().keyword));
+          ::hyleon::common::UnfoldAscii(result.Cast<KeywordParseResult>().keyword));
       return;
     case ParseResultType::IDENTIFIER:
-      tokens.words.push_back(::hyleon::common::text::UnfoldAscii(
+      tokens.words.push_back(::hyleon::common::UnfoldAscii(
           result.Cast<IdentifierParseResult>().identifier.GetIdentifierName()));
       return;
     case ParseResultType::STRING:
@@ -140,7 +142,7 @@ void GatherOptionTokens(PEGTransformer& transformer, ParseResult& result, Option
 std::string RoleTargetText(ParseResult& result) {
   switch (result.type) {
     case ParseResultType::KEYWORD:
-      return ::hyleon::common::text::UnfoldAscii(result.Cast<KeywordParseResult>().keyword);
+      return ::hyleon::common::UnfoldAscii(result.Cast<KeywordParseResult>().keyword);
     case ParseResultType::IDENTIFIER:
       return result.Cast<IdentifierParseResult>().identifier.GetIdentifierName();
     case ParseResultType::LIST: {

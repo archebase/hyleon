@@ -21,7 +21,7 @@
 #endif
 
 #include "duckdb/common/allocator.hpp"
-using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

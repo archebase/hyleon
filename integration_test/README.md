@@ -103,13 +103,13 @@ cases, so later cases can observe leftover state.
 Behavior observable only in-process and invisible to clients is covered by each module's Catch2 unit
 tests:
 
-- Plans and profile fields: `src/operators/explain/test/explain_assertions_test.cpp`
-- Tree EXPLAIN rendering: `src/operators/explain/test/explain_tree_test.cpp`
-- `SHOW INDEXES` and index internals: `src/operators/explain/test/index_assertions_test.cpp`
-- Search indexes: `src/operators/explain/test/search_assertions_test.cpp`
-- AI functions and mock server: `src/functions/ai/test/ai_assertions_test.cpp`
+- Plans and profile fields: `tests/sql/operators/explain/explain_assertions_test.cpp`
+- Tree EXPLAIN rendering: `tests/sql/operators/explain/explain_tree_test.cpp`
+- `SHOW INDEXES` and index internals: `tests/sql/operators/explain/index_assertions_test.cpp`
+- Search indexes: `tests/sql/operators/explain/search_assertions_test.cpp`
+- AI functions and mock server: `tests/sql/functions/ai/ai_assertions_test.cpp`
 - Unopenable metadata stores, read-only engine files, cross-connection visibility and concurrent
-  writes: `src/storage/lance/test/session_assertions_test.cpp`
-- Metadata store contract and both backends: `src/metadata/test/metadata_store_test.cpp`
+  writes: `tests/storage/session_assertions_test.cpp`
+- Metadata store contract and both backends: `tests/metadata/metadata_store_test.cpp`
 - Sessions, transaction state machine, server lifecycle and configuration parsing:
-  `src/pgwire/test/` and `src/server/test/`
+  `tests/pgwire/` and `tests/server/`

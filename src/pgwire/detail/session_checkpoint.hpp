@@ -95,7 +95,7 @@
 #include "hyleon/pgwire/values.hpp"
 namespace hyleon::pgwire {
 
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 namespace detail {
 

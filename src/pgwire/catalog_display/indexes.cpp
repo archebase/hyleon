@@ -99,7 +99,7 @@ const char* const kHyleonTableViewSelect =
 std::string IndexSourceSelect(duckdb::Connection& connection) {
   if (Probe(
           connection,
-          "SELECT " + ::hyleon::common::detail::HelperFunctionSql("__hyleon_index_count") + "()")) {
+          "SELECT " + ::hyleon::common::HelperFunctionSql("__hyleon_index_count") + "()")) {
     return kIndexListSelect;
   }
   return kEmptyIndexSelect;

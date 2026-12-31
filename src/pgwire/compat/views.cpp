@@ -511,7 +511,7 @@ bool RewriteRegistrationCasts(TokenView& tokens) {
     } else if (*registration == OidAliasType::Type) {
       function = "__hyleon_regtype";
     }
-    tokens.SetText(index, ::hyleon::common::detail::HelperFunctionSql(function));
+    tokens.SetText(index, ::hyleon::common::HelperFunctionSql(function));
     EraseTokens(tokens, as_token, close - 1);
     changed = true;
   }

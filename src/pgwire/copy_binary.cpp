@@ -18,7 +18,7 @@
 
 #include <array>
 #include "hyleon/common/failure/errors.hpp"
-using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

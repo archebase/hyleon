@@ -12,8 +12,8 @@
 #include <vector>
 
 #include "hyleon/common/failure/errors.hpp"
-using namespace ::hyleon::common::detail;
-using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 namespace {
@@ -240,7 +240,7 @@ void RenderCastMatch(const SqlTokens& tokens, std::string_view sql, const CastMa
   out += ReplacePreservingComments(
       tokens, {tokens.items[match.begin].begin, tokens.items[match.finish].end},
       {SqlRange{match.inside_begin, match.inside_end}},
-      std::string("(" + ::hyleon::common::detail::HelperFunctionSql("__hyleon_numeric") + "(")
+      std::string("(" + ::hyleon::common::HelperFunctionSql("__hyleon_numeric") + "(")
           .append(inner)
           .append("))"));
 }

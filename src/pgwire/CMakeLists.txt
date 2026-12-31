@@ -32,9 +32,9 @@ add_library(hyleon_pgwire STATIC
   protocol.cpp
   scram.cpp
   security_observability.cpp
-  server/connection.cpp
-  server/listener.cpp
-  server/startup.cpp
+  net/connection.cpp
+  net/listener.cpp
+  net/startup.cpp
   session/auth.cpp
   session/copy.cpp
   session/execute.cpp
@@ -53,7 +53,7 @@ add_library(hyleon_pgwire STATIC
 set_target_properties(hyleon_pgwire PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_include_directories(hyleon_pgwire PUBLIC
-                           "$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/include>")
+                           "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>")
 target_include_directories(hyleon_pgwire PRIVATE
                            "${CMAKE_CURRENT_LIST_DIR}"
                            "${CMAKE_CURRENT_LIST_DIR}/detail"
@@ -66,6 +66,7 @@ hyleon_require_clean_compile(hyleon_pgwire)
 
 hyleon_add_cxx_test_group(
   pgwire
+  DIRECTORY "${CMAKE_SOURCE_DIR}/tests/pgwire"
   LIBRARIES hyleon_pgwire
   LABELS integration
   INCLUDE_DIRECTORIES

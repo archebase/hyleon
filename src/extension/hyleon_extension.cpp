@@ -4,14 +4,14 @@
 #include "duckdb/hyleon_extension.hpp"
 
 #include "duckdb.hpp"
-#include "duckdb/hyleon/auth/auth_functions.hpp"
-#include "duckdb/hyleon/auth/role_statements.hpp"
-#include "duckdb/hyleon/functions/exporting/export_registration.hpp"
-#include "duckdb/hyleon/functions/library/function_statements.hpp"
-#include "duckdb/hyleon/functions/mcap/mcap_copy.hpp"
-#include "duckdb/hyleon/functions/mcap/mcap_functions.hpp"
-#include "duckdb/hyleon/functions/video/mp4_copy.hpp"
-#include "duckdb/hyleon/storage/lance/catalog/display.hpp"
+#include "hyleon/auth/auth_functions.hpp"
+#include "hyleon/auth/role_statements.hpp"
+#include "hyleon/sql/functions/export_registration.hpp"
+#include "hyleon/sql/functions/function_statements.hpp"
+#include "hyleon/sql/functions/mcap_copy.hpp"
+#include "hyleon/sql/functions/mcap_functions.hpp"
+#include "hyleon/sql/functions/mp4_copy.hpp"
+#include "hyleon/storage/catalog/display.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "hyleon/pgwire/catalog_display.hpp"
 #include "registration/ai_loader.hpp"
@@ -26,42 +26,43 @@
 #include "registration/quality_loader.hpp"
 #include "registration/stereo_loader.hpp"
 #include "registration/video_loader.hpp"
-namespace duckdb::hyleon::auth {}
-using namespace duckdb::hyleon::auth;
-namespace duckdb::hyleon::extension::registration {}
-using namespace duckdb::hyleon::extension::registration;
-namespace duckdb::hyleon::functions::library {}
-using namespace duckdb::hyleon::functions::library;
-namespace duckdb::hyleon::functions::mcap {}
-using namespace duckdb::hyleon::functions::mcap;
-namespace duckdb::hyleon::functions::video {}
-using namespace duckdb::hyleon::functions::video;
+using namespace ::duckdb;
+namespace hyleon::auth {}
+using namespace hyleon::auth;
+namespace hyleon::extension {}
+using namespace hyleon::extension;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
 
 namespace duckdb {
 
 void HyleonExtension::Load(ExtensionLoader& loader) {
-  duckdb::hyleon::extension::registration::RegisterLance(loader);
+  hyleon::extension::RegisterLance(loader);
   RegisterHyleonRoleStatements(loader);
-  ::duckdb::hyleon::auth::RegisterAuthFunctions(loader);
-  ::duckdb::hyleon::auth::RegisterAuthPlannerExtension(loader.GetDatabaseInstance());
+  ::hyleon::auth::RegisterAuthFunctions(loader);
+  ::hyleon::auth::RegisterAuthPlannerExtension(loader.GetDatabaseInstance());
   RegisterHyleonFunctionOptions(loader.GetDatabaseInstance());
   RegisterHyleonFunctionStatements(loader);
-  duckdb::hyleon::extension::registration::RegisterBlob(loader);
-  duckdb::hyleon::extension::registration::RegisterAI(loader);
-  duckdb::hyleon::extension::registration::RegisterAlgorithm(loader);
-  duckdb::hyleon::extension::registration::RegisterVideo(loader);
-  duckdb::hyleon::extension::registration::RegisterImage(loader);
-  duckdb::hyleon::extension::registration::RegisterDepth(loader);
-  duckdb::hyleon::functions::mcap::RegisterMcapCopy(loader);
-  duckdb::hyleon::functions::mcap::RegisterMcapFunctions(loader);
-  duckdb::hyleon::functions::video::RegisterMp4Copy(loader);
-  duckdb::hyleon::extension::registration::RegisterExport(loader);
-  duckdb::hyleon::extension::registration::RegisterPerception(loader);
-  duckdb::hyleon::extension::registration::RegisterQuality(loader);
-  duckdb::hyleon::extension::registration::RegisterStereo(loader);
-  duckdb::hyleon::extension::registration::RegisterExplain(loader);
+  hyleon::extension::RegisterBlob(loader);
+  hyleon::extension::RegisterAI(loader);
+  hyleon::extension::RegisterAlgorithm(loader);
+  hyleon::extension::RegisterVideo(loader);
+  hyleon::extension::RegisterImage(loader);
+  hyleon::extension::RegisterDepth(loader);
+  hyleon::sql::RegisterMcapCopy(loader);
+  hyleon::sql::RegisterMcapFunctions(loader);
+  hyleon::sql::RegisterMp4Copy(loader);
+  hyleon::extension::RegisterExport(loader);
+  hyleon::extension::RegisterPerception(loader);
+  hyleon::extension::RegisterQuality(loader);
+  hyleon::extension::RegisterStereo(loader);
+  hyleon::extension::RegisterExplain(loader);
   ::hyleon::pgwire::SetCatalogDisplaySource(
-      duckdb::hyleon::storage::lance::catalog::CreateMetadataCatalogDisplaySource());
+      hyleon::storage::CreateMetadataCatalogDisplaySource());
 }
 
 std::string HyleonExtension::Name() {

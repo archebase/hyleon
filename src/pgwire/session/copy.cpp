@@ -70,7 +70,7 @@
 #include "hyleon/pgwire/copy.hpp"
 #include "hyleon/pgwire/statement_text.hpp"
 
-using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

@@ -1,13 +1,13 @@
 #include "algorithm_loader.hpp"
-#include "duckdb/hyleon/extension/positional_arguments.hpp"
-#include "duckdb/hyleon/extension/value_row_emitter.hpp"
+#include "hyleon/extension/positional_arguments.hpp"
+#include "hyleon/extension/value_row_emitter.hpp"
 
-#include "duckdb/hyleon/functions/algorithm/algorithm_framing.hpp"
-#include "duckdb/hyleon/functions/algorithm/algorithm_gateway.hpp"
-#include "duckdb/hyleon/functions/algorithm/algorithm_identity.hpp"
-#include "duckdb/hyleon/functions/algorithm/algorithm_jobs.hpp"
-#include "duckdb/hyleon/functions/algorithm/algorithm_options.hpp"
-#include "duckdb/hyleon/types/hyleon_types.hpp"
+#include "hyleon/sql/functions/algorithm_framing.hpp"
+#include "hyleon/sql/functions/algorithm_gateway.hpp"
+#include "hyleon/sql/functions/algorithm_identity.hpp"
+#include "hyleon/sql/functions/algorithm_jobs.hpp"
+#include "hyleon/sql/functions/algorithm_options.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
@@ -18,14 +18,15 @@
 #include <cstdint>
 #include <limits>
 #include <utility>
-namespace duckdb::hyleon::extension {}
-using namespace duckdb::hyleon::extension;
-namespace duckdb::hyleon::functions::algorithm {}
-using namespace duckdb::hyleon::functions::algorithm;
-namespace duckdb::hyleon::types {}
-using namespace duckdb::hyleon::types;
+using namespace ::duckdb;
+namespace hyleon::extension {}
+using namespace hyleon::extension;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
+namespace hyleon::types {}
+using namespace hyleon::types;
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
 
 void RegisterAlgorithmFunctions(ExtensionLoader& loader);
 
@@ -167,7 +168,7 @@ void SendBatch(ClientContext& context, const AlgorithmBindData& bind, AlgorithmL
 }
 
 bool EmitRows(AlgorithmLocalState& state, DataChunk& output) {
-  duckdb::hyleon::extension::EmitValueRows(output, state.pending, state.pending_offset,
+  hyleon::extension::EmitValueRows(output, state.pending, state.pending_offset,
                                            "execute_job");
   return state.pending_offset < state.pending.size();
 }
@@ -267,11 +268,11 @@ void RegisterAlgorithmFunctions(ExtensionLoader& loader) {
 
 }
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
 
 void RegisterAlgorithm(ExtensionLoader& loader) {
-  ::duckdb::hyleon::functions::algorithm::RegisterAlgorithmOptions(loader.GetDatabaseInstance());
-  duckdb::hyleon::extension::registration::RegisterAlgorithmFunctions(loader);
+  ::hyleon::sql::RegisterAlgorithmOptions(loader.GetDatabaseInstance());
+  hyleon::extension::RegisterAlgorithmFunctions(loader);
 }
 
 }

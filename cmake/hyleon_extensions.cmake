@@ -9,7 +9,7 @@ duckdb_extension_load(httpfs
 
 duckdb_extension_load(hyleon
     SOURCE_DIR "${HYLEON_ROOT}/src/extension"
-    INCLUDE_DIR "${HYLEON_ROOT}/src/extension/include"
+    INCLUDE_DIR "${HYLEON_ROOT}/include"
 )
 
 duckdb_extension_statically_link(httpfs hyleon)

@@ -1,4 +1,4 @@
-#include "duckdb/hyleon/auth/role_statements.hpp"
+#include "hyleon/auth/role_statements.hpp"
 
 #include <cctype>
 #include <cstdint>
@@ -10,11 +10,11 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types.hpp"
-#include "duckdb/hyleon/auth/access_control.hpp"
-#include "duckdb/hyleon/extension/parser_extension_plan.hpp"
-#include "duckdb/hyleon/extension/positional_arguments.hpp"
-#include "duckdb/hyleon/storage/lance/lance_common.hpp"
-#include "duckdb/hyleon/storage/lance/sql/lance_metadata_store.hpp"
+#include "hyleon/auth/access_control.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/extension/positional_arguments.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -24,17 +24,17 @@
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
 
-using namespace duckdb::hyleon::storage::lance::sql;
-namespace duckdb::hyleon::extension {}
-using namespace duckdb::hyleon::extension;
-using namespace duckdb::hyleon::storage::lance;
+using namespace hyleon::storage;
+using namespace ::duckdb;
+namespace hyleon::extension {}
+using namespace hyleon::extension;
+using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 #include "../detail/role_statements_internal.hpp"
 
-namespace duckdb::hyleon::auth {
+namespace hyleon::auth {
 
-namespace detail {
 
 struct ResolvedObject {
   std::string object_type;
@@ -97,13 +97,13 @@ unique_ptr<FunctionData> PrivilegeBind([[maybe_unused]] ClientContext& context,
                                        vector<LogicalType>& return_types,
                                        vector<Identifier>& names) {
   auto bind_data = make_uniq<PrivilegeBindData>();
-  bind_data->object_type = duckdb::hyleon::extension::ArgumentString(input, 0, "PrivilegeBind");
-  bind_data->catalog = duckdb::hyleon::extension::ArgumentString(input, 1, "PrivilegeBind");
-  bind_data->schema = duckdb::hyleon::extension::ArgumentString(input, 2, "PrivilegeBind");
-  bind_data->table = duckdb::hyleon::extension::ArgumentString(input, 3, "PrivilegeBind");
-  bind_data->role = duckdb::hyleon::extension::ArgumentString(input, 4, "PrivilegeBind");
+  bind_data->object_type = hyleon::extension::ArgumentString(input, 0, "PrivilegeBind");
+  bind_data->catalog = hyleon::extension::ArgumentString(input, 1, "PrivilegeBind");
+  bind_data->schema = hyleon::extension::ArgumentString(input, 2, "PrivilegeBind");
+  bind_data->table = hyleon::extension::ArgumentString(input, 3, "PrivilegeBind");
+  bind_data->role = hyleon::extension::ArgumentString(input, 4, "PrivilegeBind");
   bind_data->privileges =
-      SplitPrivileges(duckdb::hyleon::extension::ArgumentString(input, 5, "PrivilegeBind"));
+      SplitPrivileges(hyleon::extension::ArgumentString(input, 5, "PrivilegeBind"));
   return FinishRoleBind(std::move(bind_data), return_types, names);
 }
 
@@ -112,10 +112,10 @@ void GrantPrivilegeExec(ClientContext& context, TableFunctionInput& data, DataCh
   if (bind_data == nullptr) {
     return;
   }
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   const auto object = ResolveObject(context, store, bind_data->object_type, bind_data->catalog,
                                     bind_data->schema, bind_data->table);
-  duckdb::hyleon::auth::RequireObjectOwner(context, object.object_type, object.id,
+  hyleon::auth::RequireObjectOwner(context, object.object_type, object.id,
                                            "grant privileges");
   RoleInfo role;
   if (!store.GetRole(bind_data->role, role)) {
@@ -143,10 +143,10 @@ void RevokePrivilegeExec(ClientContext& context, TableFunctionInput& data, DataC
   if (bind_data == nullptr) {
     return;
   }
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   const auto object = ResolveObject(context, store, bind_data->object_type, bind_data->catalog,
                                     bind_data->schema, bind_data->table);
-  duckdb::hyleon::auth::RequireObjectOwner(context, object.object_type, object.id,
+  hyleon::auth::RequireObjectOwner(context, object.object_type, object.id,
                                            "revoke privileges");
   RoleInfo role;
   if (!store.GetRole(bind_data->role, role)) {
@@ -174,11 +174,11 @@ unique_ptr<FunctionData> AlterOwnerBind([[maybe_unused]] ClientContext& context,
                                         vector<LogicalType>& return_types,
                                         vector<Identifier>& names) {
   auto bind_data = make_uniq<AlterOwnerBindData>();
-  bind_data->object_type = duckdb::hyleon::extension::ArgumentString(input, 0, "AlterOwnerBind");
-  bind_data->catalog = duckdb::hyleon::extension::ArgumentString(input, 1, "AlterOwnerBind");
-  bind_data->schema = duckdb::hyleon::extension::ArgumentString(input, 2, "AlterOwnerBind");
-  bind_data->table = duckdb::hyleon::extension::ArgumentString(input, 3, "AlterOwnerBind");
-  bind_data->role = duckdb::hyleon::extension::ArgumentString(input, 4, "AlterOwnerBind");
+  bind_data->object_type = hyleon::extension::ArgumentString(input, 0, "AlterOwnerBind");
+  bind_data->catalog = hyleon::extension::ArgumentString(input, 1, "AlterOwnerBind");
+  bind_data->schema = hyleon::extension::ArgumentString(input, 2, "AlterOwnerBind");
+  bind_data->table = hyleon::extension::ArgumentString(input, 3, "AlterOwnerBind");
+  bind_data->role = hyleon::extension::ArgumentString(input, 4, "AlterOwnerBind");
   return FinishRoleBind(std::move(bind_data), return_types, names);
 }
 
@@ -187,10 +187,10 @@ void AlterOwnerExec(ClientContext& context, TableFunctionInput& data, DataChunk&
   if (bind_data == nullptr) {
     return;
   }
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   const auto object = ResolveObject(context, store, bind_data->object_type, bind_data->catalog,
                                     bind_data->schema, bind_data->table);
-  duckdb::hyleon::auth::RequireObjectOwner(context, object.object_type, object.id, "change owner");
+  hyleon::auth::RequireObjectOwner(context, object.object_type, object.id, "change owner");
   RoleInfo role;
   if (!store.GetRole(bind_data->role, role)) {
     ThrowRoleNotFound(bind_data->role);
@@ -204,9 +204,7 @@ void AlterOwnerExec(ClientContext& context, TableFunctionInput& data, DataChunk&
   output.SetChildCardinality(0);
 }
 
-}
 
-using namespace detail;
 
 TableFunction HyleonGrantPrivilegeTableFunction() {
   vector<LogicalType> const arguments(6, LogicalType::VARCHAR);

@@ -9,14 +9,14 @@
 #include <mutex>
 #include <span>
 #include <unordered_map>
-#include "duckdb/hyleon/extension/scalar_function_factory.hpp"
-#include "duckdb/hyleon/storage/cache_eviction.hpp"
-#include "duckdb/hyleon/storage/object_cache_generation.hpp"
+#include "hyleon/extension/scalar_function_factory.hpp"
+#include "hyleon/storage/cache_eviction.hpp"
+#include "hyleon/storage/object_cache_generation.hpp"
 
-#include "duckdb/hyleon/functions/image/image_decode.hpp"
-#include "duckdb/hyleon/functions/stereo/stereo_rectify.hpp"
-#include "duckdb/hyleon/media/camera_geometry.hpp"
-#include "duckdb/hyleon/types/hyleon_types.hpp"
+#include "hyleon/sql/functions/image_decode.hpp"
+#include "hyleon/sql/functions/stereo_rectify.hpp"
+#include "hyleon/media/camera_geometry.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/types.hpp"
@@ -29,28 +29,29 @@
 
 #include <stdexcept>
 #include <utility>
-namespace duckdb::hyleon::extension {}
-using namespace duckdb::hyleon::extension;
-namespace duckdb::hyleon::functions::image {}
-using namespace duckdb::hyleon::functions::image;
-namespace duckdb::hyleon::functions::stereo {}
-using namespace duckdb::hyleon::functions::stereo;
-namespace duckdb::hyleon::media {}
-using namespace duckdb::hyleon::media;
-namespace duckdb::hyleon::storage {}
-using namespace duckdb::hyleon::storage;
-namespace duckdb::hyleon::types {}
-using namespace duckdb::hyleon::types;
+using namespace ::duckdb;
+namespace hyleon::extension {}
+using namespace hyleon::extension;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
+namespace hyleon::media {}
+using namespace hyleon::media;
+namespace hyleon::storage {}
+using namespace hyleon::storage;
+namespace hyleon::types {}
+using namespace hyleon::types;
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
 namespace {
 
 constexpr std::size_t kRectificationCacheEntries = 8;
 
 LogicalType StereoPairType() {
   child_list_t<LogicalType> fields;
-  fields.emplace_back("left_rect", duckdb::hyleon::types::ImageType());
-  fields.emplace_back("right_rect", duckdb::hyleon::types::ImageType());
+  fields.emplace_back("left_rect", hyleon::types::ImageType());
+  fields.emplace_back("right_rect", hyleon::types::ImageType());
   return LogicalType::STRUCT(std::move(fields));
 }
 
@@ -74,22 +75,22 @@ void RequirePositiveFocal(std::span<const double, 9> K, const char* what) {
 }
 
 void RequireInvertibleBlock(std::span<const double, 9> block, const char* what) {
-  const double determinant = duckdb::hyleon::functions::stereo::Det3(block);
+  const double determinant = hyleon::sql::Det3(block);
   if (!std::isfinite(determinant) || determinant == 0.0) {
     throw InvalidInputException("%s must be invertible, its 3x3 block is singular", what);
   }
 }
 
 void RequireInvertibleProjection(const vector<double>& p, const char* what) {
-  RequireInvertibleBlock(duckdb::hyleon::media::ProjectionBlock(p).values, what);
+  RequireInvertibleBlock(hyleon::media::ProjectionBlock(p).values, what);
 }
 
-duckdb::hyleon::functions::stereo::DistortionModel ParseDistortionModel(const string& model) {
+hyleon::sql::DistortionModel ParseDistortionModel(const string& model) {
   if (model == "fisheye" || model == "equidistant") {
-    return duckdb::hyleon::functions::stereo::DistortionModel::FISHEYE;
+    return hyleon::sql::DistortionModel::FISHEYE;
   }
   if (model == "pinhole" || model == "radtan") {
-    return duckdb::hyleon::functions::stereo::DistortionModel::RADTAN;
+    return hyleon::sql::DistortionModel::RADTAN;
   }
   throw InvalidInputException(
       "unsupported distortion model '%s', expected one of 'pinhole', 'radtan', 'fisheye', "
@@ -97,8 +98,8 @@ duckdb::hyleon::functions::stereo::DistortionModel ParseDistortionModel(const st
       model);
 }
 
-idx_t DistortionLength(duckdb::hyleon::functions::stereo::DistortionModel model) {
-  return model == duckdb::hyleon::functions::stereo::DistortionModel::FISHEYE ? 4 : 5;
+idx_t DistortionLength(hyleon::sql::DistortionModel model) {
+  return model == hyleon::sql::DistortionModel::FISHEYE ? 4 : 5;
 }
 
 struct CalibrationInputs {
@@ -108,32 +109,32 @@ struct CalibrationInputs {
   std::array<double, 5> D2{};
   std::array<double, 12> P1{};
   std::array<double, 12> P2{};
-  duckdb::hyleon::functions::stereo::DistortionModel model{};
+  hyleon::sql::DistortionModel model{};
 };
 
 CalibrationInputs ReadCalibrationInputs(DataChunk& args, idx_t row) {
-  const auto left_camera = duckdb::hyleon::types::ReadCameraInfo(args, 2, row);
-  const auto right_camera = duckdb::hyleon::types::ReadCameraInfo(args, 3, row);
+  const auto left_camera = hyleon::types::ReadCameraInfo(args, 2, row);
+  const auto right_camera = hyleon::types::ReadCameraInfo(args, 3, row);
 
   string model;
-  if (args.ColumnCount() > 4 && !duckdb::hyleon::types::RowIsNull(args, 4, row)) {
-    model = duckdb::hyleon::types::ReadString(args, 4, row);
+  if (args.ColumnCount() > 4 && !hyleon::types::RowIsNull(args, 4, row)) {
+    model = hyleon::types::ReadString(args, 4, row);
   }
 
   const auto distortion_model = ParseDistortionModel(model);
   const auto distortion_length = DistortionLength(distortion_model);
   CalibrationInputs inputs;
-  FillArray(duckdb::hyleon::media::RequireCameraIntrinsics(left_camera.k, "left camera k").Span(),
+  FillArray(hyleon::media::RequireCameraIntrinsics(left_camera.k, "left camera k").Span(),
             inputs.K1, "left camera k");
-  FillArray(duckdb::hyleon::media::RequireCameraIntrinsics(right_camera.k, "right camera k").Span(),
+  FillArray(hyleon::media::RequireCameraIntrinsics(right_camera.k, "right camera k").Span(),
             inputs.K2, "right camera k");
   if (!left_camera.d.empty()) {
-    duckdb::hyleon::types::RequireDoubleCount(left_camera.d.size(), distortion_length,
+    hyleon::types::RequireDoubleCount(left_camera.d.size(), distortion_length,
                                               "left camera d");
     FillArray(left_camera.d, inputs.D1, "left camera d");
   }
   if (!right_camera.d.empty()) {
-    duckdb::hyleon::types::RequireDoubleCount(right_camera.d.size(), distortion_length,
+    hyleon::types::RequireDoubleCount(right_camera.d.size(), distortion_length,
                                               "right camera d");
     FillArray(right_camera.d, inputs.D2, "right camera d");
   }
@@ -144,14 +145,14 @@ CalibrationInputs ReadCalibrationInputs(DataChunk& args, idx_t row) {
   FillArray(left_camera.p, inputs.P1, "left camera p");
   FillArray(right_camera.p, inputs.P2, "right camera p");
 
-  duckdb::hyleon::media::RequireFiniteValues(inputs.K1, "left camera k");
-  duckdb::hyleon::media::RequireFiniteValues(inputs.K2, "right camera k");
-  duckdb::hyleon::media::RequireFiniteValues(std::span(inputs.D1).first(distortion_length),
+  hyleon::media::RequireFiniteValues(inputs.K1, "left camera k");
+  hyleon::media::RequireFiniteValues(inputs.K2, "right camera k");
+  hyleon::media::RequireFiniteValues(std::span(inputs.D1).first(distortion_length),
                                              "left camera d");
-  duckdb::hyleon::media::RequireFiniteValues(std::span(inputs.D2).first(distortion_length),
+  hyleon::media::RequireFiniteValues(std::span(inputs.D2).first(distortion_length),
                                              "right camera d");
-  duckdb::hyleon::media::RequireFiniteValues(left_camera.p, "left camera p");
-  duckdb::hyleon::media::RequireFiniteValues(right_camera.p, "right camera p");
+  hyleon::media::RequireFiniteValues(left_camera.p, "left camera p");
+  hyleon::media::RequireFiniteValues(right_camera.p, "right camera p");
   RequirePositiveFocal(inputs.K1, "left camera k");
   RequirePositiveFocal(inputs.K2, "right camera k");
   RequireInvertibleBlock(inputs.K1, "left camera k");
@@ -171,7 +172,7 @@ struct RectificationKey {
   std::array<double, 12> P2{};
   int32_t width = 0;
   int32_t height = 0;
-  duckdb::hyleon::functions::stereo::DistortionModel model{};
+  hyleon::sql::DistortionModel model{};
 
   bool operator==(const RectificationKey& other) const {
     return K1 == other.K1 && K2 == other.K2 && D1 == other.D1 && D2 == other.D2 && P1 == other.P1 &&
@@ -222,8 +223,8 @@ RectificationKey MakeRectificationKey(const CalibrationInputs& inputs, int32_t w
 }
 
 struct RectificationGroup {
-  duckdb::hyleon::functions::stereo::RectificationMaps left;
-  duckdb::hyleon::functions::stereo::RectificationMaps right;
+  hyleon::sql::RectificationMaps left;
+  hyleon::sql::RectificationMaps right;
 };
 
 using RectificationGroupPtr = std::shared_ptr<const RectificationGroup>;
@@ -255,17 +256,17 @@ std::size_t GroupBytes(const RectificationGroup& group) {
 
 RectificationGroup BuildRectificationGroup(const CalibrationInputs& inputs, int32_t width,
                                            int32_t height) {
-  const auto size = duckdb::hyleon::functions::stereo::MakeStereoSize(width, height);
+  const auto size = hyleon::sql::MakeStereoSize(width, height);
   RectificationGroup group;
   try {
-    const auto pose = duckdb::hyleon::functions::stereo::RelativePoseFromProjection(
+    const auto pose = hyleon::sql::RelativePoseFromProjection(
         std::span<const double, 12>(inputs.P1.data(), 12),
         std::span<const double, 12>(inputs.P2.data(), 12));
-    const auto rect = duckdb::hyleon::functions::stereo::StereoRectifyPinhole(inputs.K1, inputs.K2,
+    const auto rect = hyleon::sql::StereoRectifyPinhole(inputs.K1, inputs.K2,
                                                                               pose.R, pose.T, size);
-    duckdb::hyleon::functions::stereo::InitUndistortRectifyMap(
+    hyleon::sql::InitUndistortRectifyMap(
         {inputs.K1, inputs.D1, rect.R1, rect.P1}, size, group.left, inputs.model);
-    duckdb::hyleon::functions::stereo::InitUndistortRectifyMap(
+    hyleon::sql::InitUndistortRectifyMap(
         {inputs.K2, inputs.D2, rect.R2, rect.P2}, size, group.right, inputs.model);
   } catch (const std::invalid_argument& error) {
     throw InvalidInputException("%s", error.what());
@@ -292,8 +293,8 @@ RectificationGroupPtr RectificationGroupFor(const CalibrationInputs& inputs, int
   for (const auto& kept : cache.entries) {
     held_bytes += GroupBytes(*kept.second.group);
   }
-  const auto evicted = duckdb::hyleon::storage::CacheEvictionCount(
-      {kRectificationCacheEntries, duckdb::hyleon::storage::kUnboundedBytes, held_bytes,
+  const auto evicted = hyleon::storage::CacheEvictionCount(
+      {kRectificationCacheEntries, hyleon::storage::kUnboundedBytes, held_bytes,
        cache.order.size()});
   for (std::size_t index = 0; index < evicted; index++) {
     cache.entries.erase(cache.order.front());
@@ -302,29 +303,29 @@ RectificationGroupPtr RectificationGroupFor(const CalibrationInputs& inputs, int
   return inserted.first->second.group;
 }
 
-void RemapInto(const duckdb::hyleon::functions::image::GrayPlaneView& plane,
-               duckdb::hyleon::functions::stereo::StereoSize size,
-               const duckdb::hyleon::functions::stereo::RectificationMaps& maps, string& output) {
+void RemapInto(const hyleon::sql::GrayPlaneView& plane,
+               hyleon::sql::StereoSize size,
+               const hyleon::sql::RectificationMaps& maps, string& output) {
   const auto plane_bytes = static_cast<size_t>(size.width) * static_cast<size_t>(size.height);
   if (plane.size < plane_bytes) {
     throw InvalidInputException("the IMAGE declares %d x %d but its gray plane carries %llu bytes",
                                 size.width, size.height, plane.size);
   }
   output.resize(plane_bytes);
-  duckdb::hyleon::functions::stereo::Remap(const_data_ptr_cast(plane.data), size, maps,
+  hyleon::sql::Remap(const_data_ptr_cast(plane.data), size, maps,
                                            data_ptr_cast(output.data()), size);
 }
 
-void RectifyRow(const CalibrationInputs& calibration, const duckdb::hyleon::types::ImageValue& left,
-                const duckdb::hyleon::types::ImageValue& right,
-                duckdb::hyleon::types::ImageValue& left_image,
-                duckdb::hyleon::types::ImageValue& right_image) {
-  duckdb::hyleon::media::ImageShapeOf(left, "the left IMAGE");
-  duckdb::hyleon::media::RequireSameImageShape(left, right, "both frames");
+void RectifyRow(const CalibrationInputs& calibration, const hyleon::types::ImageValue& left,
+                const hyleon::types::ImageValue& right,
+                hyleon::types::ImageValue& left_image,
+                hyleon::types::ImageValue& right_image) {
+  hyleon::media::ImageShapeOf(left, "the left IMAGE");
+  hyleon::media::RequireSameImageShape(left, right, "both frames");
   const auto group = RectificationGroupFor(calibration, left.width, left.height);
-  const auto left_plane = duckdb::hyleon::functions::image::DecodeImageToGrayView(left);
-  const auto right_plane = duckdb::hyleon::functions::image::DecodeImageToGrayView(right);
-  const auto size = duckdb::hyleon::functions::stereo::MakeStereoSize(left.width, left.height);
+  const auto left_plane = hyleon::sql::DecodeImageToGrayView(left);
+  const auto right_plane = hyleon::sql::DecodeImageToGrayView(right);
+  const auto size = hyleon::sql::MakeStereoSize(left.width, left.height);
   RemapInto(left_plane, size, group->left, left_image.data);
   RemapInto(right_plane, size, group->right, right_image.data);
 
@@ -343,25 +344,25 @@ void RectifyRow(const CalibrationInputs& calibration, const duckdb::hyleon::type
 
 void StereoRectifyScalar(DataChunk& args, [[maybe_unused]] ExpressionState& state, Vector& result) {
   auto& rectified = StructVector::GetEntries(result);
-  duckdb::hyleon::extension::ForEachNonNullScalarRow(args, 4, result, [&](idx_t row) {
-    const auto left = duckdb::hyleon::types::ReadImage(args, 0, row);
-    const auto right = duckdb::hyleon::types::ReadImage(args, 1, row);
+  hyleon::extension::ForEachNonNullScalarRow(args, 4, result, [&](idx_t row) {
+    const auto left = hyleon::types::ReadImage(args, 0, row);
+    const auto right = hyleon::types::ReadImage(args, 1, row);
     const auto calibration = ReadCalibrationInputs(args, row);
-    duckdb::hyleon::types::ImageValue left_image;
-    duckdb::hyleon::types::ImageValue right_image;
+    hyleon::types::ImageValue left_image;
+    hyleon::types::ImageValue right_image;
     RectifyRow(calibration, left, right, left_image, right_image);
-    duckdb::hyleon::types::WriteImage(rectified[0], row, left_image);
-    duckdb::hyleon::types::WriteImage(rectified[1], row, right_image);
+    hyleon::types::WriteImage(rectified[0], row, left_image);
+    hyleon::types::WriteImage(rectified[1], row, right_image);
   });
 }
 
 }
 
 void RegisterStereo(ExtensionLoader& loader) {
-  loader.RegisterFunction(duckdb::hyleon::extension::MakeScalarFunction(
+  loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
       "stereo_rectify",
-      {duckdb::hyleon::types::ImageType(), duckdb::hyleon::types::ImageType(),
-       duckdb::hyleon::types::CameraInfoType(), duckdb::hyleon::types::CameraInfoType(),
+      {hyleon::types::ImageType(), hyleon::types::ImageType(),
+       hyleon::types::CameraInfoType(), hyleon::types::CameraInfoType(),
        LogicalType::VARCHAR},
       StereoPairType(), StereoRectifyScalar));
 }

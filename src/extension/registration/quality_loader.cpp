@@ -1,15 +1,16 @@
 #include "quality_loader.hpp"
 
-#include "duckdb/hyleon/functions/quality/quality_aggregate.hpp"
-#include "duckdb/hyleon/functions/quality/series_aggregates.hpp"
-#include "duckdb/hyleon/functions/quality/video_probe.hpp"
+#include "hyleon/sql/functions/quality_aggregate.hpp"
+#include "hyleon/sql/functions/series_aggregates.hpp"
+#include "hyleon/sql/functions/video_probe.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
-namespace duckdb::hyleon::functions::quality {}
-using namespace duckdb::hyleon::functions::quality;
+using namespace ::duckdb;
+namespace hyleon::sql {}
+using namespace hyleon::sql;
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
 
 void RegisterQuality(ExtensionLoader& loader) {
   RegisterQualityAggregates(loader);

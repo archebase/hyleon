@@ -9,7 +9,8 @@
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
 
-namespace duckdb::hyleon::extension::registration {
+using namespace ::duckdb;
+namespace hyleon::extension {
 namespace {
 
 void BlobLengthScalar(DataChunk& args, [[maybe_unused]] ExpressionState& state, Vector& result) {

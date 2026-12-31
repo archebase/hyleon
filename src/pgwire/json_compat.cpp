@@ -23,9 +23,9 @@
 #include "hyleon/common/text/numeric_text.hpp"
 #include "hyleon/common/text/whitespace.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
-using namespace ::hyleon::common::detail;
-using namespace ::hyleon::common::failure;
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
+using namespace ::hyleon::common;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 namespace {
@@ -355,7 +355,7 @@ std::vector<Edit> ArrayTableEdits(const SqlTokens& tokens, const std::string& sq
         sql.substr(tokens.items[i + 1].end, tokens.items[close].begin - tokens.items[i + 1].end);
     std::string replacement = "unnest";
     replacement.append(between)
-        .append(::hyleon::common::detail::HelperFunctionSql("__hyleon_json_array_values"))
+        .append(::hyleon::common::HelperFunctionSql("__hyleon_json_array_values"))
         .append("(")
         .append(argument)
         .append("))");
@@ -456,7 +456,7 @@ std::vector<Edit> OperatorEdits(const SqlTokens& tokens, const std::string& sql,
       continue;
     }
     std::string replacement =
-        path ? ::hyleon::common::detail::HelperFunctionSql("__hyleon_jsonb_path") + "(("
+        path ? ::hyleon::common::HelperFunctionSql("__hyleon_jsonb_path") + "(("
              : "pg_catalog.jsonb_exists((";
     replacement.append(lhs).append("),(").append(rhs).append("))");
     edits.push_back(

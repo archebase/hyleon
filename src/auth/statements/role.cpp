@@ -1,4 +1,4 @@
-#include "duckdb/hyleon/auth/role_statements.hpp"
+#include "hyleon/auth/role_statements.hpp"
 
 #include <cctype>
 #include <cstddef>
@@ -13,11 +13,11 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types.hpp"
-#include "duckdb/hyleon/auth/access_control.hpp"
-#include "duckdb/hyleon/extension/parser_extension_plan.hpp"
-#include "duckdb/hyleon/extension/positional_arguments.hpp"
-#include "duckdb/hyleon/storage/lance/lance_common.hpp"
-#include "duckdb/hyleon/storage/lance/sql/lance_metadata_store.hpp"
+#include "hyleon/auth/access_control.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/extension/positional_arguments.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -28,18 +28,18 @@
 #include "hyleon/pgwire/scram.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
-namespace duckdb::hyleon::storage::lance::sql {}
-using namespace duckdb::hyleon::storage::lance::sql;
-namespace duckdb::hyleon::extension {}
-using namespace duckdb::hyleon::extension;
-using namespace duckdb::hyleon::storage::lance;
+using namespace ::duckdb;
+namespace hyleon::storage {}
+using namespace hyleon::storage;
+namespace hyleon::extension {}
+using namespace hyleon::extension;
+using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 #include "../detail/role_statements_internal.hpp"
 
-namespace duckdb::hyleon::auth {
+namespace hyleon::auth {
 
-namespace detail {
 
 using ::hyleon::metadata::MetadataError;
 using ::hyleon::metadata::MetadataStore;
@@ -114,7 +114,7 @@ std::string ResolveRoleSpec(ClientContext& context, std::string_view requested) 
 }
 
 int64_t GrantorId(ClientContext& context, MetadataStore& store) {
-  const auto current = duckdb::hyleon::auth::CurrentRoleId(context);
+  const auto current = hyleon::auth::CurrentRoleId(context);
   if (current.has_value()) {
     return *current;
   }
@@ -135,7 +135,7 @@ std::string ActorName(ClientContext& context) {
 }
 
 int64_t ActorIdOrZero(ClientContext& context, MetadataStore& store) {
-  const auto current = duckdb::hyleon::auth::CurrentRoleId(context);
+  const auto current = hyleon::auth::CurrentRoleId(context);
   if (current.has_value()) {
     return *current;
   }
@@ -166,11 +166,11 @@ unique_ptr<FunctionData> CreateRoleBind([[maybe_unused]] ClientContext& context,
                                         vector<LogicalType>& return_types,
                                         vector<Identifier>& names) {
   auto bind_data = make_uniq<CreateRoleBindData>();
-  bind_data->name = duckdb::hyleon::extension::ArgumentString(input, 0, "CreateRoleBind");
-  bind_data->superuser = duckdb::hyleon::extension::ArgumentBool(input, 1, "CreateRoleBind");
-  bind_data->can_login = duckdb::hyleon::extension::ArgumentBool(input, 2, "CreateRoleBind");
-  bind_data->password_set = duckdb::hyleon::extension::ArgumentBool(input, 3, "CreateRoleBind");
-  bind_data->password = duckdb::hyleon::extension::ArgumentString(input, 4, "CreateRoleBind");
+  bind_data->name = hyleon::extension::ArgumentString(input, 0, "CreateRoleBind");
+  bind_data->superuser = hyleon::extension::ArgumentBool(input, 1, "CreateRoleBind");
+  bind_data->can_login = hyleon::extension::ArgumentBool(input, 2, "CreateRoleBind");
+  bind_data->password_set = hyleon::extension::ArgumentBool(input, 3, "CreateRoleBind");
+  bind_data->password = hyleon::extension::ArgumentString(input, 4, "CreateRoleBind");
   return FinishRoleBind(std::move(bind_data), return_types, names);
 }
 
@@ -179,8 +179,8 @@ void CreateRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk&
   if (bind_data == nullptr) {
     return;
   }
-  duckdb::hyleon::auth::RequireSuperuser(context, "create roles");
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  hyleon::auth::RequireSuperuser(context, "create roles");
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   RoleInfo role;
   role.name = bind_data->name;
   role.superuser = bind_data->superuser;
@@ -215,14 +215,14 @@ unique_ptr<FunctionData> AlterRoleBind([[maybe_unused]] ClientContext& context,
                                        vector<LogicalType>& return_types,
                                        vector<Identifier>& names) {
   auto bind_data = make_uniq<AlterRoleBindData>();
-  bind_data->name = duckdb::hyleon::extension::ArgumentString(input, 0, "AlterRoleBind");
-  bind_data->has_can_login = duckdb::hyleon::extension::ArgumentBool(input, 1, "AlterRoleBind");
-  bind_data->can_login = duckdb::hyleon::extension::ArgumentBool(input, 2, "AlterRoleBind");
-  bind_data->has_superuser = duckdb::hyleon::extension::ArgumentBool(input, 3, "AlterRoleBind");
-  bind_data->superuser = duckdb::hyleon::extension::ArgumentBool(input, 4, "AlterRoleBind");
-  bind_data->password_set = duckdb::hyleon::extension::ArgumentBool(input, 5, "AlterRoleBind");
-  bind_data->password_null = duckdb::hyleon::extension::ArgumentBool(input, 6, "AlterRoleBind");
-  bind_data->password = duckdb::hyleon::extension::ArgumentString(input, 7, "AlterRoleBind");
+  bind_data->name = hyleon::extension::ArgumentString(input, 0, "AlterRoleBind");
+  bind_data->has_can_login = hyleon::extension::ArgumentBool(input, 1, "AlterRoleBind");
+  bind_data->can_login = hyleon::extension::ArgumentBool(input, 2, "AlterRoleBind");
+  bind_data->has_superuser = hyleon::extension::ArgumentBool(input, 3, "AlterRoleBind");
+  bind_data->superuser = hyleon::extension::ArgumentBool(input, 4, "AlterRoleBind");
+  bind_data->password_set = hyleon::extension::ArgumentBool(input, 5, "AlterRoleBind");
+  bind_data->password_null = hyleon::extension::ArgumentBool(input, 6, "AlterRoleBind");
+  bind_data->password = hyleon::extension::ArgumentString(input, 7, "AlterRoleBind");
   return FinishRoleBind(std::move(bind_data), return_types, names);
 }
 
@@ -231,16 +231,16 @@ void AlterRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& 
   if (bind_data == nullptr) {
     return;
   }
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   const auto target = ResolveRoleSpec(context, bind_data->name);
-  if (!duckdb::hyleon::auth::IsSuperuser(context)) {
-    const auto current = duckdb::hyleon::auth::CurrentRole(context);
+  if (!hyleon::auth::IsSuperuser(context)) {
+    const auto current = hyleon::auth::CurrentRole(context);
     if (!current) {
-      duckdb::hyleon::auth::RequireSuperuser(context, "alter roles");
+      hyleon::auth::RequireSuperuser(context, "alter roles");
       throw PermissionException("permission denied: current role is unavailable");
     }
     if (current->name != target) {
-      duckdb::hyleon::auth::RequireSuperuser(context, "alter roles");
+      hyleon::auth::RequireSuperuser(context, "alter roles");
     }
     if (bind_data->has_can_login || bind_data->has_superuser || bind_data->password_null ||
         !bind_data->password_set || bind_data->password.empty()) {
@@ -285,8 +285,8 @@ unique_ptr<FunctionData> RenameRoleBind([[maybe_unused]] ClientContext& context,
                                         vector<LogicalType>& return_types,
                                         vector<Identifier>& names) {
   auto bind_data = make_uniq<RenameRoleBindData>();
-  bind_data->name = duckdb::hyleon::extension::ArgumentString(input, 0, "RenameRoleBind");
-  bind_data->new_name = duckdb::hyleon::extension::ArgumentString(input, 1, "RenameRoleBind");
+  bind_data->name = hyleon::extension::ArgumentString(input, 0, "RenameRoleBind");
+  bind_data->new_name = hyleon::extension::ArgumentString(input, 1, "RenameRoleBind");
   return FinishRoleBind(std::move(bind_data), return_types, names);
 }
 
@@ -295,8 +295,8 @@ void RenameRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk&
   if (bind_data == nullptr) {
     return;
   }
-  duckdb::hyleon::auth::RequireSuperuser(context, "rename roles");
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  hyleon::auth::RequireSuperuser(context, "rename roles");
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   RoleInfo renamed;
   const auto written = store.RenameRole(bind_data->name, bind_data->new_name, renamed);
   if (written == WriteResult::NotFound) {
@@ -318,7 +318,7 @@ unique_ptr<FunctionData> DropRoleBind([[maybe_unused]] ClientContext& context,
                                       vector<LogicalType>& return_types,
                                       vector<Identifier>& names) {
   auto bind_data = make_uniq<DropRoleBindData>();
-  bind_data->name = duckdb::hyleon::extension::ArgumentString(input, 0, "DropRoleBind");
+  bind_data->name = hyleon::extension::ArgumentString(input, 0, "DropRoleBind");
   return FinishRoleBind(std::move(bind_data), return_types, names);
 }
 
@@ -327,8 +327,8 @@ void DropRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk& o
   if (bind_data == nullptr) {
     return;
   }
-  duckdb::hyleon::auth::RequireSuperuser(context, "drop roles");
-  auto& store = duckdb::hyleon::auth::RequireMetadataStore(context);
+  hyleon::auth::RequireSuperuser(context, "drop roles");
+  auto& store = hyleon::auth::RequireMetadataStore(context);
   WriteResult written = WriteResult::NotFound;
   try {
     written = store.DropRole(bind_data->name);
@@ -364,9 +364,7 @@ std::string ObjectDescription(const HyleonRoleParseData& data) {
   return type + " " + name;
 }
 
-}
 
-using namespace detail;
 
 TableFunction HyleonCreateRoleTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::BOOLEAN,
@@ -517,12 +515,12 @@ std::string HyleonRoleParseData::ToString() const {
 }
 
 ParserExtension HyleonRoleParserExtension() {
-  return duckdb::hyleon::extension::StatementParserExtension(HyleonRolePlan);
+  return hyleon::sql::StatementParserExtension(HyleonRolePlan);
 }
 
 void InitializeHyleonRolePlan() {
-  duckdb::hyleon::extension::InstallStatementParserExtension(
-      duckdb::hyleon::extension::StatementParserExtension(HyleonRolePlan), HyleonRolePlan);
+  hyleon::sql::InstallStatementParserExtension(
+      hyleon::sql::StatementParserExtension(HyleonRolePlan), HyleonRolePlan);
 }
 
 void RegisterHyleonRoleStatements([[maybe_unused]] ExtensionLoader& loader) {

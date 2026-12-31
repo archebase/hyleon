@@ -3,7 +3,8 @@ class ExtensionLoader;
 }
 #pragma once
 
-namespace duckdb::hyleon::extension::registration {
+namespace hyleon::extension {
+using namespace ::duckdb;
 
 void RegisterLance(ExtensionLoader& loader);
 

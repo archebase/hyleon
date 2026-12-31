@@ -35,8 +35,8 @@
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/pgwire/protocol.hpp"
 #include "hyleon/pgwire/server_diagnostics.hpp"
-using namespace ::hyleon::common::failure;
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

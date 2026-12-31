@@ -1,7 +1,8 @@
-#include "duckdb/hyleon/storage/cache_eviction.hpp"
+#include "hyleon/storage/cache_eviction.hpp"
 #include <cstddef>
 
-namespace duckdb::hyleon::storage {
+using namespace ::duckdb;
+namespace hyleon::storage {
 
 std::size_t CacheEvictionCount(const CacheEvictionLimits& limits) {
   std::size_t evicted = 0;

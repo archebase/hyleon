@@ -16,7 +16,7 @@
 #include "hyleon/server/arguments.hpp"
 #include "hyleon/server/config.hpp"
 #include "hyleon/server/engine.hpp"
-using namespace ::hyleon::common::failure;
+using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 using namespace ::hyleon::server;
@@ -47,7 +47,7 @@ void HandleStopSignal([[maybe_unused]] int signal_number) {
 void ReportStartupFailure(std::string_view stage) {
   ::hyleon::pgwire::LogServerDiagnostic(
       stage, ": ",
-      ::hyleon::common::failure::DescribeCaughtException("the operation gave no reason").message);
+      ::hyleon::common::DescribeCaughtException("the operation gave no reason").message);
 }
 
 int StartServer(::hyleon::pgwire::Server& server) {

@@ -15,7 +15,7 @@
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/metadata/metadata_names.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
-using namespace ::hyleon::common::text;
+using namespace ::hyleon::common;
 
 namespace hyleon::metadata {
 
@@ -343,11 +343,11 @@ template <std::size_t Count>
 std::optional<int> LookupValue(const std::array<MetadataNameEntry, Count>& entries,
                                std::string_view text) {
   for (const auto& entry : entries) {
-    if (::hyleon::common::text::EqualFold(text, entry.canonical)) {
+    if (::hyleon::common::EqualFold(text, entry.canonical)) {
       return entry.value;
     }
     for (const auto alias : entry.aliases) {
-      if (::hyleon::common::text::EqualFold(text, alias)) {
+      if (::hyleon::common::EqualFold(text, alias)) {
         return entry.value;
       }
     }
