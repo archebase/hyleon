@@ -520,6 +520,21 @@ TEST_CASE("LIMIT, OFFSET and TABLESAMPLE are pushed into the scan", "[explain_as
   Execute(db, "SELECT count(*) FROM " + dataset + " TABLESAMPLE SYSTEM (100 PERCENT)");
 }
 
+TEST_CASE("rowid point lookups use the single-threaded take scanner", "[explain_assertions]") {
+  PlanFixture fixture("scan_rowid_take_scanner");
+  auto& db = fixture.Db();
+  const auto dataset = "'" + LanceTestData("test_data.lance") + "'";
+
+  for (const std::string predicate : {"rowid = 2", "rowid IN (2, 0, 4)"}) {
+    const auto plan =
+        ExplainPlan(db, PlanKind::Analyzed, "SELECT name FROM " + dataset + " WHERE " + predicate);
+    REQUIRE((PlanField(db, plan, "Lance Scan Mode") == "dataset"));
+    REQUIRE((PlanField(db, plan, "Lance Scan Parallelism") == "1"));
+  }
+  REQUIRE((ScalarCount(db, "SELECT count(*) FROM (SELECT name FROM " + dataset +
+                               " WHERE rowid IN (2, 0, 4))") == 3));
+}
+
 TEST_CASE("one gate decides every predicate shape and reports each verdict",
           "[explain_assertions]") {
   PlanFixture fixture("pushdown_semantic_gate");
