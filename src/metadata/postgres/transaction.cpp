@@ -96,10 +96,7 @@ void PostgresMetadataStore::PrepareTableWrite(const std::string& txid, int64_t s
     (void)ExecuteWrite("ensure transaction", kTransactionEnsureTx,
                        MetadataParams{ParamText(txid), ParamNumber(snapshot_tsn), ParamText(now)});
     if (participant.write_mode == "base_write") {
-      (void)Query(kTransactionLockTableForBase, {Number(participant.table_id)});
-      MetadataWrites<PostgresMetadataStore>::RequireNoRow(
-          *this, kTransactionActiveBaseParticipant,
-          {ParamNumber(participant.table_id), ParamText(txid)}, "check active base participant");
+      MetadataWrites<PostgresMetadataStore>::AdmitBaseWrite(*this, participant.table_id, txid);
     }
     if (!participant.memwal) {
       MetadataWrites<PostgresMetadataStore>::InsertBaselineVisibility(
@@ -118,10 +115,7 @@ void PostgresMetadataStore::SetParticipantWriteMode(const std::string& txid, int
   RunMetadataTransaction(*this, [&]() {
     const auto now = NowIso8601();
     if (write_mode == "base_write") {
-      (void)Query(kTransactionLockTableForBase, {Number(table_id)});
-      MetadataWrites<PostgresMetadataStore>::RequireNoRow(*this, kTransactionActiveBaseParticipant,
-                                                          {ParamNumber(table_id), ParamText(txid)},
-                                                          "check active base participant");
+      MetadataWrites<PostgresMetadataStore>::AdmitBaseWrite(*this, table_id, txid);
     }
     (void)ExecuteWrite(
         "set participant conflict mode", kTransactionUpdateParticipantWriteMode,
@@ -129,6 +123,10 @@ void PostgresMetadataStore::SetParticipantWriteMode(const std::string& txid, int
     (void)ExecuteWrite("touch transaction", kTransactionTouch,
                        MetadataParams{ParamText(now), ParamText(txid)});
   });
+}
+
+void PostgresMetadataStore::LockTableForBaseWrite(int64_t table_id) {
+  (void)Query(kTransactionLockTableForBase, {Number(table_id)});
 }
 
 int64_t PostgresMetadataStore::AllocateTableId() {
