@@ -260,9 +260,7 @@ void DuckdbMetadataStore::PrepareTableWrite(const std::string& txid, int64_t sna
     (void)ExecuteWrite("ensure transaction", kTransactionEnsureTx,
                        {ParamText(txid), ParamNumber(snapshot_tsn), ParamText(now)});
     if (participant.write_mode == "base_write") {
-      MetadataWrites<DuckdbMetadataStore>::RequireNoRow(
-          *this, kTransactionActiveBaseParticipant,
-          {ParamNumber(participant.table_id), ParamText(txid)}, "check active base participant");
+      MetadataWrites<DuckdbMetadataStore>::AdmitBaseWrite(*this, participant.table_id, txid);
     }
     if (!participant.memwal) {
       MetadataWrites<DuckdbMetadataStore>::InsertBaselineVisibility(
@@ -278,9 +276,7 @@ void DuckdbMetadataStore::SetParticipantWriteMode(const std::string& txid, int64
   const auto lease = Acquire();
   RunMetadataTransaction(*this, [&]() {
     if (write_mode == "base_write") {
-      MetadataWrites<DuckdbMetadataStore>::RequireNoRow(*this, kTransactionActiveBaseParticipant,
-                                                        {ParamNumber(table_id), ParamText(txid)},
-                                                        "check active base participant");
+      MetadataWrites<DuckdbMetadataStore>::AdmitBaseWrite(*this, table_id, txid);
     }
     (void)ExecuteWrite("set participant conflict mode", kTransactionUpdateParticipantWriteMode,
                        {ParamText(write_mode), ParamText(txid), ParamNumber(table_id)});
@@ -288,6 +284,9 @@ void DuckdbMetadataStore::SetParticipantWriteMode(const std::string& txid, int64
                        {ParamText(NowIso8601()), ParamText(txid)});
   });
 }
+
+void DuckdbMetadataStore::LockTableForBaseWrite([[maybe_unused]] int64_t table_id) {}
+
 int64_t DuckdbMetadataStore::AllocateTableId() {
   const auto lease = Acquire();
   DuckStatement rows(Slot(), kTransactionAllocateTableId);

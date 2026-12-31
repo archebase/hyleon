@@ -134,6 +134,7 @@ public:
   PostgresMetadataStore(PostgresMetadataStore&&) = delete;
   PostgresMetadataStore& operator=(PostgresMetadataStore&&) = delete;
   HYLEON_METADATA_STORE_COMMON_PUBLIC_DECLARATIONS
+  void LockTableForBaseWrite(int64_t table_id);
 
 private:
   struct ConnectionSlot {

@@ -185,6 +185,7 @@ struct MetadataWrites {
                                        const std::string& transaction_id);
   static void InsertTransactionParticipant(Backend& backend, const std::string& transaction_id,
                                            const TransactionParticipant& participant);
+  static void AdmitBaseWrite(Backend& backend, int64_t table_id, const std::string& transaction_id);
 };
 
 template <class Backend>
@@ -194,6 +195,14 @@ void MetadataWrites<Backend>::RequireNoRow(Backend& backend, const char* probe,
   if (backend.ReadExists(probe, params, operation)) {
     throw MetadataTransactionConflict();
   }
+}
+
+template <class Backend>
+void MetadataWrites<Backend>::AdmitBaseWrite(Backend& backend, int64_t table_id,
+                                             const std::string& transaction_id) {
+  backend.LockTableForBaseWrite(table_id);
+  RequireNoRow(backend, kTransactionActiveBaseParticipant,
+               {ParamNumber(table_id), ParamText(transaction_id)}, "check active base participant");
 }
 
 template <class Backend>
