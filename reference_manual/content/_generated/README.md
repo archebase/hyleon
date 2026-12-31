@@ -1,15 +1,15 @@
-# 生成内容
+# Generated content
 
-本目录保存根据语句映射、语法和实测结果生成的手册内容，全部随仓库提交。
+This directory holds reference manual content generated from statement mappings, syntax and verified results, committed with the repository.
 
-## 为什么
+## Why
 
-生成内容让同一份输入得到同一份页面。发布构建不需要重新连接数据库或编译服务端。
+Generated content produces the same pages from the same input. The published build does not need to reconnect to a database or compile the server.
 
-## 原则
+## Principles
 
-- 生成内容不手工编辑；改生成源或生成脚本，再重新生成。
-- 同一输入必须得到逐字节一致的输出，不引入时间戳、网络等不确定因素。
-- 示例、函数说明和配置快照必须来自真实验证结果；未验证的部分明确标出，不编造。
-- 生成页面与手写页面遵守同一套产品口径。
-- 覆盖率和漂移检查失败时，先修正生成源，不绕过检查。
+- Generated content is never edited by hand; change the generation source or script and regenerate.
+- The same input must produce byte-identical output, with no timestamps, network access or other nondeterministic factors.
+- Examples, function descriptions and configuration snapshots must come from real verification results; unverified parts are marked explicitly and never invented.
+- Generated pages follow the same product wording as handwritten pages.
+- When coverage or drift checks fail, fix the generation source instead of bypassing the check.

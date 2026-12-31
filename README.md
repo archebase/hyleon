@@ -73,7 +73,7 @@ SELECT vehicle, speed FROM telemetry ORDER BY speed DESC;
 
 - [Reference manual](reference_manual/content/en/preface/index.mdx) — user documentation in English
   and Chinese.
-- [Python SDK](sdk/python/README.md) — installation and usage.
+- [Python SDK](sdk/python/README.md) — package overview and principles; usage lives in the reference manual.
 - [Glossary](docs/GLOSSARY.md) — repository terminology.
 - [CI principles and pipeline constraints](docs/CI.md) — verification and pipeline policy.
 

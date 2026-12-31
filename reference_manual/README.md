@@ -1,15 +1,15 @@
 # Hyleon Reference Manual
 
-Hyleon 的产品参考手册，结构参照 PostgreSQL 手册。
+The product reference manual for Hyleon, structured after the PostgreSQL manual.
 
-手册正文与站点放在同一目录，因为它们是同一个交付物：正文决定读者看到什么，站点决定如何呈现和发布。
+Manual content and the site live in the same directory because they are one deliverable: the content decides what readers see, and the site decides how it is presented and published.
 
-- `content/`：中英文正文、人工元数据与生成内容
-- `site/`：站点、生成器与检查脚本
+- `content/`: Chinese and English pages, manual metadata and generated content
+- `site/`: the site, its generator and checks
 
-## 原则
+## Principles
 
-- 内容与站点一起评审、一起发布，不各自维护副本。
-- 公开内容只描述 Hyleon 的产品行为，不暴露内部实现和来源。
-- 生成内容可复现，来源于仓库内的元数据和真实验证结果。
-- 发布构建只依赖 Node，不依赖 C++ 构建、数据库或外部服务。
+- Content and site are reviewed and released together, never as separately maintained copies.
+- Public pages describe Hyleon product behavior only and never expose internal implementation or provenance.
+- Generated content is reproducible and comes from committed metadata and verified results.
+- The published build depends on Node only, not on the C++ build, a database or external services.
