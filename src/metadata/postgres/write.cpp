@@ -67,10 +67,7 @@ int64_t PostgresMetadataStore::Initialize() {
   CheckMetadataRegistryVersion(registry);
   if (registry.legacy_table_count > 0) {
     auto table_exists = [this](const char* table) {
-      const std::string statement =
-          "SELECT count(*) FROM information_schema.tables WHERE table_name = '" +
-          std::string(table) +
-          "' AND table_catalog = current_database() AND table_schema = current_schema()";
+      const std::string statement = LegacyTableExistsStatement(table);
       return CountRow(statement) > 0;
     };
     auto sequence_exists = [this](const char* sequence) {

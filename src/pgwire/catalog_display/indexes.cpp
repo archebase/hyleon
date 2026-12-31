@@ -46,41 +46,34 @@ const char* const kEmptyIndexSelect =
     "NULL::VARCHAR AS params, NULL::BIGINT AS rows_indexed, NULL::BIGINT AS size_bytes, "
     "NULL::VARCHAR AS details, NULL::VARCHAR AS definition WHERE false";
 
-const char* const kIndexListSelect =
-    "SELECT CAST(__hyleon_index_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
-    "CAST(__hyleon_index_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
-    "CAST(__hyleon_index_text(index, 'table_name') AS VARCHAR) AS table_name, "
-    "CAST(__hyleon_index_bigint(index, 'table_id') AS BIGINT) AS table_id, "
-    "CAST(__hyleon_index_bigint(index, 'index_id') AS BIGINT) AS index_id, "
-    "CAST(__hyleon_index_text(index, 'index_name') AS VARCHAR) AS index_name, "
-    "CAST(__hyleon_index_text(index, 'index_type') AS VARCHAR) AS index_type, "
-    "CAST(__hyleon_index_text(index, 'columns') AS VARCHAR) AS columns, "
-    "CAST(__hyleon_index_text(index, 'params') AS VARCHAR) AS params, "
-    "CAST(__hyleon_index_bigint(index, 'rows_indexed') AS BIGINT) AS rows_indexed, "
-    "CAST(__hyleon_index_bigint(index, 'size_bytes') AS BIGINT) AS size_bytes, "
-    "CAST(__hyleon_index_text(index, 'details') AS VARCHAR) AS details, "
-    "CAST(__hyleon_index_text(index, 'definition') AS VARCHAR) AS definition "
-    "FROM range(0, __hyleon_index_count()) AS indexes(index)";
+std::string IndexProjection() {
+  return "SELECT CAST(__hyleon_index_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
+         "CAST(__hyleon_index_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
+         "CAST(__hyleon_index_text(index, 'table_name') AS VARCHAR) AS table_name, "
+         "CAST(__hyleon_index_bigint(index, 'table_id') AS BIGINT) AS table_id, "
+         "CAST(__hyleon_index_bigint(index, 'index_id') AS BIGINT) AS index_id, "
+         "CAST(__hyleon_index_text(index, 'index_name') AS VARCHAR) AS index_name, "
+         "CAST(__hyleon_index_text(index, 'index_type') AS VARCHAR) AS index_type, "
+         "CAST(__hyleon_index_text(index, 'columns') AS VARCHAR) AS columns, "
+         "CAST(__hyleon_index_text(index, 'params') AS VARCHAR) AS params, "
+         "CAST(__hyleon_index_bigint(index, 'rows_indexed') AS BIGINT) AS rows_indexed, "
+         "CAST(__hyleon_index_bigint(index, 'size_bytes') AS BIGINT) AS size_bytes, "
+         "CAST(__hyleon_index_text(index, 'details') AS VARCHAR) AS details, "
+         "CAST(__hyleon_index_text(index, 'definition') AS VARCHAR) AS definition";
+}
 
-const char* const kHyleonIndexViewSelect =
-    "SELECT CAST(__hyleon_index_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
-    "CAST(__hyleon_index_text(index, 'schema_name') AS VARCHAR) AS schema_name, "
-    "CAST(__hyleon_index_text(index, 'table_name') AS VARCHAR) AS table_name, "
-    "CAST(__hyleon_index_bigint(index, 'table_id') AS BIGINT) AS table_id, "
-    "CAST(__hyleon_index_bigint(index, 'index_id') AS BIGINT) AS index_id, "
-    "CAST(__hyleon_index_text(index, 'index_name') AS VARCHAR) AS index_name, "
-    "CAST(__hyleon_index_text(index, 'index_type') AS VARCHAR) AS index_type, "
-    "CAST(__hyleon_index_text(index, 'columns') AS VARCHAR) AS columns, "
-    "CAST(__hyleon_index_text(index, 'params') AS VARCHAR) AS params, "
-    "CAST(__hyleon_index_bigint(index, 'rows_indexed') AS BIGINT) AS rows_indexed, "
-    "CAST(__hyleon_index_bigint(index, 'size_bytes') AS BIGINT) AS size_bytes, "
-    "CAST(__hyleon_index_text(index, 'details') AS VARCHAR) AS details, "
-    "CAST(__hyleon_index_text(index, 'definition') AS VARCHAR) AS definition, "
-    "CAST(__hyleon_index_bigint(index, 'dataset_version') AS BIGINT) AS dataset_version, "
-    "CAST(__hyleon_index_text(index, 'metadata') AS VARCHAR) AS metadata, "
-    "__hyleon_index_fragments(index, 'covered_fragments') AS covered_fragments, "
-    "__hyleon_index_fragments(index, 'uncovered_fragments') AS uncovered_fragments "
-    "FROM range(0, __hyleon_index_count()) AS indexes(index)";
+std::string IndexListSelect() {
+  return IndexProjection() + " FROM range(0, __hyleon_index_count()) AS indexes(index)";
+}
+
+std::string HyleonIndexViewSelect() {
+  return IndexProjection() +
+         ", CAST(__hyleon_index_bigint(index, 'dataset_version') AS BIGINT) AS dataset_version, "
+         "CAST(__hyleon_index_text(index, 'metadata') AS VARCHAR) AS metadata, "
+         "__hyleon_index_fragments(index, 'covered_fragments') AS covered_fragments, "
+         "__hyleon_index_fragments(index, 'uncovered_fragments') AS uncovered_fragments "
+         "FROM range(0, __hyleon_index_count()) AS indexes(index)";
+}
 
 const char* const kHyleonTableViewSelect =
     "SELECT CAST(__hyleon_table_text(index, 'catalog_name') AS VARCHAR) AS catalog_name, "
@@ -95,7 +88,7 @@ const char* const kHyleonTableViewSelect =
 std::string IndexSourceSelect(duckdb::Connection& connection) {
   if (Probe(connection,
             "SELECT " + ::hyleon::common::HelperFunctionSql("__hyleon_index_count") + "()")) {
-    return kIndexListSelect;
+    return IndexListSelect();
   }
   return kEmptyIndexSelect;
 }
@@ -183,7 +176,7 @@ bool InstallCatalogDisplayIndexViews(duckdb::Connection& connection, std::string
           duckdb::SchemaCatalogEntry& schema) {
         CreateInternalView(transaction, schema, "pg_index", PgIndexSelect());
         CreateInternalView(transaction, schema, "pg_indexes", PgIndexesSelect());
-        CreateInternalView(transaction, schema, "hyleon_index", kHyleonIndexViewSelect);
+        CreateInternalView(transaction, schema, "hyleon_index", HyleonIndexViewSelect());
         CreateInternalView(transaction, schema, "hyleon_table", kHyleonTableViewSelect);
         return true;
       });

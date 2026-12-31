@@ -100,6 +100,34 @@ void ConvertArrowArrayToDuckDataChunk(ClientContext& context, ArrowArrayWrapper&
   ArrowTableFunction::ArrowToDuckDB(scan_state, arrow_table.GetColumns(), out, true,
                                     DConstants::INVALID_INDEX);
 }
+
+void PatchMergeUpdateChunk(ClientContext& context, const vector<LogicalType>& table_column_types,
+                           DataChunk& taken, const vector<PhysicalIndex>& update_columns,
+                           DataChunk& update_values, const vector<idx_t>* input_idxs,
+                           idx_t row_offset, DataChunk& patched) {
+  patched.Initialize(context, table_column_types);
+  patched.SetChildCardinality(taken.size());
+  for (idx_t c = 0; c < table_column_types.size(); c++) {
+    patched.data[c].Reference(taken.data[c]);
+  }
+  for (idx_t update_col_idx = 0; update_col_idx < update_columns.size(); update_col_idx++) {
+    const auto physical_col_idx = update_columns[update_col_idx].index;
+    if (physical_col_idx >= patched.ColumnCount()) {
+      throw InternalException("Lance MERGE UPDATE target column index is out of range");
+    }
+    for (idx_t row_idx = 0; row_idx < taken.size(); row_idx++) {
+      auto update_row_idx = row_offset + row_idx;
+      if (input_idxs != nullptr) {
+        if (update_row_idx >= input_idxs->size()) {
+          throw InternalException("Lance MERGE UPDATE row offset is out of range");
+        }
+        update_row_idx = (*input_idxs)[update_row_idx];
+      }
+      patched.data[physical_col_idx].SetValue(
+          row_idx, update_values.data[update_col_idx].GetValue(update_row_idx));
+    }
+  }
+}
 }
 
 LanceMergeMemWalCompactionState::LanceMergeMemWalCompactionState(
@@ -392,23 +420,8 @@ void PhysicalLanceMergeInto::HandleMergeUpdateRows(ExecutionContext& context,
   if (return_chunk) {
     gstate.ForEachTakenChunk(context.client, row_ids, [&](DataChunk& taken, idx_t row_offset) {
       DataChunk patched;
-      patched.Initialize(context.client, table_column_types);
-      patched.SetChildCardinality(taken.size());
-      for (idx_t c = 0; c < table_column_types.size(); c++) {
-        patched.data[c].Reference(taken.data[c]);
-      }
-      for (idx_t update_col_idx = 0; update_col_idx < action.update_columns.size();
-           update_col_idx++) {
-        auto physical_col_idx = action.update_columns[update_col_idx].index;
-        if (physical_col_idx >= patched.ColumnCount()) {
-          throw InternalException("Lance MERGE UPDATE target column index is out of range");
-        }
-        for (idx_t row_idx = 0; row_idx < taken.size(); row_idx++) {
-          auto update_row_idx = row_offset + row_idx;
-          patched.data[physical_col_idx].SetValue(
-              row_idx, update_values.data[update_col_idx].GetValue(update_row_idx));
-        }
-      }
+      PatchMergeUpdateChunk(context.client, table_column_types, taken, action.update_columns,
+                            update_values, nullptr, row_offset, patched);
       AppendMergeReturningRows(context.client, gstate.return_collection, patched, "UPDATE");
     });
   }
@@ -435,28 +448,8 @@ void PhysicalLanceMergeInto::HandleMergeUpdateRows(ExecutionContext& context,
 
   gstate.ForEachTakenChunk(context.client, unique_row_ids, [&](DataChunk& taken, idx_t row_offset) {
     DataChunk patched;
-    patched.Initialize(context.client, table_column_types);
-    patched.SetChildCardinality(taken.size());
-    for (idx_t c = 0; c < table_column_types.size(); c++) {
-      patched.data[c].Reference(taken.data[c]);
-    }
-
-    for (idx_t update_col_idx = 0; update_col_idx < action.update_columns.size();
-         update_col_idx++) {
-      auto physical_col_idx = action.update_columns[update_col_idx].index;
-      if (physical_col_idx >= patched.ColumnCount()) {
-        throw InternalException("Lance MERGE UPDATE target column index is out of range");
-      }
-      for (idx_t row_idx = 0; row_idx < taken.size(); row_idx++) {
-        auto update_row_offset = row_offset + row_idx;
-        if (update_row_offset >= unique_input_idxs.size()) {
-          throw InternalException("Lance MERGE UPDATE row offset is out of range");
-        }
-        auto update_row_idx = unique_input_idxs[update_row_offset];
-        patched.data[physical_col_idx].SetValue(
-            row_idx, update_values.data[update_col_idx].GetValue(update_row_idx));
-      }
-    }
+    PatchMergeUpdateChunk(context.client, table_column_types, taken, action.update_columns,
+                          update_values, &unique_input_idxs, row_offset, patched);
 
     AddInsertChunkToMergeHandle(gstate.merge_handle, patched, table_column_types, context.client);
   });

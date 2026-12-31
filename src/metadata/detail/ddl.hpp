@@ -17,6 +17,12 @@ inline constexpr int64_t kOldestMigratableMetadataSchemaVersion = 4;
 
 inline constexpr int64_t kNoMetadataSchemaVersion = -1;
 
+inline std::string LegacyTableExistsStatement(const char* table) {
+  return "SELECT count(*) FROM information_schema.tables WHERE table_name = '" +
+         std::string(table) +
+         "' AND table_catalog = current_database() AND table_schema = current_schema()";
+}
+
 void CheckMetadataSchemaVersion(int64_t found);
 
 struct MetadataRegistryState {
