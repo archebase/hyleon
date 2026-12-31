@@ -23,7 +23,6 @@
 #include "hyleon/pgwire/server.hpp"
 #include "hyleon/pgwire/temp_file.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 

@@ -16,7 +16,6 @@
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 using namespace ::duckdb;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::sql {

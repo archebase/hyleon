@@ -20,7 +20,6 @@
 #include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/pgwire/pg_settings_catalog.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -554,28 +553,28 @@ bool ContextAllowsSetting(const SettingDefinition& definition, bool is_superuser
                           std::string& sqlstate, std::string& message) {
   const std::string name(definition.name);
   if (definition.owner == SettingOwner::Deployment || definition.read_only) {
-    sqlstate = std::string(sqlstate::kCannotChangeRuntimeParam);
+    sqlstate = std::string(hyleon::common::kCannotChangeRuntimeParam);
     message = "parameter \"" + name + "\" cannot be changed";
     return false;
   }
   switch (definition.context) {
     case PgSettingContext::Internal:
-      sqlstate = std::string(sqlstate::kCannotChangeRuntimeParam);
+      sqlstate = std::string(hyleon::common::kCannotChangeRuntimeParam);
       message = "parameter \"" + name + "\" cannot be changed";
       return false;
     case PgSettingContext::Postmaster:
     case PgSettingContext::Backend:
     case PgSettingContext::SuperuserBackend:
-      sqlstate = std::string(sqlstate::kCannotChangeRuntimeParam);
+      sqlstate = std::string(hyleon::common::kCannotChangeRuntimeParam);
       message = "parameter \"" + name + "\" cannot be changed without restarting the server";
       return false;
     case PgSettingContext::Sighup:
-      sqlstate = std::string(sqlstate::kCannotChangeRuntimeParam);
+      sqlstate = std::string(hyleon::common::kCannotChangeRuntimeParam);
       message = "parameter \"" + name + "\" cannot be changed now";
       return false;
     case PgSettingContext::Superuser:
       if (!is_superuser) {
-        sqlstate = std::string(sqlstate::kInsufficientPrivilege);
+        sqlstate = std::string(hyleon::common::kInsufficientPrivilege);
         message = "permission denied to set parameter \"" + name + "\"";
         return false;
       }

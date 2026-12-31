@@ -48,189 +48,189 @@ duckdb::ExceptionType ExceptionTypeOfMessage(std::string_view message) {
 
 std::string_view CatalogSqlState(std::string_view message) {
   if (ContainsAny(message, {"Schema with name"}) && ContainsAny(message, {"does not exist"})) {
-    return sqlstate::kInvalidSchemaName;
+    return hyleon::common::kInvalidSchemaName;
   }
   if (ContainsAny(message, {"Catalog with name"}) && ContainsAny(message, {"does not exist"})) {
-    return sqlstate::kInvalidCatalogName;
+    return hyleon::common::kInvalidCatalogName;
   }
   if (ContainsAny(message, {"Schema with name"}) && ContainsAny(message, {"already exists"})) {
-    return sqlstate::kDuplicateSchema;
+    return hyleon::common::kDuplicateSchema;
   }
   if (ContainsAny(message, {"Database with name", "Catalog with name"}) &&
       ContainsAny(message, {"already exists"})) {
-    return sqlstate::kDuplicateDatabase;
+    return hyleon::common::kDuplicateDatabase;
   }
   if (ContainsAny(message, {"already exists"})) {
-    return sqlstate::kDuplicateTable;
+    return hyleon::common::kDuplicateTable;
   }
   if (ContainsAny(message, {"Setting with name"})) {
-    return sqlstate::kUndefinedObject;
+    return hyleon::common::kUndefinedObject;
   }
   if (ContainsAny(message, {"partially purged"})) {
-    return sqlstate::kObjectNotInPrerequisiteState;
+    return hyleon::common::kObjectNotInPrerequisiteState;
   }
   if (ContainsAny(message, {"Index with name", "Index "}) &&
       ContainsAny(message, {"does not exist", "not found"})) {
-    return sqlstate::kUndefinedObject;
+    return hyleon::common::kUndefinedObject;
   }
   if (ContainsAny(message, {"Pragma Function with name", "Scalar Function with name",
                             "Aggregate Function with name", "Table Function with name",
                             "Function with name"})) {
-    return sqlstate::kUndefinedFunction;
+    return hyleon::common::kUndefinedFunction;
   }
-  return sqlstate::kUndefinedTable;
+  return hyleon::common::kUndefinedTable;
 }
 
 std::string_view BinderSqlState(std::string_view message) {
   if (ContainsAny(message, {"Catalog "}) && ContainsAny(message, {"does not exist"})) {
-    return sqlstate::kInvalidCatalogName;
+    return hyleon::common::kInvalidCatalogName;
   }
   if (ContainsAny(message, {"No function matches", "Function with name"})) {
-    return sqlstate::kUndefinedFunction;
+    return hyleon::common::kUndefinedFunction;
   }
   if (ContainsAny(message, {"Prepared statement"})) {
-    return sqlstate::kInvalidSqlStatementName;
+    return hyleon::common::kInvalidSqlStatementName;
   }
   if (ContainsAny(message, {"Referenced column"}) ||
       (ContainsAny(message, {"Column "}) &&
        ContainsAny(message, {"not found", "does not exist"}))) {
-    return sqlstate::kUndefinedColumn;
+    return hyleon::common::kUndefinedColumn;
   }
   if (ContainsAny(message, {"Ambiguous reference to column"})) {
-    return sqlstate::kAmbiguousColumn;
+    return hyleon::common::kAmbiguousColumn;
   }
-  return sqlstate::kDatatypeMismatch;
+  return hyleon::common::kDatatypeMismatch;
 }
 
 std::string_view ConstraintSqlState(std::string_view message) {
   if (ContainsAny(message, {"Duplicate key", "duplicate key", "UNIQUE", "unique constraint"})) {
-    return sqlstate::kUniqueViolation;
+    return hyleon::common::kUniqueViolation;
   }
   if (ContainsAny(message,
                   {"NOT NULL constraint failed", "NULL result in a non-nullable column"})) {
-    return sqlstate::kNotNullViolation;
+    return hyleon::common::kNotNullViolation;
   }
   if (ContainsAny(message, {"Violates foreign key constraint"})) {
-    return sqlstate::kForeignKeyViolation;
+    return hyleon::common::kForeignKeyViolation;
   }
   if (ContainsAny(message, {"CHECK constraint failed on table"})) {
-    return sqlstate::kCheckViolation;
+    return hyleon::common::kCheckViolation;
   }
-  return sqlstate::kIntegrityConstraintViolation;
+  return hyleon::common::kIntegrityConstraintViolation;
 }
 
 std::string_view TransactionSqlState(std::string_view message) {
   if (ContainsAny(message, {"cannot start a transaction within a transaction"})) {
-    return sqlstate::kActiveSqlTransaction;
+    return hyleon::common::kActiveSqlTransaction;
   }
   if (ContainsAny(message, {"no transaction is active"})) {
-    return sqlstate::kNoActiveSqlTransaction;
+    return hyleon::common::kNoActiveSqlTransaction;
   }
   if (ContainsAny(message, {"Cross-dataset transaction conflict", "Writer fenced",
                             "conflict: retry the transaction", "(40001)"})) {
-    return sqlstate::kSerializationFailure;
+    return hyleon::common::kSerializationFailure;
   }
   if (ContainsAny(message, {"aborted", "failed", "rolled back"})) {
-    return sqlstate::kInFailedSqlTransaction;
+    return hyleon::common::kInFailedSqlTransaction;
   }
-  return sqlstate::kInvalidParameterValue;
+  return hyleon::common::kInvalidParameterValue;
 }
 
 std::string_view SequenceSqlState(std::string_view message) {
   if (ContainsAny(message, {"nextval: reached"})) {
-    return sqlstate::kSequenceLimitExceeded;
+    return hyleon::common::kSequenceLimitExceeded;
   }
   if (ContainsAny(message, {"currval: sequence is not yet defined"})) {
-    return sqlstate::kObjectNotInPrerequisiteState;
+    return hyleon::common::kObjectNotInPrerequisiteState;
   }
   if (ContainsAny(message, {"setval: value"})) {
-    return sqlstate::kNumericValueOutOfRange;
+    return hyleon::common::kNumericValueOutOfRange;
   }
-  return sqlstate::kObjectNotInPrerequisiteState;
+  return hyleon::common::kObjectNotInPrerequisiteState;
 }
 
 std::string_view IoSqlState(std::string_view message) {
   if (ContainsAny(message, {"Cannot open file"}) &&
       ContainsAny(message, {"No such file or directory"})) {
-    return sqlstate::kUndefinedFile;
+    return hyleon::common::kUndefinedFile;
   }
-  return sqlstate::kIoError;
+  return hyleon::common::kIoError;
 }
 
 }
 
 std::optional<std::string_view> MetadataSqlState(std::string_view message) {
   if (ContainsAny(message, {"holds a value that is not an integer", "invalid input syntax"})) {
-    return sqlstate::kInvalidTextRepresentation;
+    return hyleon::common::kInvalidTextRepresentation;
   }
   if (ContainsAny(message, {"out of range"})) {
-    return sqlstate::kNumericValueOutOfRange;
+    return hyleon::common::kNumericValueOutOfRange;
   }
   if (ContainsAny(message, {"duplicate key value violates unique constraint",
                             "violates unique constraint", "violates primary key constraint"})) {
-    return sqlstate::kUniqueViolation;
+    return hyleon::common::kUniqueViolation;
   }
   if (ContainsAny(message,
                   {"violates foreign key constraint", "Violates foreign key constraint"})) {
-    return sqlstate::kForeignKeyViolation;
+    return hyleon::common::kForeignKeyViolation;
   }
   if (ContainsAny(message, {"violates check constraint", "CHECK constraint failed",
                             "Violates check constraint"})) {
-    return sqlstate::kCheckViolation;
+    return hyleon::common::kCheckViolation;
   }
   if (ContainsAny(message, {"No such file or directory"})) {
-    return sqlstate::kUndefinedFile;
+    return hyleon::common::kUndefinedFile;
   }
   if (ContainsAny(message, {"could not connect", "failed: Connection refused",
                             "failed: No route to host", "failed: Connection timed out",
                             "no pg_hba.conf entry", "server closed the connection unexpectedly",
                             "the database system is starting up"})) {
-    return sqlstate::kSystemError;
+    return hyleon::common::kSystemError;
   }
   if (ContainsAny(message, {"schema version", "no migration"}) ||
       ContainsAny(message, {"cannot bring forward"})) {
-    return sqlstate::kObjectNotInPrerequisiteState;
+    return hyleon::common::kObjectNotInPrerequisiteState;
   }
   if (ContainsAny(message, {"cannot commit the metadata transaction"})) {
-    return sqlstate::kSerializationFailure;
+    return hyleon::common::kSerializationFailure;
   }
   if (ContainsAny(message, {"current transaction is aborted"})) {
-    return sqlstate::kInFailedSqlTransaction;
+    return hyleon::common::kInFailedSqlTransaction;
   }
   if (ContainsAny(message, {"schema with name"}) && ContainsAny(message, {"already exists"})) {
-    return sqlstate::kDuplicateSchema;
+    return hyleon::common::kDuplicateSchema;
   }
   if (ContainsAny(message, {"catalog with name"}) && ContainsAny(message, {"already exists"})) {
-    return sqlstate::kDuplicateDatabase;
+    return hyleon::common::kDuplicateDatabase;
   }
   if (ContainsAny(message, {"already exists"})) {
-    return sqlstate::kDuplicateObject;
+    return hyleon::common::kDuplicateObject;
   }
   if (ContainsAny(message, {"does not exist"})) {
-    return sqlstate::kUndefinedObject;
+    return hyleon::common::kUndefinedObject;
   }
   return std::nullopt;
 }
 
 std::optional<std::string_view> MessageOverrideSqlState(std::string_view message) {
   if (ContainsAny(message, {"cannot drop role", "cannot drop the role"})) {
-    return sqlstate::kDependentObjectsStillExist;
+    return hyleon::common::kDependentObjectsStillExist;
   }
   if (ContainsAny(message, {"would create a membership cycle", "membership cycle"})) {
-    return sqlstate::kDependentObjectsStillExist;
+    return hyleon::common::kDependentObjectsStillExist;
   }
   if (ContainsAny(message, {"role \"", "Role \"", "role with name", "Role with name"}) &&
       ContainsAny(message, {"already exists"})) {
-    return sqlstate::kDuplicateObject;
+    return hyleon::common::kDuplicateObject;
   }
   if (ContainsAny(message, {"cannot extract elements from a scalar or object"})) {
-    return sqlstate::kInvalidParameterValue;
+    return hyleon::common::kInvalidParameterValue;
   }
   if (ContainsAny(message, {"read only", "read-only"})) {
-    return sqlstate::kReadOnlySqlTransaction;
+    return hyleon::common::kReadOnlySqlTransaction;
   }
   if (ContainsAny(message, {"unrecognized configuration parameter"})) {
-    return sqlstate::kUndefinedObject;
+    return hyleon::common::kUndefinedObject;
   }
   return std::nullopt;
 }
@@ -379,32 +379,32 @@ bool IsRightTruncation(std::string_view message) {
 
 std::string_view DataExceptionSqlState(std::string_view message) {
   if (IsDatetimeOverflow(message)) {
-    return sqlstate::kDatetimeFieldOverflow;
+    return hyleon::common::kDatetimeFieldOverflow;
   }
   if (IsRightTruncation(message)) {
-    return sqlstate::kStringDataRightTruncation;
+    return hyleon::common::kStringDataRightTruncation;
   }
   if (IsValueOutOfRange(message)) {
-    return sqlstate::kNumericValueOutOfRange;
+    return hyleon::common::kNumericValueOutOfRange;
   }
   if (ContainsAny(message, {"Division by zero", "division by zero"})) {
-    return sqlstate::kDivisionByZero;
+    return hyleon::common::kDivisionByZero;
   }
-  return sqlstate::kInvalidTextRepresentation;
+  return hyleon::common::kInvalidTextRepresentation;
 }
 
 std::string_view ExpressionSqlState(std::string_view message) {
   if (IsDatetimeOverflow(message) || IsRightTruncation(message) || IsValueOutOfRange(message)) {
     return DataExceptionSqlState(message);
   }
-  return sqlstate::kSystemError;
+  return hyleon::common::kSystemError;
 }
 
 std::string_view StatisticsSqlState(std::string_view message) {
   if (ContainsAny(message, {"column"})) {
-    return sqlstate::kUndefinedColumn;
+    return hyleon::common::kUndefinedColumn;
   }
-  return sqlstate::kSystemError;
+  return hyleon::common::kSystemError;
 }
 
 struct SqlStateRule {
@@ -414,51 +414,51 @@ struct SqlStateRule {
 };
 
 constexpr std::array<SqlStateRule, 45> kSqlStateRules = {{
-    {duckdb::ExceptionType::INVALID, nullptr, sqlstate::kInternalError},
+    {duckdb::ExceptionType::INVALID, nullptr, hyleon::common::kInternalError},
     {duckdb::ExceptionType::OUT_OF_RANGE, DataExceptionSqlState, {}},
     {duckdb::ExceptionType::CONVERSION, DataExceptionSqlState, {}},
-    {duckdb::ExceptionType::UNKNOWN_TYPE, nullptr, sqlstate::kDatatypeMismatch},
-    {duckdb::ExceptionType::DECIMAL, nullptr, sqlstate::kInvalidParameterValue},
-    {duckdb::ExceptionType::MISMATCH_TYPE, nullptr, sqlstate::kDatatypeMismatch},
+    {duckdb::ExceptionType::UNKNOWN_TYPE, nullptr, hyleon::common::kDatatypeMismatch},
+    {duckdb::ExceptionType::DECIMAL, nullptr, hyleon::common::kInvalidParameterValue},
+    {duckdb::ExceptionType::MISMATCH_TYPE, nullptr, hyleon::common::kDatatypeMismatch},
     {duckdb::ExceptionType::DIVIDE_BY_ZERO, DataExceptionSqlState, {}},
-    {duckdb::ExceptionType::OBJECT_SIZE, nullptr, sqlstate::kInvalidParameterValue},
+    {duckdb::ExceptionType::OBJECT_SIZE, nullptr, hyleon::common::kInvalidParameterValue},
     {duckdb::ExceptionType::INVALID_TYPE, DataExceptionSqlState, {}},
-    {duckdb::ExceptionType::SERIALIZATION, nullptr, sqlstate::kSerializationFailure},
+    {duckdb::ExceptionType::SERIALIZATION, nullptr, hyleon::common::kSerializationFailure},
     {duckdb::ExceptionType::TRANSACTION, TransactionSqlState, {}},
-    {duckdb::ExceptionType::NOT_IMPLEMENTED, nullptr, sqlstate::kFeatureNotSupported},
+    {duckdb::ExceptionType::NOT_IMPLEMENTED, nullptr, hyleon::common::kFeatureNotSupported},
     {duckdb::ExceptionType::EXPRESSION, ExpressionSqlState, {}},
     {duckdb::ExceptionType::CATALOG, CatalogSqlState, {}},
-    {duckdb::ExceptionType::PARSER, nullptr, sqlstate::kSyntaxError},
-    {duckdb::ExceptionType::PLANNER, nullptr, sqlstate::kSystemError},
-    {duckdb::ExceptionType::SCHEDULER, nullptr, sqlstate::kSystemError},
-    {duckdb::ExceptionType::EXECUTOR, nullptr, sqlstate::kSystemError},
+    {duckdb::ExceptionType::PARSER, nullptr, hyleon::common::kSyntaxError},
+    {duckdb::ExceptionType::PLANNER, nullptr, hyleon::common::kSystemError},
+    {duckdb::ExceptionType::SCHEDULER, nullptr, hyleon::common::kSystemError},
+    {duckdb::ExceptionType::EXECUTOR, nullptr, hyleon::common::kSystemError},
     {duckdb::ExceptionType::CONSTRAINT, ConstraintSqlState, {}},
-    {duckdb::ExceptionType::INDEX, nullptr, sqlstate::kSystemError},
+    {duckdb::ExceptionType::INDEX, nullptr, hyleon::common::kSystemError},
     {duckdb::ExceptionType::STAT, StatisticsSqlState, {}},
-    {duckdb::ExceptionType::CONNECTION, nullptr, sqlstate::kConnectionFailure},
-    {duckdb::ExceptionType::SYNTAX, nullptr, sqlstate::kSyntaxError},
-    {duckdb::ExceptionType::SETTINGS, nullptr, sqlstate::kInvalidParameterValue},
+    {duckdb::ExceptionType::CONNECTION, nullptr, hyleon::common::kConnectionFailure},
+    {duckdb::ExceptionType::SYNTAX, nullptr, hyleon::common::kSyntaxError},
+    {duckdb::ExceptionType::SETTINGS, nullptr, hyleon::common::kInvalidParameterValue},
     {duckdb::ExceptionType::BINDER, BinderSqlState, {}},
-    {duckdb::ExceptionType::NETWORK, nullptr, sqlstate::kIoError},
-    {duckdb::ExceptionType::OPTIMIZER, nullptr, sqlstate::kSystemError},
-    {duckdb::ExceptionType::NULL_POINTER, nullptr, sqlstate::kInternalError},
+    {duckdb::ExceptionType::NETWORK, nullptr, hyleon::common::kIoError},
+    {duckdb::ExceptionType::OPTIMIZER, nullptr, hyleon::common::kSystemError},
+    {duckdb::ExceptionType::NULL_POINTER, nullptr, hyleon::common::kInternalError},
     {duckdb::ExceptionType::IO, IoSqlState, {}},
-    {duckdb::ExceptionType::INTERRUPT, nullptr, sqlstate::kQueryCanceled},
-    {duckdb::ExceptionType::FATAL, nullptr, sqlstate::kInternalError},
-    {duckdb::ExceptionType::INTERNAL, nullptr, sqlstate::kInternalError},
+    {duckdb::ExceptionType::INTERRUPT, nullptr, hyleon::common::kQueryCanceled},
+    {duckdb::ExceptionType::FATAL, nullptr, hyleon::common::kInternalError},
+    {duckdb::ExceptionType::INTERNAL, nullptr, hyleon::common::kInternalError},
     {duckdb::ExceptionType::INVALID_INPUT, DataExceptionSqlState, {}},
-    {duckdb::ExceptionType::OUT_OF_MEMORY, nullptr, sqlstate::kOutOfMemory},
-    {duckdb::ExceptionType::PERMISSION, nullptr, sqlstate::kInsufficientPrivilege},
-    {duckdb::ExceptionType::PARAMETER_NOT_RESOLVED, nullptr, sqlstate::kIndeterminateDatatype},
-    {duckdb::ExceptionType::PARAMETER_NOT_ALLOWED, nullptr, sqlstate::kFeatureNotSupported},
-    {duckdb::ExceptionType::DEPENDENCY, nullptr, sqlstate::kFeatureNotSupported},
-    {duckdb::ExceptionType::HTTP, nullptr, sqlstate::kIoError},
-    {duckdb::ExceptionType::MISSING_EXTENSION, nullptr, sqlstate::kFeatureNotSupported},
-    {duckdb::ExceptionType::AUTOLOAD, nullptr, sqlstate::kFeatureNotSupported},
+    {duckdb::ExceptionType::OUT_OF_MEMORY, nullptr, hyleon::common::kOutOfMemory},
+    {duckdb::ExceptionType::PERMISSION, nullptr, hyleon::common::kInsufficientPrivilege},
+    {duckdb::ExceptionType::PARAMETER_NOT_RESOLVED, nullptr, hyleon::common::kIndeterminateDatatype},
+    {duckdb::ExceptionType::PARAMETER_NOT_ALLOWED, nullptr, hyleon::common::kFeatureNotSupported},
+    {duckdb::ExceptionType::DEPENDENCY, nullptr, hyleon::common::kFeatureNotSupported},
+    {duckdb::ExceptionType::HTTP, nullptr, hyleon::common::kIoError},
+    {duckdb::ExceptionType::MISSING_EXTENSION, nullptr, hyleon::common::kFeatureNotSupported},
+    {duckdb::ExceptionType::AUTOLOAD, nullptr, hyleon::common::kFeatureNotSupported},
     {duckdb::ExceptionType::SEQUENCE, SequenceSqlState, {}},
-    {duckdb::ExceptionType::INVALID_CONFIGURATION, nullptr, sqlstate::kInvalidParameterValue},
-    {duckdb::ExceptionType::DATA_CORRUPTION, nullptr, sqlstate::kDataCorrupted},
-    {duckdb::ExceptionType::RESOURCE_IN_USE, nullptr, sqlstate::kObjectInUse},
+    {duckdb::ExceptionType::INVALID_CONFIGURATION, nullptr, hyleon::common::kInvalidParameterValue},
+    {duckdb::ExceptionType::DATA_CORRUPTION, nullptr, hyleon::common::kDataCorrupted},
+    {duckdb::ExceptionType::RESOURCE_IN_USE, nullptr, hyleon::common::kObjectInUse},
 }};
 
 constexpr std::size_t kLastExceptionTypeIndex =
@@ -481,7 +481,7 @@ std::string_view SqlStateFor(duckdb::ExceptionType type, std::string_view messag
   }
   const auto* const rule = std::ranges::find(kSqlStateRules, type, &SqlStateRule::type);
   if (rule == kSqlStateRules.end()) {
-    return sqlstate::kInternalError;
+    return hyleon::common::kInternalError;
   }
   return rule->classify != nullptr ? rule->classify(message) : rule->fixed;
 }
@@ -533,7 +533,7 @@ FailureReport DescribeFailure(const duckdb::ErrorData& error, std::string_view f
 }
 
 FailureReport DescribeFailure(std::string_view fallback_message) {
-  return {std::string(fallback_message), std::string(sqlstate::kInternalError)};
+  return {std::string(fallback_message), std::string(hyleon::common::kInternalError)};
 }
 
 FailureReport DescribeFailure(duckdb::PreparedStatement* statement,

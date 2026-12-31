@@ -19,9 +19,7 @@
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 using namespace ::hyleon::testing;
 

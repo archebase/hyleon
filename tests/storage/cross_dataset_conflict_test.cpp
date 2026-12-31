@@ -50,9 +50,9 @@ TEST_CASE("an optimistic conflict message is told apart from an ordinary Lance f
 TEST_CASE("only a metadata serialization failure is a metadata conflict",
           "[cross_dataset_conflict]") {
   const MetadataError conflict("metadata: transaction conflict",
-                               ::hyleon::common::sqlstate::kSerializationFailure);
+                               ::hyleon::common::kSerializationFailure);
   const MetadataError missing("metadata: the table does not exist",
-                              ::hyleon::common::sqlstate::kUndefinedTable);
+                              ::hyleon::common::kUndefinedTable);
   const MetadataError plain("metadata: transaction is not prepared");
   REQUIRE(LanceIsMetadataConflict(conflict));
   REQUIRE(!LanceIsMetadataConflict(missing));

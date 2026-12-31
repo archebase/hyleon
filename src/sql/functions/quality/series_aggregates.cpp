@@ -16,7 +16,6 @@
 #include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 using namespace ::duckdb;
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::sql {

@@ -4,7 +4,6 @@
 #include "hyleon/types/hyleon_types.hpp"
 
 #include <cstdint>
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::sql {

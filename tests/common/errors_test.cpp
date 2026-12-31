@@ -13,44 +13,42 @@
 #include "catch.hpp"
 #include "duckdb/common/exception.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 using ::hyleon::common::DescribeCaughtException;
 using ::hyleon::common::DescribeCurrentException;
 using ::hyleon::common::DescribeFailure;
 using ::hyleon::common::SqlStateFor;
 using ::hyleon::common::SqlStateForMessage;
-namespace sqlstate = ::hyleon::common::sqlstate;
 
 TEST_CASE("a read only catalog refuses a write with its own class", "[pgwire_errors]") {
   REQUIRE((SqlStateFor(duckdb::ExceptionType::PERMISSION,
                        "Cannot execute INSERT: the Lance catalog is attached read only") ==
-           sqlstate::kReadOnlySqlTransaction));
+           hyleon::common::kReadOnlySqlTransaction));
   REQUIRE(
       (SqlStateFor(duckdb::ExceptionType::NOT_IMPLEMENTED,
                    "Cannot change the tables of catalog \"roam\": it is registered read only") ==
-       sqlstate::kReadOnlySqlTransaction));
+       hyleon::common::kReadOnlySqlTransaction));
   REQUIRE((SqlStateForMessage("Permission Error: Cannot execute ALTER TABLE: the Lance catalog is "
-                              "attached read only") == sqlstate::kReadOnlySqlTransaction));
+                              "attached read only") == hyleon::common::kReadOnlySqlTransaction));
 }
 
 TEST_CASE("a permission refusal stays a privilege problem", "[pgwire_errors]") {
   REQUIRE((SqlStateFor(duckdb::ExceptionType::PERMISSION, "Cannot update a view") ==
-           sqlstate::kInsufficientPrivilege));
+           hyleon::common::kInsufficientPrivilege));
   REQUIRE((SqlStateForMessage("Permission Error: Cannot update a view") ==
-           sqlstate::kInsufficientPrivilege));
+           hyleon::common::kInsufficientPrivilege));
 }
 
 TEST_CASE("a capability the catalog does not have is unsupported", "[pgwire_errors]") {
   REQUIRE((SqlStateFor(duckdb::ExceptionType::NOT_IMPLEMENTED,
                        "Cannot rename a table of this catalog: it is a directory namespace") ==
-           sqlstate::kFeatureNotSupported));
+           hyleon::common::kFeatureNotSupported));
 }
 
 TEST_CASE("a lost compare and swap is retryable", "[pgwire_errors]") {
   REQUIRE((SqlStateFor(duckdb::ExceptionType::SERIALIZATION,
                        "Table t was changed concurrently: the version this statement read is not "
-                       "the one the registry now holds") == sqlstate::kSerializationFailure));
+                       "the one the registry now holds") == hyleon::common::kSerializationFailure));
 }
 
 TEST_CASE("every exception type keeps its sqlstate when only the message is known",
@@ -113,55 +111,55 @@ TEST_CASE("a message that carries the duckdb class keeps its class", "[pgwire_er
   REQUIRE(
       (SqlStateForMessage("Serialization Error: Table t was analyzed concurrently: the snapshot "
                           "this statement read is not the one the registry now holds; run "
-                          "ANALYZE TABLE again") == sqlstate::kSerializationFailure));
+                          "ANALYZE TABLE again") == hyleon::common::kSerializationFailure));
   REQUIRE(
       (SqlStateForMessage("Serialization Error: Table t was changed concurrently: the version "
                           "this statement read is not the one the registry now holds; run "
-                          "ALTER TABLE ... RENAME TO again") == sqlstate::kSerializationFailure));
+                          "ALTER TABLE ... RENAME TO again") == hyleon::common::kSerializationFailure));
   REQUIRE(
       (SqlStateForMessage("Mismatch Type Error: Type VARCHAR does not match with Type INTEGER") ==
-       sqlstate::kDatatypeMismatch));
+       hyleon::common::kDatatypeMismatch));
   REQUIRE((SqlStateForMessage("Decimal Error: The scale of the decimal is out of range") ==
-           sqlstate::kInvalidParameterValue));
+           hyleon::common::kInvalidParameterValue));
   REQUIRE((SqlStateForMessage("Object Size Error: The object is too large") ==
-           sqlstate::kInvalidParameterValue));
+           hyleon::common::kInvalidParameterValue));
   REQUIRE((SqlStateForMessage("Invalid type Error: Cannot cast to an invalid type") ==
-           sqlstate::kInvalidTextRepresentation));
+           hyleon::common::kInvalidTextRepresentation));
   REQUIRE((SqlStateForMessage("Missing Extension Error: extension \"lance\" is not loaded") ==
-           sqlstate::kFeatureNotSupported));
+           hyleon::common::kFeatureNotSupported));
   REQUIRE((SqlStateForMessage("Extension Autoloading Error: could not autoload extension") ==
-           sqlstate::kFeatureNotSupported));
+           hyleon::common::kFeatureNotSupported));
   REQUIRE((SqlStateForMessage("Dependency Error: cannot drop the object another one depends on") ==
-           sqlstate::kFeatureNotSupported));
+           hyleon::common::kFeatureNotSupported));
 }
 
 TEST_CASE("transaction and constraint messages agree with their typed counterparts",
           "[pgwire_errors]") {
   REQUIRE(
       (SqlStateForMessage("Transaction Error: cannot start a transaction within a transaction") ==
-       sqlstate::kActiveSqlTransaction));
+       hyleon::common::kActiveSqlTransaction));
   REQUIRE(
       (SqlStateForMessage("Transaction Error: cannot start a transaction within a transaction") ==
        SqlStateFor(duckdb::ExceptionType::TRANSACTION,
                    "cannot start a transaction within a transaction")));
   REQUIRE((SqlStateForMessage(
                "TransactionContext Error: current transaction is aborted, commands ignored until "
-               "end of transaction block") == sqlstate::kInFailedSqlTransaction));
+               "end of transaction block") == hyleon::common::kInFailedSqlTransaction));
   REQUIRE((SqlStateForMessage("Constraint Error: Violates UNIQUE constraint") ==
-           sqlstate::kUniqueViolation));
+           hyleon::common::kUniqueViolation));
   REQUIRE((SqlStateForMessage("Constraint Error: Violates UNIQUE constraint") ==
            SqlStateFor(duckdb::ExceptionType::CONSTRAINT, "Violates UNIQUE constraint")));
 }
 
 TEST_CASE("a constraint that is not unique is told apart from the generic one", "[pgwire_errors]") {
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONSTRAINT, "NOT NULL constraint failed: t.label") ==
-           sqlstate::kNotNullViolation));
+           hyleon::common::kNotNullViolation));
   REQUIRE((SqlStateForMessage("Constraint Error: NOT NULL constraint failed: t.label") ==
-           sqlstate::kNotNullViolation));
+           hyleon::common::kNotNullViolation));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONSTRAINT, "NULL result in a non-nullable column") ==
-           sqlstate::kNotNullViolation));
+           hyleon::common::kNotNullViolation));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONSTRAINT, "the row conflicts with a check") ==
-           sqlstate::kIntegrityConstraintViolation));
+           hyleon::common::kIntegrityConstraintViolation));
 }
 
 TEST_CASE("a catalog error keeps its sqlstate on both paths", "[pgwire_errors]") {
@@ -174,56 +172,56 @@ TEST_CASE("a catalog error keeps its sqlstate on both paths", "[pgwire_errors]")
   };
   const std::array<SqlStateCase, 20> kCases = {{
       {"duplicate schema", "Catalog Error: Schema with name \"s\" already exists!",
-       duckdb::ExceptionType::CATALOG, true, sqlstate::kDuplicateSchema},
+       duckdb::ExceptionType::CATALOG, true, hyleon::common::kDuplicateSchema},
       {"missing schema", "Catalog Error: Schema with name \"s\" does not exist!", std::nullopt,
-       true, sqlstate::kInvalidSchemaName},
+       true, hyleon::common::kInvalidSchemaName},
       {"duplicate database", "Catalog Error: Database with name \"d\" already exists!",
-       duckdb::ExceptionType::CATALOG, true, sqlstate::kDuplicateDatabase},
+       duckdb::ExceptionType::CATALOG, true, hyleon::common::kDuplicateDatabase},
       {"duplicate catalog alias", "Catalog Error: Catalog with name \"c\" already exists!",
-       std::nullopt, true, sqlstate::kDuplicateDatabase},
+       std::nullopt, true, hyleon::common::kDuplicateDatabase},
       {"missing catalog, typed", "Catalog with name c does not exist!",
-       duckdb::ExceptionType::CATALOG, false, sqlstate::kInvalidCatalogName},
+       duckdb::ExceptionType::CATALOG, false, hyleon::common::kInvalidCatalogName},
       {"missing catalog, binder message", "Binder Error: Catalog c does not exist!", std::nullopt,
-       true, sqlstate::kInvalidCatalogName},
+       true, hyleon::common::kInvalidCatalogName},
       {"missing column under a catalog error", "Referenced column \"x\" not found in FROM clause!",
-       duckdb::ExceptionType::BINDER, false, sqlstate::kUndefinedColumn},
+       duckdb::ExceptionType::BINDER, false, hyleon::common::kUndefinedColumn},
       {"duplicate table", "Catalog Error: Table with name \"t\" already exists!",
-       duckdb::ExceptionType::CATALOG, true, sqlstate::kDuplicateTable},
+       duckdb::ExceptionType::CATALOG, true, hyleon::common::kDuplicateTable},
       {"missing setting", "Catalog Error: Setting with name \"s\" does not exist",
-       duckdb::ExceptionType::CATALOG, true, sqlstate::kUndefinedObject},
+       duckdb::ExceptionType::CATALOG, true, hyleon::common::kUndefinedObject},
       {"missing pragma function, typed",
        "Pragma Function with name missing does not exist, but a table function with the same name "
        "exists",
-       duckdb::ExceptionType::CATALOG, false, sqlstate::kUndefinedFunction},
+       duckdb::ExceptionType::CATALOG, false, hyleon::common::kUndefinedFunction},
       {"missing pragma function, message",
        "Catalog Error: Pragma Function with name missing does not exist, but a table function "
        "with the same name exists",
-       std::nullopt, true, sqlstate::kUndefinedFunction},
+       std::nullopt, true, hyleon::common::kUndefinedFunction},
       {"missing scalar function",
        "Catalog Error: Scalar Function with name missing does not exist!", std::nullopt, true,
-       sqlstate::kUndefinedFunction},
+       hyleon::common::kUndefinedFunction},
       {"missing aggregate function",
        "Catalog Error: Aggregate Function with name missing does not exist!", std::nullopt, true,
-       sqlstate::kUndefinedFunction},
+       hyleon::common::kUndefinedFunction},
       {"missing table function", "Catalog Error: Table Function with name missing does not exist!",
-       std::nullopt, true, sqlstate::kUndefinedFunction},
+       std::nullopt, true, hyleon::common::kUndefinedFunction},
       {"missing function, binder message",
        "Binder Error: Function with name \"missing\" does not exist!", std::nullopt, true,
-       sqlstate::kUndefinedFunction},
+       hyleon::common::kUndefinedFunction},
       {"missing function overload, message",
        "Binder Error: No function matches the given name and argument types 'missing(INTEGER)'. "
        "You might need to add explicit type casts.",
-       std::nullopt, true, sqlstate::kUndefinedFunction},
+       std::nullopt, true, hyleon::common::kUndefinedFunction},
       {"missing function overload, typed",
        "No function matches the given name and argument types 'missing(INTEGER)'.",
-       duckdb::ExceptionType::BINDER, false, sqlstate::kUndefinedFunction},
+       duckdb::ExceptionType::BINDER, false, hyleon::common::kUndefinedFunction},
       {"missing prepared statement", "Binder Error: Prepared statement s does not exist",
-       duckdb::ExceptionType::BINDER, true, sqlstate::kInvalidSqlStatementName},
+       duckdb::ExceptionType::BINDER, true, hyleon::common::kInvalidSqlStatementName},
       {"missing column on join", "Binder Error: Column \"c\" does not exist on left side of join!",
-       duckdb::ExceptionType::BINDER, true, sqlstate::kUndefinedColumn},
+       duckdb::ExceptionType::BINDER, true, hyleon::common::kUndefinedColumn},
       {"missing column in from clause",
        "Binder Error: Referenced column \"x\" not found in FROM clause!", std::nullopt, true,
-       sqlstate::kUndefinedColumn},
+       hyleon::common::kUndefinedColumn},
   }};
 
   for (const auto& test_case : kCases) {
@@ -241,22 +239,22 @@ TEST_CASE("a missing result is reported the same way from every entry", "[pgwire
   const duckdb::QueryResult* const no_result = nullptr;
   const ::hyleon::common::FailureReport empty = DescribeFailure(no_result);
   REQUIRE((empty.message == ::hyleon::common::kNoResultMessage));
-  REQUIRE((empty.sqlstate == sqlstate::kInternalError));
+  REQUIRE((empty.sqlstate == hyleon::common::kInternalError));
 
   const ::hyleon::common::FailureReport custom =
       DescribeFailure(no_result, "no row came back");
   REQUIRE((custom.message == "no row came back"));
-  REQUIRE((custom.sqlstate == sqlstate::kInternalError));
+  REQUIRE((custom.sqlstate == hyleon::common::kInternalError));
 
   duckdb::PreparedStatement* const no_statement = nullptr;
   const ::hyleon::common::FailureReport unprepared = DescribeFailure(no_statement);
   REQUIRE((unprepared.message == ::hyleon::common::kNoResultMessage));
-  REQUIRE((unprepared.sqlstate == sqlstate::kInternalError));
+  REQUIRE((unprepared.sqlstate == hyleon::common::kInternalError));
 
   const ::hyleon::common::FailureReport unprepared_custom =
       DescribeFailure(no_statement, "nothing was prepared");
   REQUIRE((unprepared_custom.message == "nothing was prepared"));
-  REQUIRE((unprepared_custom.sqlstate == sqlstate::kInternalError));
+  REQUIRE((unprepared_custom.sqlstate == hyleon::common::kInternalError));
 
   duckdb::DuckDB database(nullptr);
   duckdb::Connection connection(database);
@@ -264,19 +262,19 @@ TEST_CASE("a missing result is reported the same way from every entry", "[pgwire
   REQUIRE((failed->HasError()));
   const ::hyleon::common::FailureReport report = DescribeFailure(failed.get());
   REQUIRE((report.message == failed->GetErrorObject().Message()));
-  REQUIRE((report.sqlstate == sqlstate::kUndefinedTable));
+  REQUIRE((report.sqlstate == hyleon::common::kUndefinedTable));
 
   const auto prepared = connection.Prepare("SELECT * FROM missing_relation");
   REQUIRE((prepared->HasError()));
   const ::hyleon::common::FailureReport prepare_report = DescribeFailure(prepared.get());
   REQUIRE((prepare_report.message == prepared->GetErrorObject().Message()));
-  REQUIRE((prepare_report.sqlstate == sqlstate::kUndefinedTable));
+  REQUIRE((prepare_report.sqlstate == hyleon::common::kUndefinedTable));
 
   const duckdb::ErrorData binder_error(duckdb::ExceptionType::BINDER,
                                        "Referenced column \"x\" not found in FROM clause!");
   const ::hyleon::common::FailureReport from_error = DescribeFailure(binder_error);
   REQUIRE((from_error.message == binder_error.Message()));
-  REQUIRE((from_error.sqlstate == sqlstate::kUndefinedColumn));
+  REQUIRE((from_error.sqlstate == hyleon::common::kUndefinedColumn));
 }
 
 TEST_CASE("a failure without a class prefix keeps the class its error object carries",
@@ -288,18 +286,18 @@ TEST_CASE("a failure without a class prefix keeps the class its error object car
   };
   const std::array<TypedCase, 5> kCases = {{
       {duckdb::ExceptionType::BINDER, "No column named v in the conflict target",
-       sqlstate::kDatatypeMismatch},
-      {duckdb::ExceptionType::IO, "could not read the footer of the data file", sqlstate::kIoError},
+       hyleon::common::kDatatypeMismatch},
+      {duckdb::ExceptionType::IO, "could not read the footer of the data file", hyleon::common::kIoError},
       {duckdb::ExceptionType::CONSTRAINT, "the row conflicts with an existing key",
-       sqlstate::kIntegrityConstraintViolation},
+       hyleon::common::kIntegrityConstraintViolation},
       {duckdb::ExceptionType::SERIALIZATION, "the table changed under this statement",
-       sqlstate::kSerializationFailure},
+       hyleon::common::kSerializationFailure},
       {duckdb::ExceptionType::INTERRUPT, "the query was interrupted from another thread",
-       sqlstate::kQueryCanceled},
+       hyleon::common::kQueryCanceled},
   }};
   for (const auto& test_case : kCases) {
     INFO(test_case.message);
-    REQUIRE((SqlStateForMessage(test_case.message) == sqlstate::kInternalError));
+    REQUIRE((SqlStateForMessage(test_case.message) == hyleon::common::kInternalError));
     const duckdb::ErrorData error(test_case.type, test_case.message);
     REQUIRE((DescribeFailure(error).sqlstate == test_case.expected));
   }
@@ -318,13 +316,13 @@ TEST_CASE("an on conflict conflict target failure keeps its class through the re
   const ::hyleon::common::FailureReport report =
       DescribeFailure(&prepared->GetErrorObject());
   REQUIRE((report.message.find("conflict target are not referenced") != std::string::npos));
-  REQUIRE((report.sqlstate == sqlstate::kDatatypeMismatch));
-  REQUIRE((SqlStateForMessage(report.message) == sqlstate::kDatatypeMismatch));
+  REQUIRE((report.sqlstate == hyleon::common::kDatatypeMismatch));
+  REQUIRE((SqlStateForMessage(report.message) == hyleon::common::kDatatypeMismatch));
 
   const std::string rewritten =
       "ON CONFLICT needs the conflict columns on a Lance table: write ON CONFLICT (id) DO "
       "UPDATE ... or ON CONFLICT (id) DO NOTHING, which the server runs as MERGE INTO";
-  REQUIRE((SqlStateForMessage(rewritten) == sqlstate::kInternalError));
+  REQUIRE((SqlStateForMessage(rewritten) == hyleon::common::kInternalError));
 }
 
 TEST_CASE("an error that is not a std::exception is reported with the fallback message",
@@ -337,7 +335,7 @@ TEST_CASE("an error that is not a std::exception is reported with the fallback m
     described = DescribeCurrentException("the operation could not be described");
   }
   REQUIRE((described.message == "the operation could not be described"));
-  REQUIRE((described.sqlstate == sqlstate::kInternalError));
+  REQUIRE((described.sqlstate == hyleon::common::kInternalError));
 
   ::hyleon::common::FailureReport named;
   try {
@@ -346,7 +344,7 @@ TEST_CASE("an error that is not a std::exception is reported with the fallback m
     named = DescribeCurrentException("a thrown integer");
   }
   REQUIRE((named.message == "a thrown integer"));
-  REQUIRE((named.sqlstate == sqlstate::kInternalError));
+  REQUIRE((named.sqlstate == hyleon::common::kInternalError));
 }
 
 TEST_CASE("a caught error keeps its text when the handler describes it", "[pgwire_errors]") {
@@ -358,7 +356,7 @@ TEST_CASE("a caught error keeps its text when the handler describes it", "[pgwir
     described = DescribeCaughtException("the caught operation has no description");
   }
   REQUIRE((described.message == "the caught operation has no description"));
-  REQUIRE((described.sqlstate == sqlstate::kInternalError));
+  REQUIRE((described.sqlstate == hyleon::common::kInternalError));
 
   ::hyleon::common::FailureReport typed;
   try {
@@ -367,7 +365,7 @@ TEST_CASE("a caught error keeps its text when the handler describes it", "[pgwir
     typed = DescribeCaughtException("the caught operation has no description");
   }
   REQUIRE((typed.message == "Constraint Error: Violates UNIQUE constraint: events.id"));
-  REQUIRE((typed.sqlstate == sqlstate::kUniqueViolation));
+  REQUIRE((typed.sqlstate == hyleon::common::kUniqueViolation));
 
   ::hyleon::common::FailureReport plain;
   try {
@@ -404,15 +402,15 @@ TEST_CASE("a duckdb exception keeps its class when it reaches the std::exception
     std::string_view expected;
   };
   const std::array<TypedCase, 6> kCases = {{
-      {duckdb::ExceptionType::CONSTRAINT, "Violates UNIQUE constraint", sqlstate::kUniqueViolation},
+      {duckdb::ExceptionType::CONSTRAINT, "Violates UNIQUE constraint", hyleon::common::kUniqueViolation},
       {duckdb::ExceptionType::SERIALIZATION, "the table changed under this statement",
-       sqlstate::kSerializationFailure},
-      {duckdb::ExceptionType::PERMISSION, "Cannot update a view", sqlstate::kInsufficientPrivilege},
+       hyleon::common::kSerializationFailure},
+      {duckdb::ExceptionType::PERMISSION, "Cannot update a view", hyleon::common::kInsufficientPrivilege},
       {duckdb::ExceptionType::NOT_IMPLEMENTED, "this capability is not implemented",
-       sqlstate::kFeatureNotSupported},
+       hyleon::common::kFeatureNotSupported},
       {duckdb::ExceptionType::INTERRUPT, "the query was interrupted from another thread",
-       sqlstate::kQueryCanceled},
-      {duckdb::ExceptionType::OUT_OF_MEMORY, "the query ran out of memory", sqlstate::kOutOfMemory},
+       hyleon::common::kQueryCanceled},
+      {duckdb::ExceptionType::OUT_OF_MEMORY, "the query ran out of memory", hyleon::common::kOutOfMemory},
   }};
   for (const auto& test_case : kCases) {
     INFO(test_case.message);
@@ -429,7 +427,7 @@ TEST_CASE("a plain std::exception keeps its own message and reports an internal 
   const std::runtime_error error("unrelated");
   const ::hyleon::common::FailureReport report = DescribeFailure(error);
   REQUIRE((report.message == "unrelated"));
-  REQUIRE((report.sqlstate == sqlstate::kInternalError));
+  REQUIRE((report.sqlstate == hyleon::common::kInternalError));
 }
 
 TEST_CASE("a failure report copies its message and sqlstate", "[pgwire_errors]") {
@@ -448,55 +446,55 @@ TEST_CASE("a metadata backend failure keeps the class its text names", "[pgwire_
       {"unique violation, libpq text",
        "metadata: cannot create table: duplicate key value violates unique constraint "
        "\"hyleon_table_schema_id_name_key\"",
-       sqlstate::kUniqueViolation},
+       hyleon::common::kUniqueViolation},
       {"unique violation, older libpq text",
        "metadata: statement failed: duplicate key value violates unique constraint "
        "\"hyleon_catalog_name_key\"",
-       sqlstate::kUniqueViolation},
+       hyleon::common::kUniqueViolation},
       {"foreign key violation",
        "metadata: cannot drop table: insert or update on table "
        "\"hyleon_table\" violates foreign key constraint \"hyleon_table_schema_id_fkey\"",
-       sqlstate::kForeignKeyViolation},
+       hyleon::common::kForeignKeyViolation},
       {"check violation",
        "metadata: cannot write statistics: new row for relation "
        "\"hyleon_metadata_version\" violates check constraint \"hyleon_metadata_version_id_check\"",
-       sqlstate::kCheckViolation},
+       hyleon::common::kCheckViolation},
       {"object already exists",
        "metadata: cannot create schema: relation \"hyleon_schema\" "
        "already exists",
-       sqlstate::kDuplicateObject},
+       hyleon::common::kDuplicateObject},
       {"schema already exists",
        "metadata: cannot create schema: schema with name \"analytics\" "
        "already exists",
-       sqlstate::kDuplicateSchema},
+       hyleon::common::kDuplicateSchema},
       {"object does not exist",
        "metadata: statement failed: relation \"hyleon_table\" "
        "does not exist",
-       sqlstate::kUndefinedObject},
+       hyleon::common::kUndefinedObject},
       {"file missing",
        "metadata: statement failed: could not open file \"base/hyleon.duckdb\": "
        "No such file or directory",
-       sqlstate::kUndefinedFile},
+       hyleon::common::kUndefinedFile},
       {"connection refused",
        "metadata: cannot connect to PostgreSQL: could not connect to "
        "server: Connection refused",
-       sqlstate::kSystemError},
+       hyleon::common::kSystemError},
       {"non numeric text",
        "metadata: column \"id\" holds a value that is not an integer: "
        "\"not-a-number\"",
-       sqlstate::kInvalidTextRepresentation},
+       hyleon::common::kInvalidTextRepresentation},
       {"schema too new",
        "metadata: the registry records a schema version that is newer than "
        "this build: schema version 7 is newer than version 5",
-       sqlstate::kObjectNotInPrerequisiteState},
+       hyleon::common::kObjectNotInPrerequisiteState},
       {"commit failed",
        "metadata: cannot commit the metadata transaction: current transaction "
        "is aborted",
-       sqlstate::kSerializationFailure},
+       hyleon::common::kSerializationFailure},
       {"unclassified text",
        "metadata: the catalog carries a declaration this build does not "
        "know",
-       sqlstate::kInternalError},
+       hyleon::common::kInternalError},
   }};
   for (const auto& test_case : kCases) {
     INFO(test_case.name);
@@ -562,51 +560,51 @@ struct PinnedCase {
 };
 
 constexpr std::array<PinnedCase, 45> kPinnedSqlStates = {{
-    {duckdb::ExceptionType::INVALID, sqlstate::kInternalError},
-    {duckdb::ExceptionType::OUT_OF_RANGE, sqlstate::kInvalidTextRepresentation},
-    {duckdb::ExceptionType::CONVERSION, sqlstate::kInvalidTextRepresentation},
-    {duckdb::ExceptionType::UNKNOWN_TYPE, sqlstate::kDatatypeMismatch},
-    {duckdb::ExceptionType::DECIMAL, sqlstate::kInvalidParameterValue},
-    {duckdb::ExceptionType::MISMATCH_TYPE, sqlstate::kDatatypeMismatch},
-    {duckdb::ExceptionType::DIVIDE_BY_ZERO, sqlstate::kInvalidTextRepresentation},
-    {duckdb::ExceptionType::OBJECT_SIZE, sqlstate::kInvalidParameterValue},
-    {duckdb::ExceptionType::INVALID_TYPE, sqlstate::kInvalidTextRepresentation},
-    {duckdb::ExceptionType::SERIALIZATION, sqlstate::kSerializationFailure},
-    {duckdb::ExceptionType::TRANSACTION, sqlstate::kInvalidParameterValue},
-    {duckdb::ExceptionType::NOT_IMPLEMENTED, sqlstate::kFeatureNotSupported},
-    {duckdb::ExceptionType::EXPRESSION, sqlstate::kSystemError},
-    {duckdb::ExceptionType::CATALOG, sqlstate::kUndefinedTable},
-    {duckdb::ExceptionType::PARSER, sqlstate::kSyntaxError},
-    {duckdb::ExceptionType::PLANNER, sqlstate::kSystemError},
-    {duckdb::ExceptionType::SCHEDULER, sqlstate::kSystemError},
-    {duckdb::ExceptionType::EXECUTOR, sqlstate::kSystemError},
-    {duckdb::ExceptionType::CONSTRAINT, sqlstate::kIntegrityConstraintViolation},
-    {duckdb::ExceptionType::INDEX, sqlstate::kSystemError},
-    {duckdb::ExceptionType::STAT, sqlstate::kSystemError},
-    {duckdb::ExceptionType::CONNECTION, sqlstate::kConnectionFailure},
-    {duckdb::ExceptionType::SYNTAX, sqlstate::kSyntaxError},
-    {duckdb::ExceptionType::SETTINGS, sqlstate::kInvalidParameterValue},
-    {duckdb::ExceptionType::BINDER, sqlstate::kDatatypeMismatch},
-    {duckdb::ExceptionType::NETWORK, sqlstate::kIoError},
-    {duckdb::ExceptionType::OPTIMIZER, sqlstate::kSystemError},
-    {duckdb::ExceptionType::NULL_POINTER, sqlstate::kInternalError},
-    {duckdb::ExceptionType::IO, sqlstate::kIoError},
-    {duckdb::ExceptionType::INTERRUPT, sqlstate::kQueryCanceled},
-    {duckdb::ExceptionType::FATAL, sqlstate::kInternalError},
-    {duckdb::ExceptionType::INTERNAL, sqlstate::kInternalError},
-    {duckdb::ExceptionType::INVALID_INPUT, sqlstate::kInvalidTextRepresentation},
-    {duckdb::ExceptionType::OUT_OF_MEMORY, sqlstate::kOutOfMemory},
-    {duckdb::ExceptionType::PERMISSION, sqlstate::kInsufficientPrivilege},
-    {duckdb::ExceptionType::PARAMETER_NOT_RESOLVED, sqlstate::kIndeterminateDatatype},
-    {duckdb::ExceptionType::PARAMETER_NOT_ALLOWED, sqlstate::kFeatureNotSupported},
-    {duckdb::ExceptionType::DEPENDENCY, sqlstate::kFeatureNotSupported},
-    {duckdb::ExceptionType::HTTP, sqlstate::kIoError},
-    {duckdb::ExceptionType::MISSING_EXTENSION, sqlstate::kFeatureNotSupported},
-    {duckdb::ExceptionType::AUTOLOAD, sqlstate::kFeatureNotSupported},
-    {duckdb::ExceptionType::SEQUENCE, sqlstate::kObjectNotInPrerequisiteState},
-    {duckdb::ExceptionType::INVALID_CONFIGURATION, sqlstate::kInvalidParameterValue},
-    {duckdb::ExceptionType::DATA_CORRUPTION, sqlstate::kDataCorrupted},
-    {duckdb::ExceptionType::RESOURCE_IN_USE, sqlstate::kObjectInUse},
+    {duckdb::ExceptionType::INVALID, hyleon::common::kInternalError},
+    {duckdb::ExceptionType::OUT_OF_RANGE, hyleon::common::kInvalidTextRepresentation},
+    {duckdb::ExceptionType::CONVERSION, hyleon::common::kInvalidTextRepresentation},
+    {duckdb::ExceptionType::UNKNOWN_TYPE, hyleon::common::kDatatypeMismatch},
+    {duckdb::ExceptionType::DECIMAL, hyleon::common::kInvalidParameterValue},
+    {duckdb::ExceptionType::MISMATCH_TYPE, hyleon::common::kDatatypeMismatch},
+    {duckdb::ExceptionType::DIVIDE_BY_ZERO, hyleon::common::kInvalidTextRepresentation},
+    {duckdb::ExceptionType::OBJECT_SIZE, hyleon::common::kInvalidParameterValue},
+    {duckdb::ExceptionType::INVALID_TYPE, hyleon::common::kInvalidTextRepresentation},
+    {duckdb::ExceptionType::SERIALIZATION, hyleon::common::kSerializationFailure},
+    {duckdb::ExceptionType::TRANSACTION, hyleon::common::kInvalidParameterValue},
+    {duckdb::ExceptionType::NOT_IMPLEMENTED, hyleon::common::kFeatureNotSupported},
+    {duckdb::ExceptionType::EXPRESSION, hyleon::common::kSystemError},
+    {duckdb::ExceptionType::CATALOG, hyleon::common::kUndefinedTable},
+    {duckdb::ExceptionType::PARSER, hyleon::common::kSyntaxError},
+    {duckdb::ExceptionType::PLANNER, hyleon::common::kSystemError},
+    {duckdb::ExceptionType::SCHEDULER, hyleon::common::kSystemError},
+    {duckdb::ExceptionType::EXECUTOR, hyleon::common::kSystemError},
+    {duckdb::ExceptionType::CONSTRAINT, hyleon::common::kIntegrityConstraintViolation},
+    {duckdb::ExceptionType::INDEX, hyleon::common::kSystemError},
+    {duckdb::ExceptionType::STAT, hyleon::common::kSystemError},
+    {duckdb::ExceptionType::CONNECTION, hyleon::common::kConnectionFailure},
+    {duckdb::ExceptionType::SYNTAX, hyleon::common::kSyntaxError},
+    {duckdb::ExceptionType::SETTINGS, hyleon::common::kInvalidParameterValue},
+    {duckdb::ExceptionType::BINDER, hyleon::common::kDatatypeMismatch},
+    {duckdb::ExceptionType::NETWORK, hyleon::common::kIoError},
+    {duckdb::ExceptionType::OPTIMIZER, hyleon::common::kSystemError},
+    {duckdb::ExceptionType::NULL_POINTER, hyleon::common::kInternalError},
+    {duckdb::ExceptionType::IO, hyleon::common::kIoError},
+    {duckdb::ExceptionType::INTERRUPT, hyleon::common::kQueryCanceled},
+    {duckdb::ExceptionType::FATAL, hyleon::common::kInternalError},
+    {duckdb::ExceptionType::INTERNAL, hyleon::common::kInternalError},
+    {duckdb::ExceptionType::INVALID_INPUT, hyleon::common::kInvalidTextRepresentation},
+    {duckdb::ExceptionType::OUT_OF_MEMORY, hyleon::common::kOutOfMemory},
+    {duckdb::ExceptionType::PERMISSION, hyleon::common::kInsufficientPrivilege},
+    {duckdb::ExceptionType::PARAMETER_NOT_RESOLVED, hyleon::common::kIndeterminateDatatype},
+    {duckdb::ExceptionType::PARAMETER_NOT_ALLOWED, hyleon::common::kFeatureNotSupported},
+    {duckdb::ExceptionType::DEPENDENCY, hyleon::common::kFeatureNotSupported},
+    {duckdb::ExceptionType::HTTP, hyleon::common::kIoError},
+    {duckdb::ExceptionType::MISSING_EXTENSION, hyleon::common::kFeatureNotSupported},
+    {duckdb::ExceptionType::AUTOLOAD, hyleon::common::kFeatureNotSupported},
+    {duckdb::ExceptionType::SEQUENCE, hyleon::common::kObjectNotInPrerequisiteState},
+    {duckdb::ExceptionType::INVALID_CONFIGURATION, hyleon::common::kInvalidParameterValue},
+    {duckdb::ExceptionType::DATA_CORRUPTION, hyleon::common::kDataCorrupted},
+    {duckdb::ExceptionType::RESOURCE_IN_USE, hyleon::common::kObjectInUse},
 }};
 
 TEST_CASE("every exception type pins one sqlstate value", "[pgwire_errors]") {
@@ -633,91 +631,91 @@ TEST_CASE("a data exception picks its class 22 subclass from what failed", "[pgw
   REQUIRE((SqlStateFor(duckdb::ExceptionType::OUT_OF_RANGE,
                        "Type BIGINT with value 9223372036854775808 can't be cast because the value "
                        "is out of range for the destination type INT64") ==
-           sqlstate::kNumericValueOutOfRange));
+           hyleon::common::kNumericValueOutOfRange));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::OUT_OF_RANGE, "interval value is out of range") ==
-           sqlstate::kDatetimeFieldOverflow));
+           hyleon::common::kDatetimeFieldOverflow));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::OUT_OF_RANGE, "Date out of range: 100009999-12-31") ==
-           sqlstate::kDatetimeFieldOverflow));
+           hyleon::common::kDatetimeFieldOverflow));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONVERSION,
                        "Could not convert string '9223372036854775808' to INT64") ==
-           sqlstate::kNumericValueOutOfRange));
+           hyleon::common::kNumericValueOutOfRange));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::INVALID_INPUT,
                        "Casting value \"99999999999999999999.0\" to type DECIMAL(4,0) failed: "
-                       "value is out of range!") == sqlstate::kNumericValueOutOfRange));
+                       "value is out of range!") == hyleon::common::kNumericValueOutOfRange));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONVERSION,
                        "Could not convert string 'not-a-number' to INT64") ==
-           sqlstate::kInvalidTextRepresentation));
+           hyleon::common::kInvalidTextRepresentation));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::OUT_OF_RANGE,
                        "The value is too long to fit into type BLOB(3)") ==
-           sqlstate::kStringDataRightTruncation));
+           hyleon::common::kStringDataRightTruncation));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::OUT_OF_RANGE,
                        "Overflow in multiplication of INT32 (2921939 * 1000000000)!") ==
-           sqlstate::kNumericValueOutOfRange));
+           hyleon::common::kNumericValueOutOfRange));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::OUT_OF_RANGE,
                        "Overflow in repeated aggregate state combine") ==
-           sqlstate::kNumericValueOutOfRange));
+           hyleon::common::kNumericValueOutOfRange));
 }
 
 TEST_CASE("a value that only overflows the signed bound is out of range", "[pgwire_errors]") {
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONVERSION,
                        "Could not convert string '9223372036854775807' to INT64") ==
-           sqlstate::kInvalidTextRepresentation));
+           hyleon::common::kInvalidTextRepresentation));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONVERSION,
                        "Could not convert string '9223372036854775808' to INT64") ==
-           sqlstate::kNumericValueOutOfRange));
+           hyleon::common::kNumericValueOutOfRange));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONVERSION,
                        "Could not convert string '-9223372036854775808' to INT64") ==
-           sqlstate::kInvalidTextRepresentation));
+           hyleon::common::kInvalidTextRepresentation));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONVERSION,
                        "Could not convert string '-9223372036854775809' to INT64") ==
-           sqlstate::kNumericValueOutOfRange));
+           hyleon::common::kNumericValueOutOfRange));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONVERSION,
                        "Could not convert string '2147483648' to INT32") ==
-           sqlstate::kNumericValueOutOfRange));
+           hyleon::common::kNumericValueOutOfRange));
 }
 
 TEST_CASE("a user level type problem is told apart from a system error", "[pgwire_errors]") {
   REQUIRE((SqlStateFor(duckdb::ExceptionType::UNKNOWN_TYPE, "Could not resolve type foo") ==
-           sqlstate::kDatatypeMismatch));
+           hyleon::common::kDatatypeMismatch));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::UNKNOWN_TYPE, "Could not resolve type foo") !=
-           sqlstate::kSystemError));
+           hyleon::common::kSystemError));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::STAT,
                        "Statistics for column \"payload\" are not available") ==
-           sqlstate::kUndefinedColumn));
+           hyleon::common::kUndefinedColumn));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::STAT,
                        "Statistics for column \"payload\" are not available") !=
-           sqlstate::kSystemError));
+           hyleon::common::kSystemError));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::EXPRESSION,
-                       "Expression Error: unknown scalar function") == sqlstate::kSystemError));
+                       "Expression Error: unknown scalar function") == hyleon::common::kSystemError));
   REQUIRE(
-      (SqlStateFor(duckdb::ExceptionType::PLANNER, "unable to plan") == sqlstate::kSystemError));
+      (SqlStateFor(duckdb::ExceptionType::PLANNER, "unable to plan") == hyleon::common::kSystemError));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::EXECUTOR, "unable to execute") ==
-           sqlstate::kSystemError));
+           hyleon::common::kSystemError));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::OPTIMIZER, "unable to optimize") ==
-           sqlstate::kSystemError));
+           hyleon::common::kSystemError));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::INDEX, "unable to build the index") ==
-           sqlstate::kSystemError));
+           hyleon::common::kSystemError));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::SCHEDULER, "unable to schedule the task") ==
-           sqlstate::kSystemError));
+           hyleon::common::kSystemError));
 }
 
 TEST_CASE("an exception type the table never learned about is a safe internal error",
           "[pgwire_errors]") {
   const int beyond_the_enum = std::stoi("200");
   const auto unknown = static_cast<duckdb::ExceptionType>(beyond_the_enum);
-  REQUIRE((SqlStateFor(unknown, "some future duckdb failure") == sqlstate::kInternalError));
+  REQUIRE((SqlStateFor(unknown, "some future duckdb failure") == hyleon::common::kInternalError));
   const int also_beyond_the_enum = std::stoi("255");
   const auto also_unknown = static_cast<duckdb::ExceptionType>(also_beyond_the_enum);
-  REQUIRE((SqlStateFor(also_unknown, "another") == sqlstate::kInternalError));
+  REQUIRE((SqlStateFor(also_unknown, "another") == hyleon::common::kInternalError));
 }
 
 TEST_CASE("a division by zero keeps one class on every path that reports it", "[pgwire_errors]") {
   REQUIRE((SqlStateFor(duckdb::ExceptionType::DIVIDE_BY_ZERO, "division by zero") ==
-           sqlstate::kDivisionByZero));
+           hyleon::common::kDivisionByZero));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::CONVERSION, "division by zero") ==
-           sqlstate::kDivisionByZero));
+           hyleon::common::kDivisionByZero));
   REQUIRE((SqlStateFor(duckdb::ExceptionType::INVALID_INPUT, "Division by zero!") ==
-           sqlstate::kDivisionByZero));
+           hyleon::common::kDivisionByZero));
 }
 
 TEST_CASE("constraint, transaction, column and file failures keep their PostgreSQL class",
@@ -730,29 +728,29 @@ TEST_CASE("constraint, transaction, column and file failures keep their PostgreS
   };
   const std::array<SqlStateCase, 11> kCases = {{
       {"foreign key", duckdb::ExceptionType::CONSTRAINT,
-       R"(Violates foreign key constraint "fk_child")", sqlstate::kForeignKeyViolation},
+       R"(Violates foreign key constraint "fk_child")", hyleon::common::kForeignKeyViolation},
       {"check constraint", duckdb::ExceptionType::CONSTRAINT,
-       R"(CHECK constraint failed on table "child")", sqlstate::kCheckViolation},
+       R"(CHECK constraint failed on table "child")", hyleon::common::kCheckViolation},
       {"nested begin", duckdb::ExceptionType::TRANSACTION,
-       "cannot start a transaction within a transaction", sqlstate::kActiveSqlTransaction},
+       "cannot start a transaction within a transaction", hyleon::common::kActiveSqlTransaction},
       {"commit without a transaction", duckdb::ExceptionType::TRANSACTION,
-       "cannot commit - no transaction is active", sqlstate::kNoActiveSqlTransaction},
+       "cannot commit - no transaction is active", hyleon::common::kNoActiveSqlTransaction},
       {"ambiguous column", duckdb::ExceptionType::BINDER,
        R"(Ambiguous reference to column name "id" (use: "t.id" or "u.id"))",
-       sqlstate::kAmbiguousColumn},
+       hyleon::common::kAmbiguousColumn},
       {"missing file", duckdb::ExceptionType::IO,
-       R"(Cannot open file "missing.csv": No such file or directory)", sqlstate::kUndefinedFile},
+       R"(Cannot open file "missing.csv": No such file or directory)", hyleon::common::kUndefinedFile},
       {"connection", duckdb::ExceptionType::CONNECTION, "the connection is gone",
-       sqlstate::kConnectionFailure},
+       hyleon::common::kConnectionFailure},
       {"sequence at its maximum", duckdb::ExceptionType::SEQUENCE,
-       R"(nextval: reached maximum value of sequence "s" (3))", sqlstate::kSequenceLimitExceeded},
+       R"(nextval: reached maximum value of sequence "s" (3))", hyleon::common::kSequenceLimitExceeded},
       {"sequence not yet used", duckdb::ExceptionType::SEQUENCE,
        "currval: sequence is not yet defined in this session",
-       sqlstate::kObjectNotInPrerequisiteState},
+       hyleon::common::kObjectNotInPrerequisiteState},
       {"object in use", duckdb::ExceptionType::RESOURCE_IN_USE,
-       R"(Cannot open database "db" because it is already open)", sqlstate::kObjectInUse},
+       R"(Cannot open database "db" because it is already open)", hyleon::common::kObjectInUse},
       {"data corruption", duckdb::ExceptionType::DATA_CORRUPTION, "invalid validity mask",
-       sqlstate::kDataCorrupted},
+       hyleon::common::kDataCorrupted},
   }};
   for (const auto& test_case : kCases) {
     INFO(test_case.name);
@@ -796,7 +794,7 @@ TEST_CASE("a fatal exception keeps its own class on every describe entry", "[pgw
         std::rethrow_exception(thrown);
       } catch (const std::exception& caught) {
         const ::hyleon::common::FailureReport described = DescribeFailure(caught);
-        REQUIRE((described.sqlstate == sqlstate::kOutOfMemory));
+        REQUIRE((described.sqlstate == hyleon::common::kOutOfMemory));
         REQUIRE((described.message.find("the query ran out of memory") != std::string::npos));
         ::hyleon::common::FailureReport caught_report;
         try {
@@ -804,7 +802,7 @@ TEST_CASE("a fatal exception keeps its own class on every describe entry", "[pgw
         } catch (...) {
           caught_report = DescribeCaughtException("fallback");
         }
-        REQUIRE((caught_report.sqlstate == sqlstate::kOutOfMemory));
+        REQUIRE((caught_report.sqlstate == hyleon::common::kOutOfMemory));
         REQUIRE((caught_report.message == described.message));
       }
     }
@@ -819,7 +817,7 @@ TEST_CASE("a fatal exception keeps its own class on every describe entry", "[pgw
       try {
         std::rethrow_exception(thrown);
       } catch (const std::exception& caught) {
-        REQUIRE((DescribeFailure(caught).sqlstate == sqlstate::kQueryCanceled));
+        REQUIRE((DescribeFailure(caught).sqlstate == hyleon::common::kQueryCanceled));
       }
     }
   }
@@ -833,7 +831,7 @@ TEST_CASE("a fatal exception keeps its own class on every describe entry", "[pgw
       try {
         std::rethrow_exception(thrown);
       } catch (const std::exception& caught) {
-        REQUIRE((DescribeFailure(caught).sqlstate != sqlstate::kInternalError));
+        REQUIRE((DescribeFailure(caught).sqlstate != hyleon::common::kInternalError));
       }
     }
   }
@@ -848,7 +846,7 @@ TEST_CASE("a fatal exception keeps its own class on every describe entry", "[pgw
         std::rethrow_exception(thrown);
       } catch (const std::exception& caught) {
         const ::hyleon::common::FailureReport described = DescribeFailure(caught);
-        REQUIRE((described.sqlstate == sqlstate::kInternalError));
+        REQUIRE((described.sqlstate == hyleon::common::kInternalError));
         REQUIRE((described.message.find("a fatal engine failure") != std::string::npos));
       }
     }
@@ -864,7 +862,7 @@ TEST_CASE("a fatal exception keeps its own class on every describe entry", "[pgw
         std::rethrow_exception(thrown);
       } catch (const std::exception& caught) {
         const ::hyleon::common::FailureReport described = DescribeFailure(caught);
-        REQUIRE((described.sqlstate == sqlstate::kInternalError));
+        REQUIRE((described.sqlstate == hyleon::common::kInternalError));
         REQUIRE((described.message.find("an internal engine failure") != std::string::npos));
       }
     }
@@ -877,7 +875,7 @@ TEST_CASE("a fatal exception keeps its own class on every describe entry", "[pgw
       std::rethrow_exception(thrown);
     } catch (const std::exception& caught) {
       const ::hyleon::common::FailureReport described = DescribeFailure(caught);
-      REQUIRE((described.sqlstate == sqlstate::kOutOfMemory));
+      REQUIRE((described.sqlstate == hyleon::common::kOutOfMemory));
       REQUIRE(!described.message.empty());
       ::hyleon::common::FailureReport caught_report;
       try {
@@ -885,7 +883,7 @@ TEST_CASE("a fatal exception keeps its own class on every describe entry", "[pgw
       } catch (...) {
         caught_report = DescribeCaughtException("fallback");
       }
-      REQUIRE((caught_report.sqlstate == sqlstate::kOutOfMemory));
+      REQUIRE((caught_report.sqlstate == hyleon::common::kOutOfMemory));
     }
   }
   REQUIRE_FALSE(::hyleon::common::IsFatalException(nullptr));
@@ -917,8 +915,8 @@ TEST_CASE("a failure that is not fatal is still translated and not rethrown", "[
       }(),
   }};
   const std::array<std::string_view, 3> kExpected = {{
-      sqlstate::kUniqueViolation,
-      sqlstate::kSyntaxError,
+      hyleon::common::kUniqueViolation,
+      hyleon::common::kSyntaxError,
       SqlStateForMessage("the connection went away"),
   }};
   for (std::size_t index = 0; index < kOrdinary.size(); index++) {
@@ -955,7 +953,7 @@ TEST_CASE("a failure that is not fatal is still translated and not rethrown", "[
   }
   REQUIRE_FALSE(rethrown);
   REQUIRE((undescribed.message == "the operation could not be described"));
-  REQUIRE((undescribed.sqlstate == sqlstate::kInternalError));
+  REQUIRE((undescribed.sqlstate == hyleon::common::kInternalError));
 }
 
 namespace {
@@ -1015,14 +1013,14 @@ TEST_CASE("a lock conflict io failure is translated instead of rethrown", "[pgwi
   const duckdb::IOException lock_conflict(
       "Cannot open file \"x\": the file is locked by another process");
   REQUIRE_NOTHROW(::hyleon::common::RethrowIfFatal(lock_conflict));
-  REQUIRE((DescribeFailure(lock_conflict).sqlstate == sqlstate::kIoError));
+  REQUIRE((DescribeFailure(lock_conflict).sqlstate == hyleon::common::kIoError));
 }
 
 TEST_CASE("a missing directory io failure keeps its own Postgres class", "[pgwire_errors]") {
   const duckdb::IOException missing(
       "Cannot open file \"/tmp/absent/x.lance\": No such file or directory");
   REQUIRE_NOTHROW(::hyleon::common::RethrowIfFatal(missing));
-  REQUIRE((DescribeFailure(missing).sqlstate == sqlstate::kUndefinedFile));
+  REQUIRE((DescribeFailure(missing).sqlstate == hyleon::common::kUndefinedFile));
 }
 
 TEST_CASE("every remaining fatal class stays fatal at every scope", "[pgwire_errors]") {

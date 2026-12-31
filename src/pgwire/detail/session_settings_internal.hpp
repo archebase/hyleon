@@ -19,7 +19,6 @@
 namespace hyleon::pgwire::detail {
 
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 using SettingMap = std::map<std::string, std::string, std::less<>>;
 

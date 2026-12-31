@@ -23,9 +23,7 @@
 
 using namespace hyleon::storage;
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-using namespace hyleon::storage;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 

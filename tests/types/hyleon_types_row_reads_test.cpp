@@ -20,7 +20,6 @@
 #include "duckdb/common/vector/dictionary_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
-namespace hyleon::extension {}
 using namespace hyleon::extension;
 
 namespace hyleon::types {

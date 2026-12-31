@@ -107,7 +107,7 @@ TEST_CASE("COPY FROM text rejects a logical row that gains a column after an esc
   REQUIRE(session.TryWrite("1\ta\\\nb\tc\n"));
   REQUIRE(!session.TryLoad());
   REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::sqlstate::kBadCopyFileFormat)));
+           std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "extra data after last expected column"));
   auto result = session.Connection().Query("SELECT count(*) FROM t");
   REQUIRE((!result->HasError()));
@@ -137,7 +137,7 @@ TEST_CASE("COPY FROM text rejects a bytea escape that is not three octal digits"
     session.Write("1\t" + value + "\n");
     REQUIRE(!session.TryLoad());
     REQUIRE((session.Error().sqlstate ==
-             std::string(::hyleon::common::sqlstate::kInvalidTextRepresentation)));
+             std::string(::hyleon::common::kInvalidTextRepresentation)));
     REQUIRE((session.Error().message == "invalid input syntax for type bytea"));
     auto result = session.Connection().Query("SELECT count(*) FROM t");
     REQUIRE((!result->HasError()));
@@ -172,7 +172,7 @@ TEST_CASE("COPY FROM text rejects a bytea hex escape that is not hexadecimal",
     session.Write("1\t" + value + "\n");
     REQUIRE(!session.TryLoad());
     REQUIRE((session.Error().sqlstate ==
-             std::string(::hyleon::common::sqlstate::kInvalidTextRepresentation)));
+             std::string(::hyleon::common::kInvalidTextRepresentation)));
     REQUIRE((session.Error().message == expected));
     auto result = session.Connection().Query("SELECT count(*) FROM t");
     REQUIRE((!result->HasError()));
@@ -185,7 +185,7 @@ TEST_CASE("COPY FROM text names the column a short record stops at", "[pgwire_co
   session.Write("1\ta\n2\n");
   REQUIRE(!session.TryLoad());
   REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::sqlstate::kBadCopyFileFormat)));
+           std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "missing data for column \"b\""));
   auto result = session.Connection().Query("SELECT count(*) FROM t");
   REQUIRE(!result->HasError());
@@ -206,7 +206,7 @@ TEST_CASE("COPY FROM csv keeps no rows when a later row fails to load", "[pgwire
   session.Write("1,ok\n2,\"abc\"def\n3,last\n");
   REQUIRE(!session.TryLoad());
   REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::sqlstate::kBadCopyFileFormat)));
+           std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((!session.Connection().context->HasActiveTransaction()));
   auto result = session.Query("SELECT count(*) FROM t");
   REQUIRE((result->Collection().GetValue(0, 0).GetValue<int64_t>() == 0));
@@ -218,7 +218,7 @@ TEST_CASE("COPY FROM csv keeps no rows when a later row has an unparsable value"
   session.Write("1,ok\nnot_an_integer,bad\n3,last\n");
   REQUIRE(!session.TryLoad());
   REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::sqlstate::kInvalidTextRepresentation)));
+           std::string(::hyleon::common::kInvalidTextRepresentation)));
   REQUIRE((!session.Connection().context->HasActiveTransaction()));
   auto result = session.Query("SELECT count(*) FROM t");
   REQUIRE((result->Collection().GetValue(0, 0).GetValue<int64_t>() == 0));
@@ -242,7 +242,7 @@ TEST_CASE("COPY FROM text keeps no rows when a later row has an unparsable value
   session.Write("1\tone\n2\ttwo\nnot_an_integer\tthree\n");
   REQUIRE(!session.TryLoad());
   REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::sqlstate::kInvalidTextRepresentation)));
+           std::string(::hyleon::common::kInvalidTextRepresentation)));
   REQUIRE((!session.Connection().context->HasActiveTransaction()));
   auto result = session.Query("SELECT count(*) FROM t");
   REQUIRE((result->Collection().GetValue(0, 0).GetValue<int64_t>() == 0));
@@ -308,7 +308,7 @@ TEST_CASE("COPY FROM csv rejects extra data after a quoted field without keeping
   session.Write("1,ok\n2,\"abc\"def\n3,last\n");
   REQUIRE(!session.TryLoad());
   REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::sqlstate::kBadCopyFileFormat)));
+           std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "extra data after quoted field"));
   auto result = session.Connection().Query("SELECT count(*) FROM t");
   REQUIRE((!result->HasError()));
@@ -458,7 +458,7 @@ TEST_CASE("COPY reports a temporary file it cannot create during a session", "[p
       (session.TryStartCopyIn("COPY hyleon.main.copy_unwritable_temp FROM STDIN", false,
                               stdin_started) == ::hyleon::pgwire::Session::CopyOutcome::Failed));
   REQUIRE((stdin_started.ErrorSqlState() ==
-           std::string(::hyleon::common::sqlstate::kIoError)));
+           std::string(::hyleon::common::kIoError)));
   REQUIRE((stdin_started.ErrorMessage().find(
                "could not create a file for the COPY data in /proc:") == 0));
 
@@ -474,7 +474,7 @@ TEST_CASE("COPY reports a temporary file it cannot create during a session", "[p
       "COPY hyleon.main.copy_unwritable_temp FROM '" + source.string() + "' (FORMAT binary)",
       file_sink);
   REQUIRE(
-      (file_sink.ErrorSqlState() == std::string(::hyleon::common::sqlstate::kIoError)));
+      (file_sink.ErrorSqlState() == std::string(::hyleon::common::kIoError)));
   REQUIRE(
       (file_sink.ErrorMessage().find("could not create a file for the COPY data in /proc:") == 0));
   std::filesystem::remove(source);
@@ -497,7 +497,7 @@ TEST_CASE("a session clears the temp directory the process already set for COPY"
     CopyError error;
     std::string resolved;
     REQUIRE_FALSE(::hyleon::pgwire::detail::CurrentTempDirectory(scope, resolved, error));
-    REQUIRE((error.sqlstate == std::string(::hyleon::common::sqlstate::kIoError)));
+    REQUIRE((error.sqlstate == std::string(::hyleon::common::kIoError)));
     REQUIRE((error.message.find("is not an absolute path to a directory") != std::string::npos));
     REQUIRE((!scope.Query("SET temp_directory = ''")->HasError()));
     resolved.clear();
@@ -532,7 +532,7 @@ TEST_CASE("COPY reads the intermediate file directory from the session setting",
   REQUIRE_FALSE(::hyleon::pgwire::detail::CurrentTempDirectory(table.Connection(), temp_directory,
                                                                temp_error));
   REQUIRE((temp_directory.empty()));
-  REQUIRE((temp_error.sqlstate == std::string(::hyleon::common::sqlstate::kIoError)));
+  REQUIRE((temp_error.sqlstate == std::string(::hyleon::common::kIoError)));
   REQUIRE((temp_error.message.find("is not an absolute path to a directory") != std::string::npos));
   std::filesystem::remove_all(directory);
 }
@@ -551,7 +551,7 @@ TEST_CASE("COPY size-limit messages name the rejected input", "[pgwire_copy_text
 TEST_CASE("COPY reports a read-back failure through one helper", "[pgwire_copy_text]") {
   ::hyleon::pgwire::CopyError error;
   REQUIRE_FALSE(::hyleon::pgwire::RejectCopyReadBack(error));
-  REQUIRE((error.sqlstate == std::string(::hyleon::common::sqlstate::kIoError)));
+  REQUIRE((error.sqlstate == std::string(::hyleon::common::kIoError)));
   REQUIRE((error.message == std::string(::hyleon::pgwire::kCopyReadBackFailedMessage)));
   REQUIRE((error.message == "could not read back the COPY data"));
 }
@@ -565,7 +565,7 @@ TEST_CASE("COPY FROM text rejects a record larger than the maximum size", "[pgwi
   session.Write("x");
   REQUIRE(!session.TryLoad());
   REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::sqlstate::kBadCopyFileFormat)));
+           std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "COPY record exceeds the maximum size of 1073741824 bytes"));
   auto result = session.Connection().Query("SELECT count(*) FROM t");
   REQUIRE((!result->HasError()));

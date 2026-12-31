@@ -3,7 +3,6 @@
 #include <string>
 
 #include "duckdb/common/file_system.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::testing {

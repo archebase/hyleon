@@ -30,8 +30,6 @@
 #include "detail/expr_ir_internal.hpp"
 
 using namespace ::duckdb;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 

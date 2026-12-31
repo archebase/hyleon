@@ -11,13 +11,8 @@
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::auth {}
 using namespace hyleon::auth;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::storage {

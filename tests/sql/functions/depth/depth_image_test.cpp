@@ -12,9 +12,7 @@
 #include "hyleon/types/hyleon_types.hpp"
 #include "hyleon/testing/image_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::types {}
 using namespace hyleon::types;
 using namespace ::hyleon::common;
 using namespace ::hyleon::testing;

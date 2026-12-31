@@ -411,7 +411,7 @@ void CheckSerialAliasRejected(CatalogSessionFixture& fixture, CatalogSessionFixt
   peer.session->SimpleQuery(create, peer.sink);
   INFO(create);
   INFO(peer.sink.ErrorMessage());
-  REQUIRE((peer.sink.ErrorSqlState() == ::hyleon::common::sqlstate::kFeatureNotSupported));
+  REQUIRE((peer.sink.ErrorSqlState() == ::hyleon::common::kFeatureNotSupported));
   REQUIRE((peer.sink.ErrorMessage().find(alias) != std::string::npos));
   REQUIRE((peer.sink.ErrorMessage().find("CREATE SEQUENCE") != std::string::npos));
   REQUIRE((peer.sink.ErrorMessage().find("nextval") != std::string::npos));
@@ -425,7 +425,7 @@ void CheckSerialAliasRejected(CatalogSessionFixture& fixture, CatalogSessionFixt
   peer.session->SimpleQuery(alter, peer.sink);
   INFO(alter);
   INFO(peer.sink.ErrorMessage());
-  REQUIRE((peer.sink.ErrorSqlState() == ::hyleon::common::sqlstate::kFeatureNotSupported));
+  REQUIRE((peer.sink.ErrorSqlState() == ::hyleon::common::kFeatureNotSupported));
   REQUIRE((peer.sink.ErrorMessage().find(alias) != std::string::npos));
   REQUIRE((peer.sink.ErrorMessage().find("nextval") != std::string::npos));
   std::string count_query =

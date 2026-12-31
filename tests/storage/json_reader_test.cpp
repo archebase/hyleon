@@ -6,8 +6,6 @@
 #include <optional>
 #include <string>
 #include <vector>
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace ::hyleon::common;
 
 namespace {

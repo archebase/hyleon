@@ -4,7 +4,6 @@
 #include "duckdb/main/config.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
 using namespace ::hyleon::common;
 

@@ -8,9 +8,7 @@
 
 #include <utility>
 using namespace ::duckdb;
-namespace hyleon::auth {}
 using namespace hyleon::auth;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::extension {

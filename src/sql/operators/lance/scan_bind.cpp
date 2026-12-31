@@ -86,15 +86,8 @@
 #include "hyleon/sql/operators/scan_function.hpp"
 
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-using namespace hyleon::storage;
 
 namespace hyleon::sql {
 

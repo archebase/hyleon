@@ -5,7 +5,6 @@
 
 #include "catch.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace {
 

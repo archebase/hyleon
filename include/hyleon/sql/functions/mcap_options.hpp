@@ -9,7 +9,6 @@ namespace duckdb {
 class ClientContext;
 class DatabaseInstance;
 }
-namespace hyleon::extension {}
 using namespace hyleon::extension;
 
 namespace hyleon::sql {

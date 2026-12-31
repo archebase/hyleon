@@ -23,11 +23,8 @@
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::sql {

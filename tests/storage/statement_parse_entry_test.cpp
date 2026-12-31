@@ -5,8 +5,6 @@
 
 #include <exception>
 #include <string>
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 
 namespace {

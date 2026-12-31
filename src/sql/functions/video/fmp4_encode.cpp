@@ -25,7 +25,6 @@ extern "C" {
 #include <cstring>
 #include <span>
 #include <string_view>
-namespace hyleon::media {}
 using namespace hyleon::media;
 using namespace ::hyleon::common;
 

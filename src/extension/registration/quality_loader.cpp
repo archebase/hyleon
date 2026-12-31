@@ -7,7 +7,6 @@
 #include "duckdb.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 using namespace ::duckdb;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::extension {

@@ -69,7 +69,7 @@ void ThrowLanceCrossDatasetConflict() {
 }
 
 bool LanceIsMetadataConflict(const ::hyleon::metadata::MetadataError& error) {
-  return error.sqlstate() == ::hyleon::common::sqlstate::kSerializationFailure;
+  return error.sqlstate() == ::hyleon::common::kSerializationFailure;
 }
 
 void LanceThrowIfOptimisticConflict(const string& message) {

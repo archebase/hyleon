@@ -18,14 +18,8 @@
 
 using namespace hyleon::storage;
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-using namespace hyleon::storage;
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::extension {

@@ -33,11 +33,8 @@ extern "C" {
 #include <mutex>
 #include <span>
 #include <string_view>
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::types {}
 using namespace hyleon::types;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {

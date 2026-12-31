@@ -14,7 +14,6 @@
 #include "duckdb/function/aggregate_function.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::sql {

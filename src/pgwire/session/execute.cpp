@@ -90,7 +90,6 @@
 #include "hyleon/pgwire/values.hpp"
 
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -384,13 +383,13 @@ bool Session::TrySkippedDdl(const StatementText& text) {
     if (!existing) {
       return false;
     }
-    AppendNoticeResponse(out_, {kSeverityNotice, sqlstate::kDuplicateTable,
+    AppendNoticeResponse(out_, {kSeverityNotice, hyleon::common::kDuplicateTable,
                                 "relation \"" + leaf + "\" already exists, skipping"});
   } else {
     if (existing) {
       return false;
     }
-    AppendNoticeResponse(out_, {kSeverityNotice, sqlstate::kUndefinedTable,
+    AppendNoticeResponse(out_, {kSeverityNotice, hyleon::common::kUndefinedTable,
                                 "table \"" + leaf + "\" does not exist, skipping"});
   }
   AppendCommandComplete(out_, SkippedDdlTag(*kind, text));
@@ -412,7 +411,7 @@ bool Session::RejectRewriteFailure(const std::optional<FailureReport>& table_col
     return false;
   }
   if (!scope_error.empty()) {
-    ReportError(sqlstate::kFeatureNotSupported, scope_error, sink);
+    ReportError(hyleon::common::kFeatureNotSupported, scope_error, sink);
     return false;
   }
   return true;
@@ -477,7 +476,7 @@ bool Session::PrepareStatement(const StatementText& text, Statement& statement, 
   }
   if (PreparedStatementRunsCheckpoint(*statement.handle)) {
     statement.handle = nullptr;
-    ReportError(sqlstate::kFeatureNotSupported, CheckpointRefusalMessage(), sink);
+    ReportError(hyleon::common::kFeatureNotSupported, CheckpointRefusalMessage(), sink);
     return false;
   }
   statement.sql = rewritten;
@@ -486,13 +485,13 @@ bool Session::PrepareStatement(const StatementText& text, Statement& statement, 
   statement.domain_changes = std::move(domain_changes);
 
   for (const auto& notice : UniqueConstraintNotices(*statement.handle)) {
-    AppendNoticeResponse(out_, {kSeverityNotice, sqlstate::kWarning, notice});
+    AppendNoticeResponse(out_, {kSeverityNotice, hyleon::common::kWarning, notice});
   }
 
   const duckdb::idx_t param_count = statement.handle->GetParameterCount();
   if (!FitsWireCount(param_count)) {
     statement.handle = nullptr;
-    ReportError(sqlstate::kProgramLimitExceeded,
+    ReportError(hyleon::common::kProgramLimitExceeded,
                 WireCountExceeded("statement parameters", param_count), sink);
     return false;
   }
@@ -518,7 +517,7 @@ bool Session::PrepareStatement(const StatementText& text, Statement& statement, 
   const duckdb::idx_t column_count = statement.handle->ColumnCount();
   if (!FitsWireCount(column_count)) {
     statement.handle = nullptr;
-    ReportError(sqlstate::kProgramLimitExceeded,
+    ReportError(hyleon::common::kProgramLimitExceeded,
                 WireCountExceeded("statement result columns", column_count), sink);
     return false;
   }
@@ -551,13 +550,13 @@ bool Session::DecodeBindParameters(const Statement& statement,
       continue;
     }
     if (param.format != kFormatBinary) {
-      ReportError(sqlstate::kInvalidParameterValue, UnsupportedFormatCode(param.format), sink);
+      ReportError(hyleon::common::kInvalidParameterValue, UnsupportedFormatCode(param.format), sink);
       return false;
     }
     const uint32_t type_oid =
         i < statement.param_oids.size() ? statement.param_oids[i] : pg_oid::kText;
     if (!SupportsBinaryType(type_oid)) {
-      ReportError(sqlstate::kUndefinedFunction,
+      ReportError(hyleon::common::kUndefinedFunction,
                   "no binary input function available for type " + BinaryTypeLabel(type_oid), sink);
       return false;
     }
@@ -572,15 +571,15 @@ bool Session::DecodeBindParameters(const Statement& statement,
       continue;
     }
     if (status == BinaryValueStatus::OutOfRange) {
-      ReportError(sqlstate::kDatetimeFieldOverflow,
+      ReportError(hyleon::common::kDatetimeFieldOverflow,
                   "the time value of bind parameter " + std::to_string(i + 1) +
                       " is outside the range this server can represent",
                   sink);
       return false;
     }
     const bool truncated = status == BinaryValueStatus::Truncated;
-    ReportError(truncated ? std::string(sqlstate::kProtocolViolation)
-                          : std::string(sqlstate::kInvalidBinaryRepresentation),
+    ReportError(truncated ? std::string(hyleon::common::kProtocolViolation)
+                          : std::string(hyleon::common::kInvalidBinaryRepresentation),
                 truncated
                     ? std::string("insufficient data left in message")
                     : "incorrect binary data format in bind parameter " + std::to_string(i + 1),
@@ -594,7 +593,7 @@ bool Session::CheckBinaryResults(const Statement& statement,
                                  const std::vector<ColumnDescription>& columns,
                                  const std::vector<int16_t>& result_formats, MessageSink& sink) {
   if (result_formats.size() > 1 && result_formats.size() != columns.size()) {
-    ReportError(sqlstate::kProtocolViolation,
+    ReportError(hyleon::common::kProtocolViolation,
                 ResultFormatCountMessage(result_formats.size(), columns.size()), sink);
     return false;
   }
@@ -604,11 +603,11 @@ bool Session::CheckBinaryResults(const Statement& statement,
       continue;
     }
     if (!IsFormatCode(format)) {
-      ReportError(sqlstate::kInvalidParameterValue, UnsupportedFormatCode(format), sink);
+      ReportError(hyleon::common::kInvalidParameterValue, UnsupportedFormatCode(format), sink);
       return false;
     }
     if (!SupportsBinaryLogicalType(columns[i].type)) {
-      ReportError(sqlstate::kUndefinedFunction,
+      ReportError(hyleon::common::kUndefinedFunction,
                   "no binary output function available for type " +
                       BinaryTypeLabel(MapLogicalType(columns[i].type).oid),
                   sink);
@@ -675,7 +674,7 @@ SkippedCreation Session::RunNonRowStatement(Statement& statement,
     return SkippedCreation::NotSkipped;
   }
   const std::string name = CreatedObjectLeafName(statement.sql);
-  AppendNoticeResponse(out_, {kSeverityNotice, sqlstate::kDuplicateTable,
+  AppendNoticeResponse(out_, {kSeverityNotice, hyleon::common::kDuplicateTable,
                               name.empty() ? std::string("relation already exists, skipping")
                                            : "relation \"" + name + "\" already exists, skipping"});
   if (EqualFold(StatementWord(statement.sql, 0), "SELECT")) {
@@ -736,7 +735,7 @@ bool Session::RunStatement(Statement& statement, duckdb::vector<duckdb::Value>& 
       if (!AppendResultRow(out_, stream, columns, result_formats, row, row_error)) {
         out_.Data().resize(row_offset);
         NoteStatement(statement_type, statement.text, false);
-        ReportError(sqlstate::kFeatureNotSupported, row_error, sink);
+        ReportError(hyleon::common::kFeatureNotSupported, row_error, sink);
         return false;
       }
       row_count++;

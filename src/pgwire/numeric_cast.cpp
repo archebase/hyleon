@@ -13,7 +13,6 @@
 
 #include "hyleon/common/failure/errors.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 namespace {
@@ -35,7 +34,7 @@ constexpr std::string_view kCastNestingLimitExceeded =
 
 void ReportCastNestingLimit(SqlRewriteErrorOutlet failure) {
   ReportRewriteFailure(failure, std::string(kCastNestingLimitExceeded),
-                       std::string(sqlstate::kProgramLimitExceeded));
+                       std::string(hyleon::common::kProgramLimitExceeded));
 }
 
 using CastOperandBudget = size_t;

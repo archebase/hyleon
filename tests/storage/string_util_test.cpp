@@ -3,9 +3,6 @@
 #include <string>
 #include "hyleon/storage/storage_path.hpp"
 #include "hyleon/common/text/string_util.hpp"
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 

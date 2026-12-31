@@ -26,9 +26,7 @@
 
 using namespace hyleon::storage;
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 #include "../detail/role_statements_internal.hpp"

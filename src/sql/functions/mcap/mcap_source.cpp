@@ -10,7 +10,6 @@
 #include "hyleon/sql/functions/mcap_container.hpp"
 #include "hyleon/storage/lance_common.hpp"
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 
 namespace hyleon::sql {

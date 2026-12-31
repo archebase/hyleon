@@ -16,9 +16,7 @@
 #include "hyleon/types/hyleon_types.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::types {}
 using namespace hyleon::types;
 using namespace ::hyleon::common;
 

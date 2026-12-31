@@ -7,7 +7,6 @@
 #include "hyleon/common/json/json_reader.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::sql {
 using namespace ::duckdb;

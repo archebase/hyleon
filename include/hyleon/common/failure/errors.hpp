@@ -10,7 +10,6 @@
 namespace hyleon::common {
 using namespace ::duckdb;
 
-namespace sqlstate {
 constexpr std::string_view kFeatureNotSupported = "0A000";
 constexpr std::string_view kConnectionFailure = "08006";
 constexpr std::string_view kProtocolViolation = "08P01";
@@ -68,7 +67,6 @@ constexpr std::string_view kTooManyConnections = "53300";
 constexpr std::string_view kProgramLimitExceeded = "54000";
 constexpr std::string_view kInternalError = "XX000";
 constexpr std::string_view kDataCorrupted = "XX001";
-}
 
 constexpr std::string_view kSeverityError = "ERROR";
 constexpr std::string_view kSeverityNotice = "NOTICE";

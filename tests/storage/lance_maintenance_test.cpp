@@ -12,9 +12,6 @@
 #include <vector>
 
 #include "catch.hpp"
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 
 namespace {

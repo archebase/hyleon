@@ -12,9 +12,7 @@
 #include <cstdint>
 #include <span>
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::sql {

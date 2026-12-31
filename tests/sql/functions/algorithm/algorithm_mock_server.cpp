@@ -10,8 +10,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-namespace hyleon::sql {}
-using namespace hyleon::sql;
 using namespace ::hyleon::testing;
 
 namespace hyleon::testing {

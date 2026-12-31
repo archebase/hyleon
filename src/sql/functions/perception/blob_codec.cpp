@@ -6,7 +6,6 @@
 #include "hyleon/media/ffmpeg_support.hpp"
 #include "hyleon/media/zstd_codec.hpp"
 using namespace ::duckdb;
-namespace hyleon::media {}
 using namespace hyleon::media;
 
 namespace hyleon::sql {

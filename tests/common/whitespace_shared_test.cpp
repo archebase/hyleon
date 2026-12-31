@@ -4,7 +4,6 @@
 #include <string>
 #include <string_view>
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 TEST_CASE("one compiled unit may hold both whitespace headers", "[whitespace][pgwire]") {
   const std::string_view spaces = " \t\n\v\f\r";

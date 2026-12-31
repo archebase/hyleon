@@ -5,7 +5,6 @@
 #include "catch.hpp"
 #include "hyleon/common/text/numeric_text.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace {
 

@@ -39,17 +39,9 @@
 #include "hyleon/metadata/metadata_store.hpp"
 
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-using namespace hyleon::storage;
 using namespace ::hyleon::common;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::storage {

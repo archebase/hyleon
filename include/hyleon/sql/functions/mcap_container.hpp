@@ -13,10 +13,8 @@ struct LanceObjectLocation;
 }
 using ::hyleon::storage::LanceObjectLocation;
 
-namespace hyleon::sql {}
 
 namespace hyleon::sql {
-using namespace ::duckdb;
 
 struct McapRecord {
   enum class Kind : uint8_t { Header, Statistics, Schema, Channel, Message };

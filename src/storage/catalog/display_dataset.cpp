@@ -28,8 +28,6 @@
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 using namespace hyleon::storage;
-using namespace hyleon::storage;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;

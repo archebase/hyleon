@@ -80,7 +80,7 @@ void RollbackLoadTransaction(duckdb::Connection& connection, CopyError& error) {
     ReportFailure(DescribeCaughtException("ROLLBACK failed"), failure);
   }
   if (rolled_back && HasActiveLoadTransaction(connection)) {
-    RejectCopy(failure, sqlstate::kInternalError,
+    RejectCopy(failure, hyleon::common::kInternalError,
                "the COPY transaction stayed open after ROLLBACK");
     rolled_back = false;
   }

@@ -5,7 +5,6 @@
 #include "catch.hpp"
 #include "hyleon/common/text/errno_text.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 TEST_CASE("errno text names the error the code carries", "[pgwire_errno_text]") {
   REQUIRE((ErrnoText(EACCES) == std::error_code(EACCES, std::generic_category()).message()));

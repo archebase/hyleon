@@ -33,15 +33,10 @@ extern "C" {
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/pgwire/temp_file.hpp"
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::types {}
 using namespace hyleon::types;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 using namespace ::hyleon::pgwire;
 

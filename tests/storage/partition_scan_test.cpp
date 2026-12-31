@@ -5,8 +5,6 @@
 #include "catch.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "hyleon/metadata/partition_bounds.hpp"
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 

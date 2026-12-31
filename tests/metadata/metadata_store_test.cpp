@@ -1016,8 +1016,8 @@ void VerifyTransactionFailureSqlstate() {
            "ROLLBACK failed: could not serialize access (SQLSTATE 40001)"));
   REQUIRE((TransactionFailureSqlstate("40001") == "40001"));
   REQUIRE((TransactionFailureSqlstate("the connection reports no error detail") ==
-           ::hyleon::common::sqlstate::kInternalError));
-  REQUIRE((TransactionFailureSqlstate("") == ::hyleon::common::sqlstate::kInternalError));
+           ::hyleon::common::kInternalError));
+  REQUIRE((TransactionFailureSqlstate("") == ::hyleon::common::kInternalError));
 
   VerifyMergedTransactionFailure();
 
@@ -4718,7 +4718,7 @@ struct RecordingSwapBackend {
     }
     if (refuse_rollback) {
       return {"ROLLBACK failed: the connection is gone",
-              std::string(::hyleon::common::sqlstate::kInternalError)};
+              std::string(::hyleon::common::kInternalError)};
     }
     return {};
   }
@@ -4867,7 +4867,7 @@ TEST_CASE("a statement that fails to prepare keeps the engine's sqlstate", "[met
   REQUIRE(!report.message.empty());
   REQUIRE((report.message != "unknown error"));
   REQUIRE(!report.sqlstate.empty());
-  REQUIRE((report.sqlstate != ::hyleon::common::sqlstate::kInternalError));
+  REQUIRE((report.sqlstate != ::hyleon::common::kInternalError));
 }
 
 TEST_CASE("the metadata schema carries the permission tables", "[metadata_store]") {

@@ -7,7 +7,6 @@
 #include "hyleon/metadata/metadata_store.hpp"
 
 #include <string>
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 

@@ -10,10 +10,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 

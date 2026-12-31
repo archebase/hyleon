@@ -6,8 +6,6 @@
 
 #include "duckdb/main/secret/secret_manager.hpp"
 using namespace ::duckdb;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 
 namespace hyleon::sql {

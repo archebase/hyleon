@@ -13,13 +13,9 @@
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/common/failure/errors.hpp"
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {

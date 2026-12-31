@@ -3,7 +3,6 @@
 #include "catch.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/null_guard.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 using namespace ::hyleon::testing;
 

@@ -13,7 +13,6 @@ using ::hyleon::storage::LanceTableEntry;
 using namespace hyleon::storage;
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
 struct LanceNamespaceDatasetCacheKeyInput {
   string endpoint;

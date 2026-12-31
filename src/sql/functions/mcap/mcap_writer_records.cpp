@@ -17,9 +17,7 @@
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/common/failure/exception_classify.hpp"
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {

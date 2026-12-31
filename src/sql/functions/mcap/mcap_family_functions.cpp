@@ -19,7 +19,6 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 
 namespace hyleon::sql {

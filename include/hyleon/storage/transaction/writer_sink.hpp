@@ -11,11 +11,6 @@
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/sql/session_state.hpp"
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 
 namespace hyleon::storage {

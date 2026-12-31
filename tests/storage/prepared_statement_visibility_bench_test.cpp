@@ -18,8 +18,6 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace ::hyleon::pgwire;
 using namespace ::hyleon::testing;
 

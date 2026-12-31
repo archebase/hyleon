@@ -11,7 +11,6 @@
 #include "hyleon/sql/parser/statement_grammar.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 using namespace ::duckdb;
 namespace hyleon::sql {

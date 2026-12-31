@@ -3,8 +3,6 @@
 #include "hyleon/storage/sql/location_relative.hpp"
 
 #include <string>
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 
 namespace {

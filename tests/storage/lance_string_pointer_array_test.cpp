@@ -4,7 +4,6 @@
 #include <string>
 
 #include "hyleon/storage/lance_common.hpp"
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 
 namespace {

@@ -4,7 +4,6 @@
 #include "catch.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace {
 

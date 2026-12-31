@@ -11,9 +11,7 @@
 #include "duckdb/main/query_result.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
-namespace hyleon::types {}
 using namespace hyleon::types;
 using namespace ::hyleon::testing;
 

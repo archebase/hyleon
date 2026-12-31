@@ -6,7 +6,6 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 using namespace ::duckdb;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::sql {

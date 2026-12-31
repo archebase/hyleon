@@ -6,9 +6,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
-namespace hyleon::sql {}
 using namespace hyleon::sql;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 
 namespace {

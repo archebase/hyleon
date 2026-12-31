@@ -7,7 +7,6 @@
 #include "duckdb/common/render_tree.hpp"
 #include "duckdb/common/tree_renderer/base_tree_renderer.hpp"
 #include "duckdb/main/profiler/profiling_node.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace {

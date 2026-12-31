@@ -5,7 +5,6 @@
 #include <limits>
 
 #include "hyleon/sql/functions/mcap_cache_expiry.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace {

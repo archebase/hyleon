@@ -8,10 +8,8 @@
 
 #include <memory>
 #include <string>
-namespace hyleon::sql {}
+
 using namespace hyleon::sql;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 
 namespace {
 

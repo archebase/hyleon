@@ -12,7 +12,6 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-namespace hyleon::media {}
 using namespace hyleon::media;
 
 namespace hyleon::sql {

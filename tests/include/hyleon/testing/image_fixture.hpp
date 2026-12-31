@@ -7,7 +7,6 @@
 #include <span>
 #include <string>
 #include <utility>
-namespace hyleon::types {}
 using namespace hyleon::types;
 using namespace ::hyleon::common;
 

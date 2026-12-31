@@ -4,8 +4,6 @@
 
 #include <string>
 #include <vector>
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 
 namespace {

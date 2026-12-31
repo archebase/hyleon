@@ -3,7 +3,6 @@
 #include <vector>
 
 #include "hyleon/types/hyleon_types.hpp"
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::sql {

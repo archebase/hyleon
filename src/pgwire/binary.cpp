@@ -153,7 +153,7 @@ std::string BinaryTypeName(uint32_t type_oid) {
 
 bool RejectUnsupportedBinaryColumn(const std::string& column, CopyError& error) {
   return RejectCopy(
-      error, sqlstate::kFeatureNotSupported,
+      error, hyleon::common::kFeatureNotSupported,
       "the binary format of column \"" + column + "\" is not supported by this server");
 }
 

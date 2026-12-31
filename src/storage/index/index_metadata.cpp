@@ -19,14 +19,6 @@
 #include <cstdint>
 #include <span>
 using namespace ::duckdb;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;

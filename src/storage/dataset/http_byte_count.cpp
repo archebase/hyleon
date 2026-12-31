@@ -3,8 +3,6 @@
 
 #include "hyleon/common/text/numeric_text.hpp"
 using namespace ::duckdb;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 

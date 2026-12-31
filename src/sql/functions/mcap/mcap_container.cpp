@@ -22,9 +22,7 @@
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/failure/exception_classify.hpp"
 using namespace ::duckdb;
-namespace hyleon::media {}
 using namespace hyleon::media;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {

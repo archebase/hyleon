@@ -8,8 +8,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace ::hyleon::common;
 
 namespace {

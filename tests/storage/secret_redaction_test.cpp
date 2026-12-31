@@ -12,8 +12,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 

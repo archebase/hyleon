@@ -11,9 +11,7 @@
 #include "hyleon/types/hyleon_types.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
 using namespace ::duckdb;
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::types {}
 using namespace hyleon::types;
 using namespace ::hyleon::common;
 

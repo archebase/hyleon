@@ -14,13 +14,8 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "lance_grammar.hpp"
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-using namespace hyleon::storage;
 
 namespace hyleon::sql {
 void RegisterLanceScan(ExtensionLoader& loader);

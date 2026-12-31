@@ -37,19 +37,8 @@
 #include <utility>
 
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
-using namespace hyleon::storage;
 
 namespace hyleon::storage {
 

@@ -6,8 +6,6 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 
 namespace {

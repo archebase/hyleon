@@ -6,10 +6,8 @@
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
-namespace hyleon::sql {}
+
 using namespace hyleon::sql;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 
 namespace {
 

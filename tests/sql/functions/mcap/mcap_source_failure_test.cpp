@@ -7,9 +7,7 @@
 #include "duckdb/common/exception.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 #include "mcap_test_support.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 

@@ -8,7 +8,6 @@
 #include "duckdb/function/scalar_function.hpp"
 
 #include "hyleon/types/hyleon_types.hpp"
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::extension {

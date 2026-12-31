@@ -42,7 +42,6 @@
 #include "hyleon/pgwire/sql_tokens.hpp"
 #include "hyleon/pgwire/values.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -424,7 +423,7 @@ Session::SessionStatementOutcome Session::ApplyAllSessionSettings(
   }
   if (EqualFold(keyword, "DISCARD")) {
     if (state_ != TransactionState::Idle) {
-      ReportError(sqlstate::kActiveSqlTransaction,
+      ReportError(hyleon::common::kActiveSqlTransaction,
                   "DISCARD ALL cannot run inside a transaction block", sink);
       return SessionStatementOutcome::Failed;
     }
@@ -447,7 +446,7 @@ Session::SessionStatementOutcome Session::TrySessionOption(
     case SessionStatementKind::NotHandled:
       return SessionStatementOutcome::NotHandled;
     case SessionStatementKind::InvalidLiteral:
-      ReportError(sqlstate::kInvalidParameterValue, "invalid escape sequence in a setting value",
+      ReportError(hyleon::common::kInvalidParameterValue, "invalid escape sequence in a setting value",
                   sink);
       return SessionStatementOutcome::Failed;
     case SessionStatementKind::AllSettings:
@@ -478,12 +477,12 @@ Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
         return SessionStatementOutcome::Failed;
       }
     }
-    ReportError(sqlstate::kCannotChangeRuntimeParam,
+    ReportError(hyleon::common::kCannotChangeRuntimeParam,
                 "parameter \"" + analysis.setting_name + "\" cannot be changed", sink);
     return SessionStatementOutcome::Failed;
   }
   if (analysis.kind == SessionStatementKind::UnknownSetting) {
-    ReportError(sqlstate::kUndefinedObject,
+    ReportError(hyleon::common::kUndefinedObject,
                 "unrecognized configuration parameter \"" + analysis.setting_name + "\"", sink);
     return SessionStatementOutcome::Failed;
   }
@@ -491,7 +490,7 @@ Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
   const std::string_view canonical = analysis.canonical;
   if (analysis.local_scope && state_ != TransactionState::InTransaction) {
     AppendNoticeResponse(
-        out_, {"WARNING", sqlstate::kWarning, "SET LOCAL can only be used in transaction blocks"});
+        out_, {"WARNING", hyleon::common::kWarning, "SET LOCAL can only be used in transaction blocks"});
     AppendCommandComplete(out_, SettingTag("SET"));
     return SessionStatementOutcome::Handled;
   }
@@ -600,7 +599,7 @@ bool Session::TrySetConfig(std::string_view name, std::string_view value, bool i
                            std::string& failure_message) {
   const SettingDefinition* const definition = FindSetting(name);
   if (definition == nullptr) {
-    failure_sqlstate = std::string(sqlstate::kUndefinedObject);
+    failure_sqlstate = std::string(hyleon::common::kUndefinedObject);
     failure_message = R"(unrecognized configuration parameter ")" + std::string(name) + "\"";
     return false;
   }
@@ -633,7 +632,7 @@ bool Session::TrySetConfig(std::string_view name, std::string_view value, bool i
                           " = " + duckdb::SQLString::ToString(std::string(value));
   auto query = connection_.Query(sql);
   if (Failed(query.get())) {
-    failure_sqlstate = std::string(sqlstate::kInvalidParameterValue);
+    failure_sqlstate = std::string(hyleon::common::kInvalidParameterValue);
     failure_message = DescribeFailure(query.get(), "the setting could not be changed").message;
     return false;
   }

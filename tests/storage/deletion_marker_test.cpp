@@ -12,7 +12,6 @@
 #include "catch.hpp"
 
 #include "hyleon/testing/plan_fixture.hpp"
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 

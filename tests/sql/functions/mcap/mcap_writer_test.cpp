@@ -25,7 +25,6 @@
 #include "mcap_test_support.hpp"
 #include "mcap_writer_test_support.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 using namespace ::hyleon::testing;
 
 namespace hyleon::sql {

@@ -83,15 +83,8 @@
 #include <vector>
 
 using namespace hyleon::storage;
-using namespace hyleon::storage;
-using namespace hyleon::storage;
-using namespace hyleon::storage;
-using namespace hyleon::storage;
-using namespace hyleon::storage;
 using namespace hyleon::auth;
 using namespace hyleon::extension;
-using namespace hyleon::storage;
-using namespace hyleon::storage;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 
@@ -249,7 +242,6 @@ bool CompactMemWalForGc(ClientContext& context, ::hyleon::metadata::MetadataStor
 
 namespace hyleon::storage {
 
-using namespace ::hyleon::storage;
 using namespace ::hyleon::storage;
 
 void LanceRunTransactionGc(ClientContext& context, ::hyleon::metadata::MetadataStore& store) {

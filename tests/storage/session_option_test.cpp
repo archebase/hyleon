@@ -17,21 +17,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 
 namespace {

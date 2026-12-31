@@ -24,8 +24,6 @@
 #include "hyleon/common/text/whitespace.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 namespace {
@@ -39,7 +37,7 @@ constexpr std::string_view kUnbalancedExpression = "unbalanced PostgreSQL JSON e
 
 void Unsupported(SqlRewriteErrorOutlet failure) {
   ReportRewriteFailure(failure, std::string(kUnsupportedOperands),
-                       std::string(sqlstate::kFeatureNotSupported));
+                       std::string(hyleon::common::kFeatureNotSupported));
 }
 
 void Reject(SqlRewriteErrorOutlet failure) {
@@ -493,7 +491,7 @@ SqlText RewritePostgresJson(std::string_view sql, const SqlTokens& initial_token
   if (!initial_tokens.balanced) {
     if (sql.find('#') != std::string_view::npos || sql.find('?') != std::string_view::npos) {
       ReportRewriteFailure(failure, std::string(kUnbalancedExpression),
-                           std::string(sqlstate::kSyntaxError));
+                           std::string(hyleon::common::kSyntaxError));
     }
     return {};
   }

@@ -79,7 +79,6 @@
 #include "hyleon/pgwire/values.hpp"
 
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -298,7 +297,7 @@ bool Session::SelectStartupCatalog(MessageSink& sink) {
         ReportFatal(*failure, sink);
         return false;
       }
-      ReportFatal(sqlstate::kInvalidCatalogName,
+      ReportFatal(hyleon::common::kInvalidCatalogName,
                   "database \"" + catalog + "\" does not exist; " + databases, sink);
       return false;
     }
@@ -316,7 +315,7 @@ bool Session::ApplyStartupOptions(MessageSink& sink) {
       if (definition == nullptr || !ContextAllowsSetting(*definition, SessionIsSuperuser(),
                                                          failure_sqlstate, failure_message)) {
         if (definition == nullptr) {
-          failure_sqlstate = std::string(sqlstate::kCannotChangeRuntimeParam);
+          failure_sqlstate = std::string(hyleon::common::kCannotChangeRuntimeParam);
           failure_message = "parameter \"" + option.first + "\" cannot be changed";
         }
         ReportFatal(failure_sqlstate, failure_message, sink);

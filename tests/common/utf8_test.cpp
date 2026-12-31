@@ -10,8 +10,6 @@
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/common/text/utf8.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace {
 

@@ -32,14 +32,9 @@
 #include "duckdb/main/query_result.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {

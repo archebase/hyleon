@@ -6,10 +6,6 @@
 #include "hyleon/testing/plan_fixture.hpp"
 
 #include <string>
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 
 namespace {

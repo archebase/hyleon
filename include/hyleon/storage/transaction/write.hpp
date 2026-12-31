@@ -3,7 +3,6 @@
 #include "duckdb/function/function.hpp"
 
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 
 namespace hyleon::storage {

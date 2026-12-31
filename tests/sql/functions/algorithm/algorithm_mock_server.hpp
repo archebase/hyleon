@@ -7,8 +7,6 @@
 #include <vector>
 
 #include "hyleon/testing/http_mock_server.hpp"
-namespace hyleon::sql {}
-using namespace hyleon::sql;
 using namespace ::hyleon::testing;
 
 namespace hyleon::testing {

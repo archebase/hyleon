@@ -12,7 +12,6 @@
 #include "hyleon/sql/functions/series_metrics.hpp"
 #include "hyleon/media/camera_geometry.hpp"
 using namespace ::duckdb;
-namespace hyleon::media {}
 using namespace hyleon::media;
 
 namespace hyleon::sql {

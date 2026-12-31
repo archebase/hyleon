@@ -34,7 +34,6 @@
 #include "hyleon/pgwire/session.hpp"
 #include "hyleon/pgwire/sql_tokens.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -176,7 +175,7 @@ void Server::SharedState::RunClient(const ClientConnection& connection) {
   } catch (const std::bad_alloc& error) {
     LogServerDiagnostic("the connection ran out of memory: ", error.what());
     if (!connection.refuse) {
-      WriteFatal(connection.fd, sqlstate::kOutOfMemory, error.what());
+      WriteFatal(connection.fd, hyleon::common::kOutOfMemory, error.what());
     }
   } catch (...) {
     const FailureReport report = DescribeCaughtException("the connection ended on an error");
@@ -192,7 +191,7 @@ void Server::SharedState::RefuseClient(int client_fd) {
   CancelKey cancel;
   std::string error;
   if (ReadStartup(client_fd, startup, cancel, error) == StartupOutcome::Started) {
-    WriteFatal(client_fd, sqlstate::kTooManyConnections, "sorry, too many clients already");
+    WriteFatal(client_fd, hyleon::common::kTooManyConnections, "sorry, too many clients already");
   }
 }
 
@@ -211,7 +210,7 @@ void Server::SharedState::HandleClient(int client_fd) {
   CancelKey cancel;
   const StartupOutcome outcome = ReadStartup(client_fd, startup, cancel, error);
   if (outcome == StartupOutcome::Failed) {
-    WriteFatal(client_fd, sqlstate::kProtocolViolation, error);
+    WriteFatal(client_fd, hyleon::common::kProtocolViolation, error);
     return;
   }
   if (outcome == StartupOutcome::Cancel) {
@@ -224,11 +223,11 @@ void Server::SharedState::HandleClient(int client_fd) {
   const std::string method = config_.auth == AuthMethod::Trust ? "trust" : "scram-sha-256";
   const std::string remote = RemoteAddress(client_fd);
   if (!Authenticate(client_fd, startup, error, auth_failure, role)) {
-    std::string_view auth_state = sqlstate::kProtocolViolation;
+    std::string_view auth_state = hyleon::common::kProtocolViolation;
     if (auth_failure == AuthFailure::Role) {
-      auth_state = sqlstate::kInvalidAuthorization;
+      auth_state = hyleon::common::kInvalidAuthorization;
     } else if (auth_failure == AuthFailure::Credentials) {
-      auth_state = sqlstate::kInvalidPassword;
+      auth_state = hyleon::common::kInvalidPassword;
     }
     LogAuthEvent(false, startup.Parameter("user"), method, remote, auth_state);
     WriteFatal(client_fd, auth_state, error);
@@ -249,7 +248,7 @@ void Server::SharedState::HandleClient(int client_fd) {
   std::string startup_option_error;
   options.startup_options = ParseStartupOptions(startup.Parameter("options"), startup_option_error);
   if (!startup_option_error.empty()) {
-    WriteFatal(client_fd, sqlstate::kProtocolViolation, startup_option_error);
+    WriteFatal(client_fd, hyleon::common::kProtocolViolation, startup_option_error);
     return;
   }
 
@@ -297,7 +296,7 @@ void SendAfterInboundFailure(SocketSink& sink, Buffer& out) {
 
 void ReportInboundFailure(int client_fd, SocketSink& sink, Buffer& out, std::string_view message) {
   out.Clear();
-  AppendErrorResponse(out, {kSeverityFatal, sqlstate::kProtocolViolation, message});
+  AppendErrorResponse(out, {kSeverityFatal, hyleon::common::kProtocolViolation, message});
   SendAfterInboundFailure(sink, out);
   ::shutdown(client_fd, SHUT_RD);
 }
@@ -341,7 +340,7 @@ bool HandleCopyInMessage(char type, std::string& payload, Session& session, Sock
     case 'S':
       break;
     default:
-      AppendErrorResponse(out, {kSeverityError, sqlstate::kProtocolViolation,
+      AppendErrorResponse(out, {kSeverityError, hyleon::common::kProtocolViolation,
                                 "unexpected message during COPY from stdin"});
       sink.Send(out);
       return false;
@@ -378,12 +377,12 @@ bool HandleFrontendMessage(char type, const std::string& payload, Session& sessi
         break;
       default:
         AppendErrorResponse(
-            out, {kSeverityError, sqlstate::kProtocolViolation, "unsupported message type"});
+            out, {kSeverityError, hyleon::common::kProtocolViolation, "unsupported message type"});
         sink.Send(out);
         return false;
     }
   } catch (const ProtocolError& protocol_error) {
-    AppendErrorResponse(out, {kSeverityError, sqlstate::kProtocolViolation, protocol_error.what()});
+    AppendErrorResponse(out, {kSeverityError, hyleon::common::kProtocolViolation, protocol_error.what()});
     if (type == 'Q') {
       AppendReadyForQuery(out, session.StatusByte());
     } else {
@@ -396,7 +395,7 @@ bool HandleFrontendMessage(char type, const std::string& payload, Session& sessi
     sink.Send(out);
     return false;
   } catch (const std::bad_alloc& error) {
-    AppendErrorResponse(out, {kSeverityFatal, sqlstate::kOutOfMemory, error.what()});
+    AppendErrorResponse(out, {kSeverityFatal, hyleon::common::kOutOfMemory, error.what()});
     sink.Send(out);
     return false;
   } catch (...) {
@@ -423,7 +422,7 @@ void ServeMessages(int client_fd, Session& session, SocketSink& sink, size_t max
     if (length < 4 || static_cast<size_t>(length) - 4 > max_message_size) {
       LogServerDiagnostic("invalid message length ", length);
       out.Clear();
-      AppendErrorResponse(out, {kSeverityFatal, sqlstate::kProtocolViolation,
+      AppendErrorResponse(out, {kSeverityFatal, hyleon::common::kProtocolViolation,
                                 "invalid message length " + std::to_string(length)});
       SendAfterInboundFailure(sink, out);
       ::shutdown(client_fd, SHUT_RD);
@@ -455,7 +454,7 @@ void ServeMessages(int client_fd, Session& session, SocketSink& sink, size_t max
       case PayloadOutcome::TooLarge:
         out.Clear();
         AppendErrorResponse(
-            out, {kSeverityFatal, sqlstate::kOutOfMemory, "the message could not be buffered"});
+            out, {kSeverityFatal, hyleon::common::kOutOfMemory, "the message could not be buffered"});
         sink.Send(out);
         ::shutdown(client_fd, SHUT_RD);
         return;

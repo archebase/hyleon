@@ -16,7 +16,6 @@
 #include "hyleon/common/detail/internal_catalog.hpp"
 #include "hyleon/common/failure/errors.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

@@ -24,7 +24,6 @@ class LanceTableEntry;
 struct LanceNamespaceTableConfig;
 }
 namespace hyleon::storage {
-using namespace ::duckdb;
 
 using ::hyleon::storage::LanceNamespaceTableConfig;
 using ::hyleon::storage::LanceTableEntry;

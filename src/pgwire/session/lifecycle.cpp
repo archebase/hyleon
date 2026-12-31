@@ -82,7 +82,6 @@
 #include "hyleon/pgwire/values.hpp"
 
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -231,14 +230,14 @@ bool Session::SkipRedundantTransactionControl(const StatementText& text) {
     return false;
   }
   if (state_ != TransactionState::Idle && control == CommandTagKind::Begin) {
-    AppendNoticeResponse(out_, {kSeverityWarning, sqlstate::kActiveSqlTransaction,
+    AppendNoticeResponse(out_, {kSeverityWarning, hyleon::common::kActiveSqlTransaction,
                                 "there is already a transaction in progress"});
     AppendCommandComplete(out_, CommandTagOf(CommandTagKind::Begin, 0));
     return true;
   }
   if (state_ == TransactionState::Idle &&
       (control == CommandTagKind::Commit || control == CommandTagKind::Rollback)) {
-    AppendNoticeResponse(out_, {kSeverityWarning, sqlstate::kNoActiveSqlTransaction,
+    AppendNoticeResponse(out_, {kSeverityWarning, hyleon::common::kNoActiveSqlTransaction,
                                 "there is no transaction in progress"});
     AppendCommandComplete(out_, CommandTagOf(*control, 0));
     return true;
@@ -309,7 +308,7 @@ bool Session::RejectIfFailedTransaction(const StatementText& text, MessageSink& 
       text.IsRollbackToSavepoint()) {
     return true;
   }
-  ReportError(sqlstate::kInFailedSqlTransaction, kAbortedTransactionMessage, sink);
+  ReportError(hyleon::common::kInFailedSqlTransaction, kAbortedTransactionMessage, sink);
   return false;
 }
 
@@ -327,7 +326,7 @@ bool Session::RefuseWriteInReadOnlyTransaction(duckdb::StatementType type, bool 
   if (!ReadOnlyTransaction() || (!writes && !IsWriteStatement(type))) {
     return false;
   }
-  ReportError(sqlstate::kReadOnlySqlTransaction,
+  ReportError(hyleon::common::kReadOnlySqlTransaction,
               "cannot execute " + WriteStatementVerb(type, sql) + " in a read-only transaction",
               sink);
   return true;
@@ -419,7 +418,7 @@ void Session::DropTempTablesAtCommit() {
     auto result = connection_.Query(sql);
     if (Failed(result.get())) {
       const FailureReport report = DescribeFailure(result.get());
-      AppendNoticeResponse(out_, {kSeverityNotice, sqlstate::kWarning, report.message});
+      AppendNoticeResponse(out_, {kSeverityNotice, hyleon::common::kWarning, report.message});
     }
   }
 }

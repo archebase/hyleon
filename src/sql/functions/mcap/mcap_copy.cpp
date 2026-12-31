@@ -34,15 +34,9 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::types {}
 using namespace hyleon::types;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 using namespace ::hyleon::pgwire;
 

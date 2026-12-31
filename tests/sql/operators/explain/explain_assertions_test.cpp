@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <string>
 #include <vector>
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 using namespace ::hyleon::testing;
 

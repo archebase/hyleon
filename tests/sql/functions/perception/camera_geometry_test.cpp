@@ -10,9 +10,7 @@
 #include "catch.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 #include "hyleon/testing/image_fixture.hpp"
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::types {}
 using namespace hyleon::types;
 using namespace ::hyleon::testing;
 

@@ -29,11 +29,8 @@ extern "C" {
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::sql {

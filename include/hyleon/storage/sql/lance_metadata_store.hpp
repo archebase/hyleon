@@ -9,7 +9,6 @@
 #include "duckdb.hpp"
 #include "hyleon/extension/session_option.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
-namespace hyleon::extension {}
 using namespace hyleon::extension;
 using namespace ::hyleon::metadata;
 

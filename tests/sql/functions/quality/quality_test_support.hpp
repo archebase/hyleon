@@ -9,7 +9,6 @@
 #include <limits>
 #include <utility>
 #include <vector>
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::testing {

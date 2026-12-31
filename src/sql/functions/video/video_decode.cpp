@@ -16,7 +16,6 @@ extern "C" {
 #include <algorithm>
 #include <cstring>
 #include <unordered_map>
-namespace hyleon::media {}
 using namespace hyleon::media;
 
 namespace hyleon::sql {

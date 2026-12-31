@@ -26,7 +26,7 @@ namespace hyleon::pgwire {
 namespace {
 
 std::string CopyErrorSqlState(const CopyError& error) {
-  return error.sqlstate.empty() ? std::string(sqlstate::kIoError) : error.sqlstate;
+  return error.sqlstate.empty() ? std::string(hyleon::common::kIoError) : error.sqlstate;
 }
 
 std::unique_ptr<CopyInWriter> StartCopyInWriter(duckdb::Connection& connection,
@@ -41,7 +41,7 @@ std::unique_ptr<CopyInWriter> StartCopyInWriter(duckdb::Connection& connection,
   }
   auto writer = std::make_unique<CopyInWriter>(statement, columns, std::move(files));
   if (!writer->Valid()) {
-    failure = {.message = writer->CreationError(), .sqlstate = std::string(sqlstate::kIoError)};
+    failure = {.message = writer->CreationError(), .sqlstate = std::string(hyleon::common::kIoError)};
     return nullptr;
   }
   if (!writer->SupportsFormat(error)) {
@@ -88,7 +88,7 @@ Session::CopyOutcome Session::StartCopyIn(const CopyRequest& parsed, bool extend
   }
   if (statement.direction == CopyDirection::FromFile &&
       !CopyFileAccessAllowed(*connection_.context)) {
-    ReportError(sqlstate::kInsufficientPrivilege,
+    ReportError(hyleon::common::kInsufficientPrivilege,
                 "permission denied: COPY FROM a server file requires a superuser", sink);
     return CopyOutcome::Failed;
   }
@@ -126,7 +126,7 @@ Session::CopyOutcome Session::CopyInFromFile(const CopyRequest& statement,
                                              MessageSink& sink) {
   std::ifstream file(statement.path, std::ios::binary);
   if (!file) {
-    ReportError(sqlstate::kUndefinedFile,
+    ReportError(hyleon::common::kUndefinedFile,
                 "could not open file \"" + statement.path + "\" for reading", sink);
     return CopyOutcome::Failed;
   }
@@ -148,7 +148,7 @@ Session::CopyOutcome Session::CopyInFromFile(const CopyRequest& statement,
       return CopyOutcome::Failed;
     }
     if (file.bad() || (file.fail() && !file.eof())) {
-      ReportError(sqlstate::kIoError,
+      ReportError(hyleon::common::kIoError,
                   "could not read the COPY data from \"" + statement.path + "\"", sink);
       return CopyOutcome::Failed;
     }
@@ -275,7 +275,7 @@ void Session::FailCopyIn(std::string_view message, MessageSink& sink) {
   NoteStatement(duckdb::StatementType::COPY_STATEMENT, StatementText(copy->statement.source),
                 false);
   if (!copy->error_reported) {
-    ReportError(sqlstate::kQueryCanceled, "COPY from stdin failed: " + std::string(message), sink);
+    ReportError(hyleon::common::kQueryCanceled, "COPY from stdin failed: " + std::string(message), sink);
   }
   EndCopy(sink, copy->extended, false);
 }

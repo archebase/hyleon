@@ -431,4 +431,3 @@ void lance_free_batch(void* batch);
 int32_t lance_batch_to_arrow(void* batch, ArrowArray* out_array, ArrowSchema* out_schema);
 }
 
-namespace hyleon::storage {}

@@ -30,11 +30,8 @@
 #include "hyleon/metadata/metadata_write_policy.hpp"
 #include "hyleon/pgwire/server_diagnostics.hpp"
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-using namespace hyleon::storage;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;

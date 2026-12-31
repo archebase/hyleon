@@ -48,23 +48,9 @@
 #include <utility>
 #include <vector>
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::auth {}
 using namespace hyleon::auth;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
@@ -259,7 +245,6 @@ TableFunction HyleonInternalPurgeSchemaTableFunction() {
 
 }  // namespace hyleon::storage
 
-using namespace hyleon::storage;
 
 namespace hyleon::storage {
 

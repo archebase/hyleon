@@ -8,10 +8,6 @@
 #include <cstdint>
 #include <ostream>
 using namespace ::duckdb;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 

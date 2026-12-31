@@ -1,7 +1,6 @@
 #include "catch.hpp"
 
 #include "hyleon/sql/parser/parser_extension_plan.hpp"
-namespace hyleon::extension {}
 using namespace hyleon::sql;
 
 namespace {

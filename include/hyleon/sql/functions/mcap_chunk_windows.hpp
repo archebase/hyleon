@@ -11,7 +11,6 @@
 #include "hyleon/sql/functions/mcap_container.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_storage.hpp"
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 
 namespace hyleon::sql {

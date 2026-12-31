@@ -2,9 +2,7 @@
 
 #include "hyleon/media/resize_options.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::sql {

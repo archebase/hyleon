@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "hyleon/media/camera_geometry.hpp"
-namespace hyleon::media {}
 using namespace hyleon::media;
 
 namespace hyleon::sql {

@@ -6,7 +6,6 @@
 #include "hyleon/sql/functions/mcap_payload_reader.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 #include "mcap_test_support.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 using namespace ::hyleon::testing;
 

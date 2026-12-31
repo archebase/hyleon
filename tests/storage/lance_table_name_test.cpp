@@ -6,7 +6,6 @@
 #include "hyleon/testing/test_helpers.hpp"
 
 #include <string>
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 

@@ -29,11 +29,8 @@
 #include "hyleon/pgwire/security_observability.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 #include "../detail/role_statements_internal.hpp"

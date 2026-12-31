@@ -4,7 +4,6 @@
 
 #include "duckdb.hpp"
 #include "hyleon/extension/session_option.hpp"
-namespace hyleon::extension {}
 using namespace hyleon::extension;
 
 namespace hyleon::sql {

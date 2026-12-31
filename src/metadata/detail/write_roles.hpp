@@ -10,7 +10,7 @@ void MetadataWrites<Backend>::RequirePrivilegeObjectType(std::string_view object
     return;
   }
   throw MetadataError("metadata: unknown privilege object type '" + std::string(object_type) + "'",
-                      ::hyleon::common::sqlstate::kInvalidParameterValue);
+                      ::hyleon::common::kInvalidParameterValue);
 }
 
 template <class Backend>

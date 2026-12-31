@@ -13,7 +13,6 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/typedefs.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::media {

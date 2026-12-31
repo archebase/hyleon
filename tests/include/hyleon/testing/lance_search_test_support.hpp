@@ -10,10 +10,6 @@
 #include <vector>
 
 #include "catch.hpp"
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 
 namespace hyleon::testing {

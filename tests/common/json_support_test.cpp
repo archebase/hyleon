@@ -5,7 +5,6 @@
 
 #include "hyleon/common/json/json_support.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 TEST_CASE("JsonQuotedArray renders strings as one escaped JSON array", "[json_support]") {
   REQUIRE((JsonQuotedArray(std::vector<std::string>{}) == "[]"));

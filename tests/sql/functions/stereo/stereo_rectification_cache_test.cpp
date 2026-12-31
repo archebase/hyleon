@@ -13,9 +13,6 @@
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::types {}
 using namespace hyleon::types;
 using namespace ::hyleon::testing;
 

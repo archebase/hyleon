@@ -8,8 +8,6 @@
 
 #include <cstdint>
 #include <string>
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 

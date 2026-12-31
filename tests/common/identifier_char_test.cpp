@@ -3,7 +3,6 @@
 #include "catch.hpp"
 #include "hyleon/common/text/identifier_char.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace {
 

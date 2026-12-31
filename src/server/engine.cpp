@@ -33,12 +33,7 @@
 #include "hyleon/pgwire/server_diagnostics.hpp"
 #include "hyleon/server/config.hpp"
 #include "hyleon/server/startup.hpp"
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-using namespace hyleon::storage;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;

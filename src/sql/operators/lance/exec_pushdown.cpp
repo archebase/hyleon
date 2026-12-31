@@ -85,15 +85,8 @@
 #include "detail/scan_internal.hpp"
 
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-using namespace hyleon::storage;
 
 namespace hyleon::testing {
 void LanceScanNonStandardExecAbandon(std::string& abandon_reason);

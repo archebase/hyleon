@@ -48,22 +48,8 @@
 using namespace hyleon::storage;
 using namespace ::duckdb;
 using namespace hyleon::sql;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::auth {}
 using namespace hyleon::auth;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-using namespace hyleon::storage;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 #include "hyleon/storage/lance_metadata.hpp"

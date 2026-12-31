@@ -27,15 +27,8 @@
 #include "registration/stereo_loader.hpp"
 #include "registration/video_loader.hpp"
 using namespace ::duckdb;
-namespace hyleon::auth {}
 using namespace hyleon::auth;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace duckdb {

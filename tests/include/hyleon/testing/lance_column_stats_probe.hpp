@@ -4,8 +4,6 @@
 #include <mutex>
 
 #include "hyleon/storage/index/column_stats.hpp"
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 
 namespace hyleon::testing {

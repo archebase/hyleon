@@ -4,7 +4,6 @@
 #include "duckdb/common/string_util.hpp"
 #include "hyleon/storage/sql/dataset_name.hpp"
 #include "hyleon/common/text/string_util.hpp"
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 

@@ -6,7 +6,6 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/profiler_extension.hpp"
 using namespace ::duckdb;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::extension {

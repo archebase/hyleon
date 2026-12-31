@@ -24,9 +24,7 @@
 #include "hyleon/types/hyleon_types.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 using namespace ::duckdb;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::sql {

@@ -12,7 +12,6 @@
 #include "duckdb/common/exception.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace {
 

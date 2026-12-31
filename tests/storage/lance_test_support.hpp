@@ -12,10 +12,6 @@
 #include "hyleon/testing/plan_assertions.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 
 namespace hyleon::testing {

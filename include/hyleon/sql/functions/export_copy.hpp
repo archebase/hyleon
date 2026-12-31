@@ -19,7 +19,6 @@ class Connection;
 class FileSystem;
 class QueryResult;
 }
-namespace hyleon::extension {}
 using namespace hyleon::extension;
 
 namespace hyleon::sql {

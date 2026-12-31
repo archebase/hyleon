@@ -12,9 +12,6 @@
 #include "hyleon/metadata/metadata_types.hpp"
 
 using namespace hyleon::storage;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 
 namespace {

@@ -13,7 +13,6 @@ class ClientContext;
 struct AlterInfo;
 struct CatalogTransaction;
 }
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 

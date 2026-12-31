@@ -5,10 +5,6 @@
 
 #include <string>
 #include <string_view>
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace ::hyleon::testing;
 
 namespace {

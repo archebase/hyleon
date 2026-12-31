@@ -33,12 +33,8 @@
 #include "hyleon/common/text/numeric_text.hpp"
 #include "hyleon/common/text/string_util.hpp"
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
-using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {

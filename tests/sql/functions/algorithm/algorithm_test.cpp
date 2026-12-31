@@ -17,7 +17,6 @@
 #include "duckdb/hyleon_extension.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/testing/test_helpers.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 using namespace ::hyleon::common;
 using namespace ::hyleon::testing;
@@ -775,7 +774,6 @@ TEST_CASE("execute_job writes every column of a nine column answer", "[execute_j
 }
 
 TEST_CASE("the encoder and the decoder prescribe the same four frame bounds", "[execute_job]") {
-  using namespace hyleon::sql;
 
   AlgorithmMessage wide_params;
   wide_params.params = std::string(kAlgorithmMaxParamsBytes + 1, 'p');

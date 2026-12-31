@@ -108,7 +108,7 @@ inline bool RejectCopy(CopyError& error, std::string_view state, std::string mes
 }
 
 inline bool RejectCopyReadBack(CopyError& error) {
-  return RejectCopy(error, sqlstate::kIoError, std::string(kCopyReadBackFailedMessage));
+  return RejectCopy(error, hyleon::common::kIoError, std::string(kCopyReadBackFailedMessage));
 }
 
 struct ParsedOption {

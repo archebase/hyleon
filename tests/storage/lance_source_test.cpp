@@ -5,8 +5,6 @@
 #include <utility>
 
 #include "hyleon/common/failure/exception_classify.hpp"
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace ::hyleon::common;
 
 namespace {

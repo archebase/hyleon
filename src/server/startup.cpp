@@ -16,7 +16,6 @@
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/scram.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;

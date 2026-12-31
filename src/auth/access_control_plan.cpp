@@ -50,11 +50,7 @@
 
 using namespace hyleon::storage;
 using namespace ::duckdb;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::sql {}
 using namespace hyleon::sql;
-using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 #include "detail/access_control_detail.hpp"

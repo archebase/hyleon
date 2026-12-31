@@ -10,9 +10,7 @@
 #include "hyleon/media/camera_geometry.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 using namespace ::duckdb;
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::types {}
 using namespace hyleon::types;
 
 namespace hyleon::sql {

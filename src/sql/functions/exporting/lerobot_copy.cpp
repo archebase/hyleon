@@ -25,9 +25,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/query_result.hpp"
 using namespace ::duckdb;
-namespace hyleon::extension {}
 using namespace hyleon::extension;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 

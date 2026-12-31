@@ -11,17 +11,14 @@ namespace hyleon::metadata {
 class MetadataStore;
 }
 using ::hyleon::metadata::MetadataStore;
-namespace hyleon::metadata {}
 using ::hyleon::metadata::MetadataStore;
 namespace duckdb {
 class LogicalInsert;
 class PhysicalPlanGenerator;
 }
 
-namespace hyleon::metadata {}
 
 namespace hyleon::storage {
-using namespace ::duckdb;
 
 PhysicalOperator& PlanLanceInsertAppend(ClientContext& context, PhysicalPlanGenerator& planner,
                                         LogicalInsert& op, optional_ptr<PhysicalOperator> plan);

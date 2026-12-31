@@ -21,7 +21,7 @@ inline std::string_view TransactionFailureSqlstate(std::string_view candidate) {
   if (IsSqlstate(candidate)) {
     return candidate;
   }
-  return sqlstate::kInternalError;
+  return hyleon::common::kInternalError;
 }
 
 inline std::string TransactionStatementFailure(std::string_view statement,

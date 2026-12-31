@@ -16,9 +16,7 @@ extern "C" {
 #include "hyleon/common/bytes/little_endian.hpp"
 
 #include "duckdb/common/exception.hpp"
-namespace hyleon::media {}
 using namespace hyleon::media;
-namespace hyleon::types {}
 using namespace hyleon::types;
 using namespace ::hyleon::common;
 

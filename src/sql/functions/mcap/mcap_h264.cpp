@@ -12,7 +12,6 @@
 #include "hyleon/media/h264_sps.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
 using namespace ::duckdb;
-namespace hyleon::media {}
 using namespace hyleon::media;
 using namespace ::hyleon::common;
 

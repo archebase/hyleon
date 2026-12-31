@@ -4,7 +4,6 @@
 #include <string>
 
 #include "catch.hpp"
-namespace hyleon::media {}
 using namespace hyleon::media;
 
 namespace hyleon::sql {

@@ -18,7 +18,6 @@
 #include "hyleon/common/text/identifier_char.hpp"
 #include "hyleon/common/text/numeric_text.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -102,14 +101,14 @@ public:
   bool ReadName(std::string& out, CopyError& error) {
     SkipTrivia();
     if (pos_ >= sql_.size()) {
-      return RejectCopy(error, sqlstate::kSyntaxError, "unexpected end of the COPY statement");
+      return RejectCopy(error, hyleon::common::kSyntaxError, "unexpected end of the COPY statement");
     }
     if (sql_[pos_] == '"') {
       const size_t start = pos_;
       pos_++;
       for (;;) {
         if (pos_ >= sql_.size()) {
-          return RejectCopy(error, sqlstate::kSyntaxError,
+          return RejectCopy(error, hyleon::common::kSyntaxError,
                             "unterminated quoted identifier in the COPY statement");
         }
         if (sql_[pos_] == '"') {
@@ -126,7 +125,7 @@ public:
       return true;
     }
     if (!IsIdentifierStart(sql_[pos_])) {
-      return RejectCopy(error, sqlstate::kSyntaxError, "expected a name in the COPY statement");
+      return RejectCopy(error, hyleon::common::kSyntaxError, "expected a name in the COPY statement");
     }
     const size_t start = pos_;
     while (pos_ < sql_.size() && IsIdentifierChar(sql_[pos_])) {
@@ -158,11 +157,11 @@ public:
   bool ReadParenthesizedQuery(std::string& out, CopyError& error) {
     SkipTrivia();
     if (pos_ >= sql_.size() || sql_[pos_] != '(') {
-      return RejectCopy(error, sqlstate::kSyntaxError, "expected a query in parentheses");
+      return RejectCopy(error, hyleon::common::kSyntaxError, "expected a query in parentheses");
     }
     const size_t close = FindMatchingParen(sql_, pos_);
     if (close == std::string_view::npos) {
-      return RejectCopy(error, sqlstate::kSyntaxError, "unterminated query in the COPY statement");
+      return RejectCopy(error, hyleon::common::kSyntaxError, "unterminated query in the COPY statement");
     }
     out.assign(sql_.substr(pos_, close + 1 - pos_));
     pos_ = close + 1;
@@ -176,14 +175,14 @@ public:
       pos_++;
     }
     if (pos_ >= sql_.size() || sql_[pos_] != '\'') {
-      return RejectCopy(error, sqlstate::kSyntaxError,
+      return RejectCopy(error, hyleon::common::kSyntaxError,
                         "expected a string literal in the COPY options");
     }
     pos_++;
     out.clear();
     for (;;) {
       if (pos_ >= sql_.size()) {
-        return RejectCopy(error, sqlstate::kSyntaxError,
+        return RejectCopy(error, hyleon::common::kSyntaxError,
                           "unterminated string literal in the COPY options");
       }
       const char c = sql_[pos_];
@@ -200,7 +199,7 @@ public:
         const char escaped = sql_[pos_ + 1];
         pos_ += 2;
         if (!DecodeBackslashEscape(sql_, pos_, escaped, BackslashEscapeSyntax::SqlString, out)) {
-          return RejectCopy(error, sqlstate::kSyntaxError,
+          return RejectCopy(error, hyleon::common::kSyntaxError,
                             "invalid escape sequence in the COPY options");
         }
         continue;
@@ -266,7 +265,7 @@ bool ReadParenthesizedOptions(Cursor& cursor, std::vector<ParsedOption>& options
     if (cursor.Accept(')')) {
       return true;
     }
-    return RejectCopy(error, sqlstate::kSyntaxError, "expected \",\" or \")\" in the COPY options");
+    return RejectCopy(error, hyleon::common::kSyntaxError, "expected \",\" or \")\" in the COPY options");
   }
 }
 
@@ -286,7 +285,7 @@ bool ReadLegacyOptions(Cursor& cursor, std::vector<ParsedOption>& options, CopyE
       } else {
         const std::string word = cursor.PeekWord();
         if (word.empty()) {
-          return RejectCopy(error, sqlstate::kSyntaxError,
+          return RejectCopy(error, hyleon::common::kSyntaxError,
                             "option \"" + option.name + "\" requires a value");
         }
         cursor.AcceptKeyword(word);
@@ -307,7 +306,7 @@ struct OptionState {
 
 bool ApplyFormatOption(const ParsedOption& option, CopyOptions& parsed, CopyError& error) {
   if (option.name == "format" && !option.has_value) {
-    return RejectCopy(error, sqlstate::kSyntaxError, "COPY format requires a value");
+    return RejectCopy(error, hyleon::common::kSyntaxError, "COPY format requires a value");
   }
   const std::string format = option.name == "format" ? option.value : option.name;
   if (EqualFold(format, "csv")) {
@@ -322,7 +321,7 @@ bool ApplyFormatOption(const ParsedOption& option, CopyOptions& parsed, CopyErro
     parsed.format = CopyOptions::Format::Binary;
     return true;
   }
-  return RejectCopy(error, sqlstate::kInvalidParameterValue,
+  return RejectCopy(error, hyleon::common::kInvalidParameterValue,
                     "COPY format \"" + format + "\" not recognized");
 }
 
@@ -333,7 +332,7 @@ bool ApplyHeaderOption(const ParsedOption& option, CopyOptions& parsed, CopyErro
   }
   const std::optional<bool> header = ParseBoolTextOption(option.value);
   if (!header.has_value()) {
-    return RejectCopy(error, sqlstate::kInvalidParameterValue,
+    return RejectCopy(error, hyleon::common::kInvalidParameterValue,
                       "COPY header requires a Boolean value");
   }
   parsed.header = *header;
@@ -343,10 +342,10 @@ bool ApplyHeaderOption(const ParsedOption& option, CopyOptions& parsed, CopyErro
 bool ApplyDelimiterOption(const ParsedOption& option, CopyOptions& parsed, OptionState& state,
                           CopyError& error) {
   if (!option.has_value) {
-    return RejectCopy(error, sqlstate::kSyntaxError, "COPY delimiter requires a value");
+    return RejectCopy(error, hyleon::common::kSyntaxError, "COPY delimiter requires a value");
   }
   if (option.value.size() != 1) {
-    return RejectCopy(error, sqlstate::kFeatureNotSupported,
+    return RejectCopy(error, hyleon::common::kFeatureNotSupported,
                       "COPY delimiter must be a single one-byte character");
   }
   parsed.delimiter = option.value[0];
@@ -357,10 +356,10 @@ bool ApplyDelimiterOption(const ParsedOption& option, CopyOptions& parsed, Optio
 bool ApplyQuoteOrEscapeOption(const ParsedOption& option, CopyOptions& parsed, OptionState& state,
                               CopyError& error) {
   if (!option.has_value) {
-    return RejectCopy(error, sqlstate::kSyntaxError, "COPY " + option.name + " requires a value");
+    return RejectCopy(error, hyleon::common::kSyntaxError, "COPY " + option.name + " requires a value");
   }
   if (option.value.size() != 1) {
-    return RejectCopy(error, sqlstate::kFeatureNotSupported,
+    return RejectCopy(error, hyleon::common::kFeatureNotSupported,
                       "COPY " + option.name + " must be a single one-byte character");
   }
   if (option.name == "quote") {
@@ -376,7 +375,7 @@ bool ApplyQuoteOrEscapeOption(const ParsedOption& option, CopyOptions& parsed, O
 bool ApplyNullOption(const ParsedOption& option, CopyOptions& parsed, OptionState& state,
                      CopyError& error) {
   if (!option.has_value) {
-    return RejectCopy(error, sqlstate::kSyntaxError, "COPY null requires a value");
+    return RejectCopy(error, hyleon::common::kSyntaxError, "COPY null requires a value");
   }
   parsed.null_string = option.value;
   state.saw_null = true;
@@ -385,10 +384,10 @@ bool ApplyNullOption(const ParsedOption& option, CopyOptions& parsed, OptionStat
 
 bool ApplyEncodingOption(const ParsedOption& option, CopyError& error) {
   if (!option.has_value) {
-    return RejectCopy(error, sqlstate::kSyntaxError, "COPY encoding requires a value");
+    return RejectCopy(error, hyleon::common::kSyntaxError, "COPY encoding requires a value");
   }
   if (!EqualFold(option.value, "utf8") && !EqualFold(option.value, "utf-8")) {
-    return RejectCopy(error, sqlstate::kFeatureNotSupported,
+    return RejectCopy(error, hyleon::common::kFeatureNotSupported,
                       "COPY FROM STDIN with ENCODING " + option.value +
                           " is not supported by this server, only UTF8");
   }
@@ -398,15 +397,15 @@ bool ApplyEncodingOption(const ParsedOption& option, CopyError& error) {
 bool RejectUnsupportedOption(const ParsedOption& option, CopyError& error) {
   const std::string& name = option.name;
   if (name == "force_null" || name == "force_not_null") {
-    return RejectCopy(error, sqlstate::kFeatureNotSupported,
+    return RejectCopy(error, hyleon::common::kFeatureNotSupported,
                       "COPY FROM STDIN with FORCE_NULL or FORCE_NOT_NULL is not supported by this "
                       "server");
   }
   if (name == "freeze" || name == "oids") {
-    return RejectCopy(error, sqlstate::kFeatureNotSupported,
+    return RejectCopy(error, hyleon::common::kFeatureNotSupported,
                       "COPY FROM STDIN with " + name + " is not supported by this server");
   }
-  return RejectCopy(error, sqlstate::kSyntaxError, "option \"" + name + "\" not recognized");
+  return RejectCopy(error, hyleon::common::kSyntaxError, "option \"" + name + "\" not recognized");
 }
 
 bool ApplyOption(const ParsedOption& option, CopyOptions& parsed, OptionState& state,
@@ -436,15 +435,15 @@ bool ApplyOption(const ParsedOption& option, CopyOptions& parsed, OptionState& s
 bool ValidateBinaryOptions(const std::vector<ParsedOption>& options, CopyError& error) {
   for (const ParsedOption& option : options) {
     if (option.name == "delimiter" || option.name == "null") {
-      return RejectCopy(error, sqlstate::kSyntaxError,
+      return RejectCopy(error, hyleon::common::kSyntaxError,
                         "cannot specify " + UnfoldAscii(option.name) + " in BINARY mode");
     }
     if (option.name == "header") {
-      return RejectCopy(error, sqlstate::kFeatureNotSupported,
+      return RejectCopy(error, hyleon::common::kFeatureNotSupported,
                         "cannot specify HEADER in BINARY mode");
     }
     if (option.name == "quote" || option.name == "escape") {
-      return RejectCopy(error, sqlstate::kFeatureNotSupported,
+      return RejectCopy(error, hyleon::common::kFeatureNotSupported,
                         "COPY " + option.name + " available only in CSV mode");
     }
   }
@@ -454,18 +453,18 @@ bool ValidateBinaryOptions(const std::vector<ParsedOption>& options, CopyError& 
 bool ValidateTextOptions(CopyOptions& parsed, const OptionState& state, CopyError& error) {
   const bool csv = parsed.format == CopyOptions::Format::Csv;
   if (!csv && parsed.has_escape) {
-    return RejectCopy(error, sqlstate::kFeatureNotSupported,
+    return RejectCopy(error, hyleon::common::kFeatureNotSupported,
                       "COPY escape available only in CSV mode");
   }
   if (!csv && state.saw_quote) {
-    return RejectCopy(error, sqlstate::kFeatureNotSupported,
+    return RejectCopy(error, hyleon::common::kFeatureNotSupported,
                       "COPY quote available only in CSV mode");
   }
   if (!state.saw_delimiter) {
     parsed.delimiter = csv ? ',' : '\t';
   }
   if (parsed.delimiter == '\n' || parsed.delimiter == '\r') {
-    return RejectCopy(error, sqlstate::kInvalidParameterValue,
+    return RejectCopy(error, hyleon::common::kInvalidParameterValue,
                       "COPY delimiter cannot be newline or carriage return");
   }
   if (!state.saw_null) {
@@ -480,29 +479,29 @@ bool ValidateTextOptions(CopyOptions& parsed, const OptionState& state, CopyErro
       parsed.has_escape = true;
     }
     if (parsed.delimiter == parsed.quote) {
-      return RejectCopy(error, sqlstate::kInvalidParameterValue,
+      return RejectCopy(error, hyleon::common::kInvalidParameterValue,
                         "COPY delimiter and quote must be different");
     }
     if (parsed.quote == '\n' || parsed.quote == '\r') {
-      return RejectCopy(error, sqlstate::kInvalidParameterValue,
+      return RejectCopy(error, hyleon::common::kInvalidParameterValue,
                         "COPY quote must not be a newline or carriage return");
     }
     if (parsed.escape == '\n' || parsed.escape == '\r') {
-      return RejectCopy(error, sqlstate::kInvalidParameterValue,
+      return RejectCopy(error, hyleon::common::kInvalidParameterValue,
                         "COPY escape must not be a newline or carriage return");
     }
   }
   if (parsed.null_string.find(parsed.delimiter) != std::string::npos) {
-    return RejectCopy(error, sqlstate::kInvalidParameterValue,
+    return RejectCopy(error, hyleon::common::kInvalidParameterValue,
                       "COPY delimiter must not appear in the NULL specification");
   }
   if (csv && parsed.null_string.find(parsed.quote) != std::string::npos) {
-    return RejectCopy(error, sqlstate::kInvalidParameterValue,
+    return RejectCopy(error, hyleon::common::kInvalidParameterValue,
                       "CSV quote character must not appear in the NULL specification");
   }
   if (parsed.null_string.find('\r') != std::string::npos ||
       parsed.null_string.find('\n') != std::string::npos) {
-    return RejectCopy(error, sqlstate::kInvalidParameterValue,
+    return RejectCopy(error, hyleon::common::kInvalidParameterValue,
                       "COPY NULL string must not contain newline or carriage return");
   }
   return true;
@@ -570,7 +569,7 @@ bool ReadCopyColumns(Cursor& cursor, CopyRequest& parsed, CopyError& error) {
     if (cursor.Accept(')')) {
       return true;
     }
-    return RejectCopy(error, sqlstate::kSyntaxError,
+    return RejectCopy(error, hyleon::common::kSyntaxError,
                       "expected \",\" or \")\" in the COPY column list");
   }
 }
@@ -583,7 +582,7 @@ CopyParseOutcome ReadCopyDirection(Cursor& cursor, CopyRequest& parsed, CopyErro
     if (cursor.AcceptKeyword("STDIN")) {
       parsed.direction = CopyDirection::FromStdin;
     } else if (parsed.source_is_query) {
-      RejectCopy(error, sqlstate::kSyntaxError, "COPY FROM not supported with query");
+      RejectCopy(error, hyleon::common::kSyntaxError, "COPY FROM not supported with query");
       return CopyParseOutcome::Rejected;
     } else {
       parsed.direction = CopyDirection::FromFile;
@@ -599,7 +598,7 @@ CopyParseOutcome ReadCopyPath(Cursor& cursor, CopyRequest& parsed, CopyError& er
     return CopyParseOutcome::Accepted;
   }
   if (cursor.AcceptKeyword("PROGRAM")) {
-    RejectCopy(error, sqlstate::kFeatureNotSupported,
+    RejectCopy(error, hyleon::common::kFeatureNotSupported,
                "COPY " + std::string(parsed.direction == CopyDirection::ToFile ? "TO" : "FROM") +
                    " PROGRAM is not supported by this server");
     return CopyParseOutcome::Rejected;
@@ -675,7 +674,7 @@ CopyParseOutcome ApplyCopySyntax(CopySyntax& syntax, CopyError& error) {
   for (const ParsedOption& option : syntax.options) {
     const std::string group = OptionGroup(option.name);
     if (std::find(seen_groups.begin(), seen_groups.end(), group) != seen_groups.end()) {
-      RejectCopy(error, sqlstate::kSyntaxError, "conflicting or redundant options");
+      RejectCopy(error, hyleon::common::kSyntaxError, "conflicting or redundant options");
       return CopyParseOutcome::Rejected;
     }
     seen_groups.push_back(group);

@@ -110,7 +110,7 @@ bool Session::ExecuteStatementSql(std::string_view sql, MessageSink& sink) {
       (copy_syntax.statement.direction == CopyDirection::ToFile ||
        copy_syntax.statement.direction == CopyDirection::FromFile) &&
       !CopyFileAccessAllowed(*connection_.context)) {
-    ReportError(sqlstate::kInsufficientPrivilege,
+    ReportError(hyleon::common::kInsufficientPrivilege,
                 "permission denied: COPY to or from a server file requires a superuser", sink);
     return false;
   }

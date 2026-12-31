@@ -11,7 +11,6 @@
 #include <string_view>
 #include <vector>
 using namespace ::duckdb;
-namespace hyleon::media {}
 using namespace hyleon::media;
 using namespace ::hyleon::common;
 

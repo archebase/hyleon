@@ -28,7 +28,6 @@ extern "C" {
 #include <new>
 #include <span>
 #include <stdexcept>
-namespace hyleon::types {}
 using namespace hyleon::types;
 using namespace ::hyleon::common;
 

@@ -9,11 +9,9 @@
 #include "duckdb.hpp"
 #include "hyleon/sql/operators/expr_ir.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
-namespace hyleon::sql {}
-using namespace hyleon::sql;
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace ::hyleon::common;
+
+using namespace hyleon::sql;
 
 namespace {
 

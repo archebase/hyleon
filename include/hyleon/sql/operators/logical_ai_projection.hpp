@@ -3,7 +3,6 @@
 #include "hyleon/sql/functions/ai_internal.hpp"
 
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::sql {

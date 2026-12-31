@@ -3,7 +3,6 @@
 #include "hyleon/sql/functions/ai_internal.hpp"
 
 #include "duckdb/execution/physical_operator.hpp"
-namespace hyleon::sql {}
 using namespace hyleon::sql;
 
 namespace hyleon::sql {

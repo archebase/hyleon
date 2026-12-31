@@ -36,7 +36,6 @@
 #include "hyleon/pgwire/server_diagnostics.hpp"
 #include "hyleon/pgwire/session.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 

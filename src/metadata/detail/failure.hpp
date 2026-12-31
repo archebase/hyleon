@@ -13,7 +13,6 @@
 #include <utility>
 
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 namespace hyleon::metadata::detail {}
 using namespace ::hyleon::metadata::detail;
 
@@ -94,7 +93,7 @@ inline void ValidateStatisticsRetention(int64_t retention, int64_t minimum) {
   throw MetadataError("metadata: statistics_retention must be between " + std::to_string(minimum) +
                           " and " + std::to_string(kMaximumStatisticsRetention) + ", not " +
                           std::to_string(retention),
-                      ::hyleon::common::sqlstate::kInvalidParameterValue);
+                      ::hyleon::common::kInvalidParameterValue);
 }
 
 inline void ValidatePartitionBounds(int64_t lower, int64_t upper) {
@@ -116,12 +115,12 @@ inline MetadataError UnexpectedConstraintViolation(std::string_view what) {
 
 inline MetadataError MetadataTransactionConflict() {
   return {"metadata: transaction conflict",
-          ::hyleon::common::sqlstate::kSerializationFailure};
+          ::hyleon::common::kSerializationFailure};
 }
 
 inline MetadataError MetadataTransactionDisappearedBeforePrepare() {
   return {"metadata: transaction disappeared before prepare",
-          ::hyleon::common::sqlstate::kSerializationFailure};
+          ::hyleon::common::kSerializationFailure};
 }
 
 }

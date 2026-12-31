@@ -13,8 +13,6 @@
 namespace duckdb {
 class TableCatalogEntry;
 }
-namespace hyleon::storage {}
-using namespace hyleon::storage;
 using namespace hyleon::storage;
 
 namespace hyleon::sql {

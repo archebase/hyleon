@@ -12,9 +12,6 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/object_cache_generation.hpp"
-namespace hyleon::storage {}
-using namespace hyleon::storage;
-namespace hyleon::storage {}
 using namespace hyleon::storage;
 
 namespace hyleon::sql {

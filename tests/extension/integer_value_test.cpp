@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-namespace hyleon::extension {}
 using namespace hyleon::extension;
 
 namespace {

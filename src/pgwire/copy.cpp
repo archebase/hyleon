@@ -27,7 +27,6 @@
 #include "hyleon/pgwire/temp_file.hpp"
 #include "hyleon/pgwire/types.hpp"
 using namespace ::hyleon::common;
-using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -43,7 +42,7 @@ bool CurrentTempDirectory(duckdb::Connection& connection, std::string& directory
       duckdb::BufferManager::GetBufferManager(*connection.context).GetTemporaryDirectory();
   ConfiguredTempDirectory(connection, directory);
   if (directory.empty() && !configured.empty()) {
-    return RejectCopy(error, sqlstate::kIoError,
+    return RejectCopy(error, hyleon::common::kIoError,
                       "the COPY temporary directory \"" + configured +
                           "\" is not an absolute path to a directory this server can write to");
   }
@@ -161,7 +160,7 @@ public:
     if (message.empty()) {
       detail::FailRead(message);
     }
-    RejectCopy(error, sqlstate::kBadCopyFileFormat, std::move(message));
+    RejectCopy(error, hyleon::common::kBadCopyFileFormat, std::move(message));
     return Status::Error;
   }
 
@@ -370,34 +369,34 @@ private:
 };
 
 bool RejectNoCopyDataFile(CopyError& error) {
-  return RejectCopy(error, sqlstate::kIoError, "there is no file for the COPY data");
+  return RejectCopy(error, hyleon::common::kIoError, "there is no file for the COPY data");
 }
 
 bool RejectWriteFailure(CopyError& error) {
-  return RejectCopy(error, sqlstate::kIoError, "could not write the COPY data");
+  return RejectCopy(error, hyleon::common::kIoError, "could not write the COPY data");
 }
 
 bool RejectRewriteFailure(CopyError& error) {
-  return RejectCopy(error, sqlstate::kIoError, "could not rewrite the COPY data");
+  return RejectCopy(error, hyleon::common::kIoError, "could not rewrite the COPY data");
 }
 
 bool RejectMissingColumn(const std::vector<CopyTargetColumn>& columns, CopyError& error) {
-  return RejectCopy(error, sqlstate::kBadCopyFileFormat,
+  return RejectCopy(error, hyleon::common::kBadCopyFileFormat,
                     "missing data for column \"" +
                         (columns.empty() ? std::string() : columns.back().name) + "\"");
 }
 
 bool RejectExtraColumn(CopyError& error) {
-  return RejectCopy(error, sqlstate::kBadCopyFileFormat, "extra data after last expected column");
+  return RejectCopy(error, hyleon::common::kBadCopyFileFormat, "extra data after last expected column");
 }
 
 bool RejectCopyNullMarker(CopyError& error) {
-  return RejectCopy(error, sqlstate::kBadCopyFileFormat,
+  return RejectCopy(error, hyleon::common::kBadCopyFileFormat,
                     "the COPY data contains the marker this server uses for NULL");
 }
 
 bool RejectByteaText(CopyError& error, std::string message) {
-  return RejectCopy(error, sqlstate::kInvalidTextRepresentation, std::move(message));
+  return RejectCopy(error, hyleon::common::kInvalidTextRepresentation, std::move(message));
 }
 
 bool InvalidByteaSyntax(CopyError& error) {
