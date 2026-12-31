@@ -168,13 +168,15 @@ int main(int argc, char** argv) {
   } catch (const std::exception& error) {
     try {
       hyleon::pgwire::LogServerDiagnostic(error.what());
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    } catch (...) {
+      (void)0;
     }
     return 1;
   } catch (...) {
     try {
       hyleon::pgwire::LogServerDiagnostic("the server failed with an unknown exception");
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    } catch (...) {
+      (void)0;
     }
     return 1;
   }

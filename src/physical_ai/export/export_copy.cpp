@@ -73,7 +73,8 @@ const ExportTypeEntry* FindExportType(LogicalTypeId id) {
 ExportRowBuffer::~ExportRowBuffer() {
   try {
     Finish();
-  } catch (...) {  // NOLINT(bugprone-empty-catch)
+  } catch (...) {
+    (void)0;
   }
 }
 
