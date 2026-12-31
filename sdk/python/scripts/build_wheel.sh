@@ -30,7 +30,7 @@ Example:
   cmake --build build/release --target hyleon
   scripts/build_wheel.sh ${BS}--lib build/release/src/c_api/libhyleon.so ${BS}
       --duckdb-lib build/release/vendor/duckdb/src/libduckdb.so ${BS}
-      --version 0.1.0rc1 ${BS}
+      --version 0.3.0 ${BS}
       --out dist
 USAGE
 }
