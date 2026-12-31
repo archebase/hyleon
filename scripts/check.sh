@@ -6,6 +6,65 @@ cd "$repo_root"
 
 # shellcheck source=scripts/lib.sh
 . "$repo_root/scripts/lib.sh"
+build_preset="$(hyleon_build_preset)"
+build_dir="$(hyleon_build_dir)"
+
+clang_tidy_build_dir=""
+
+prepare_clang_tidy_build_dir() {
+  if [[ -n "$clang_tidy_build_dir" ]]; then
+    printf '%s\n' "$clang_tidy_build_dir"
+    return 0
+  fi
+  local analysis_dir="$repo_root/build/verify/clang-tidy"
+  mkdir -p "$analysis_dir"
+  local -a helper_args=()
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    local tidy_version
+    tidy_version="$(clang-tidy --version 2>/dev/null |
+      sed -n 's/.*LLVM version \([0-9][0-9]*\).*/\1/p' | head -n 1)" || true
+    if [[ "$tidy_version" != "18" ]]; then
+      echo "clang-tidy: macOS checks use clang-tidy 18 (found LLVM ${tidy_version:-missing}); put $(brew --prefix llvm@18)/bin first on PATH." >&2
+      return 2
+    fi
+    local sdk=""
+    if command -v xcrun >/dev/null 2>&1; then
+      sdk="$(xcrun --show-sdk-path 2>/dev/null || true)"
+    fi
+    if [[ -n "$sdk" ]]; then
+      helper_args+=(--sysroot "$sdk")
+    fi
+    local -a cxx_includes=()
+    local gcc_prefix include_root target_include
+    for gcc_prefix in /opt/homebrew/opt/gcc@13 /usr/local/opt/gcc@13; do
+      include_root="$gcc_prefix/include/c++/13"
+      if [[ -d "$include_root" ]]; then
+        cxx_includes+=("$include_root")
+        for target_include in "$include_root"/*-apple-darwin*; do
+          if [[ -d "$target_include" ]]; then
+            cxx_includes+=("$target_include")
+            break
+          fi
+        done
+        break
+      fi
+    done
+    if ((${#cxx_includes[@]} == 0)); then
+      echo "clang-tidy: on macOS, install gcc@13 for the libstdc++ headers clang-tidy 18 uses; the Apple SDK's libc++ headers are newer than clang-tidy 18 can parse." >&2
+      return 2
+    fi
+    local include_dir
+    for include_dir in "${cxx_includes[@]}"; do
+      helper_args+=(--cxx-include "$include_dir")
+    done
+  fi
+  python3 "$repo_root/scripts/check_tidy.py" compile-commands \
+    "$build_dir/compile_commands.json" "$analysis_dir/compile_commands.json" \
+    --vendor-root "$repo_root/vendor" \
+    ${helper_args[@]+"${helper_args[@]}"}
+  clang_tidy_build_dir="$analysis_dir"
+  printf '%s\n' "$clang_tidy_build_dir"
+}
 
 group=""
 
@@ -156,20 +215,22 @@ configured=0
 
 configure_release() {
   local -a linker_flags=()
+  local -a launcher_flags=()
   if ((configured)); then
     return 0
   fi
   if [[ ! -x ./vendor/vcpkg/vcpkg ]]; then
     if [[ ! -f ./vendor/vcpkg/bootstrap-vcpkg.sh ]]; then
-      echo "clang-tidy: build/release needs the release configuration and the vendored vcpkg bootstrap is not checked out (./vendor/vcpkg/bootstrap-vcpkg.sh is missing), so the gate cannot enumerate its translation units; configure build/release in this checkout first." >&2
+      echo "clang-tidy: $build_dir needs the $build_preset configuration and the vendored vcpkg bootstrap is not checked out (./vendor/vcpkg/bootstrap-vcpkg.sh is missing), so the gate cannot enumerate its translation units; configure $build_dir in this checkout first." >&2
       return 1
     fi
     ensure_vcpkg_binary "$PWD" vendor/vcpkg || ./vendor/vcpkg/bootstrap-vcpkg.sh || return $?
   fi
+  if command -v sccache >/dev/null 2>&1; then
+    launcher_flags+=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)
+  fi
   read -r -a linker_flags <<<"${HYLEON_CMAKE_LINKER_FLAGS:-}"
-  cmake --preset release \
-    -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-    -DCMAKE_CXX_COMPILER_LAUNCHER=sccache "${linker_flags[@]}" || return $?
+  cmake --preset "$build_preset" "${launcher_flags[@]}" "${linker_flags[@]}" || return $?
   configured=1
 }
 
@@ -177,7 +238,7 @@ require_release_build() {
   local status=0
   configure_release || status=$?
   if ((status != 0)); then
-    echo "clang-tidy: configuring the release build exited ${status}, so the gate has no build/release to analyze; failing the gate." >&2
+    echo "clang-tidy: configuring the $build_preset build exited ${status}, so the gate has no $build_dir to analyze; failing the gate." >&2
     exit "$status"
   fi
 }
@@ -186,7 +247,7 @@ list_cxx_files() {
   local output status=0
   output="$(./scripts/changed_cxx_files.sh "$@")" || status=$?
   if ((status == 4)); then
-    echo "clang-tidy: the changed C++ files resolve to no translation unit, so the incremental gate has nothing to analyze and cannot report a verdict; it needs build/release/compile_commands.json whose include directories reach the changed headers." >&2
+    echo "clang-tidy: the changed C++ files resolve to no translation unit, so the incremental gate has nothing to analyze and cannot report a verdict; it needs $build_dir/compile_commands.json whose include directories reach the changed headers." >&2
     exit 2
   fi
   if ((status != 0)); then
@@ -201,9 +262,9 @@ inputs_status=0
 inputs_raw="$(./scripts/changed_cxx_files.sh tidy --list-inputs "${tidy_scope[@]}")" || inputs_status=$?
 if ((inputs_status == 3 || inputs_status == 4)) && ((configure_build)); then
   if ((${#tidy_scope[@]} > 0)); then
-    echo "clang-tidy full-tree analysis enumerates every managed C++ translation unit from build/release/compile_commands.json; configuring the release build before enumerating them." >&2
+    echo "clang-tidy full-tree analysis enumerates every managed C++ translation unit from $build_dir/compile_commands.json; configuring the build before enumerating them." >&2
   else
-    echo "The changed C++ files resolve through build/release/compile_commands.json; configuring the release build before enumerating them." >&2
+    echo "The changed C++ files resolve through $build_dir/compile_commands.json; configuring the build before enumerating them." >&2
   fi
   require_release_build
   inputs_status=0
@@ -211,7 +272,7 @@ if ((inputs_status == 3 || inputs_status == 4)) && ((configure_build)); then
 fi
 if ((inputs_status != 0)); then
   if ((inputs_status == 4)); then
-    echo "clang-tidy: the changed C++ files resolve to no translation unit, so the incremental gate has nothing to analyze and cannot report a verdict; it needs build/release/compile_commands.json whose include directories reach the changed headers." >&2
+    echo "clang-tidy: the changed C++ files resolve to no translation unit, so the incremental gate has nothing to analyze and cannot report a verdict; it needs $build_dir/compile_commands.json whose include directories reach the changed headers." >&2
     exit 2
   fi
   echo "changed_cxx_files.sh tidy --list-inputs exited ${inputs_status}; failing the gate." >&2
@@ -253,7 +314,7 @@ if ((${#files[@]} == 0)); then
     echo "clang-tidy: full-tree analysis selected no translation unit; failing the gate." >&2
     exit 1
   fi
-  echo "clang-tidy: no translation unit compiles the C++ files changed against ${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD}, so the gate has nothing to analyze and cannot report a verdict; it needs build/release/compile_commands.json with the include directories of the units that compile those headers." >&2
+  echo "clang-tidy: no translation unit compiles the C++ files changed against ${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD}, so the gate has nothing to analyze and cannot report a verdict; it needs $build_dir/compile_commands.json with the include directories of the units that compile those headers." >&2
   exit 2
 fi
 
@@ -276,12 +337,13 @@ if ((${#trim_paths[@]} > 0)); then
   python3 "$repo_root/scripts/check_tidy.py" memory trim "${trim_paths[@]}" || true
 fi
 
-if [[ -d build/release ]]; then
-  find build/release -name cmake_pch.hxx.gch -delete
+if [[ -d "$build_dir" ]]; then
+  find "$build_dir" -name cmake_pch.hxx.gch -delete
 fi
 
+clang_tidy_dir="$(prepare_clang_tidy_build_dir)" || exit $?
 status=0
-run-clang-tidy -p build/release -j "$jobs" -quiet \
+run-clang-tidy -p "$clang_tidy_dir" -j "$jobs" -quiet \
   -clang-tidy-binary clang-tidy -warnings-as-errors=* \
   -config-file="$repo_root/scripts/lint/clang-tidy" \
   -extra-arg=-Wno-unknown-warning-option "${header_filter[@]}" "${files[@]}" ||
@@ -581,7 +643,7 @@ run_full_tree_scan() {
   fi
   select_units 0 < <(cat "$scratch/units"; git ls-files -- src)
   if ((${#sources[@]} == 0)); then
-    echo "check.sh: the full-tree selection under src/ is empty; configure build/release" >&2
+    echo "check.sh: the full-tree selection under src/ is empty; configure $build_dir" >&2
     exit 2
   fi
   if [[ -n "$skip_note" ]]; then
@@ -647,15 +709,15 @@ collect_findings "the changed translation units" "${#sources[@]}"
 coverage_gate() {
   case "${1:-}" in
     collect)
-      local build_dir="$repo_root/build/release" report_dir="$repo_root/build/coverage"
-      if [[ ! -d "$build_dir" ]]; then
-        echo "No coverage build directory at ${build_dir}." >&2
+      local coverage_build_dir="$repo_root/$build_dir" report_dir="$repo_root/build/coverage"
+      if [[ ! -d "$coverage_build_dir" ]]; then
+        echo "No coverage build directory at ${coverage_build_dir}." >&2
         exit 1
       fi
       local first_gcda_file
-      first_gcda_file="$(find "$build_dir" -name '*.gcda' -print -quit)"
+      first_gcda_file="$(find "$coverage_build_dir" -name '*.gcda' -print -quit)"
       if [[ -z "$first_gcda_file" ]]; then
-        echo "No .gcda files under ${build_dir}; build and run the test targets first." >&2
+        echo "No .gcda files under ${coverage_build_dir}; build and run the test targets first." >&2
         exit 1
       fi
       if ! command -v gcovr >/dev/null 2>&1; then
@@ -663,7 +725,7 @@ coverage_gate() {
         exit 1
       fi
       mkdir -p "$report_dir"
-      local manifest="$build_dir/coverage-object-dirs.txt"
+      local manifest="$coverage_build_dir/coverage-object-dirs.txt"
       local -a search_paths=()
       if [[ -f "$manifest" ]]; then
         local dir
@@ -673,12 +735,12 @@ coverage_gate() {
           fi
         done <"$manifest"
         if ((${#search_paths[@]} == 0)); then
-          echo "No instrumented object directory from ${manifest} exists in ${build_dir}." >&2
+          echo "No instrumented object directory from ${manifest} exists in ${coverage_build_dir}." >&2
           exit 1
         fi
       fi
       (
-        cd "$build_dir"
+        cd "$coverage_build_dir"
         gcovr --root "$repo_root" --filter "${repo_root}/src/"           --exclude '.*/src/[^/]+/test/.*'           --cobertura "${report_dir}/cobertura.xml"           -j "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"           --gcov-ignore-parse-errors negative_hits.warn_once_per_file           --print-summary ${search_paths[@]+"${search_paths[@]}"}
       )
       ;;
@@ -705,11 +767,11 @@ include_cleaner_gate() {
   if ((tool_status != 0)); then
     exit "$tool_status"
   fi
-  if [[ ! -f build/release/compile_commands.json ]]; then
+  if [[ ! -f "$build_dir/compile_commands.json" ]]; then
     if ((configure_build)); then
-      cmake --preset release || exit $?
+      cmake --preset "$build_preset" || exit $?
     else
-      echo "include-cleaner gate: build/release/compile_commands.json is missing; configure the release preset or pass --configure-build" >&2
+      echo "include-cleaner gate: $build_dir/compile_commands.json is missing; configure the $build_preset preset or pass --configure-build" >&2
       exit 2
     fi
   fi
@@ -728,11 +790,13 @@ include_cleaner_gate() {
     echo "include-cleaner: no C++ source to analyze; this gate has no verdict on an empty scope" >&2
     return 2
   fi
-  if [[ -d build/release ]]; then
-    find build/release -name cmake_pch.hxx.gch -delete
+  if [[ -d "$build_dir" ]]; then
+    find "$build_dir" -name cmake_pch.hxx.gch -delete
   fi
+  local clang_tidy_dir
+  clang_tidy_dir="$(prepare_clang_tidy_build_dir)" || exit $?
   echo "include-cleaner: analyzing ${#sources[@]} translation unit(s)"
-  clang-tidy -p build/release --checks='-*,misc-include-cleaner' --warnings-as-errors='*' --quiet     -extra-arg=-Wno-unknown-warning-option     --config="{CheckOptions: {misc-include-cleaner.IgnoreHeaders: '.*(duckdb|vendor|arrow|libavcodec|libavformat|libavutil|libswscale|toml[+][+])/.*'}}"     "${sources[@]}"
+  clang-tidy -p "$clang_tidy_dir" --checks='-*,misc-include-cleaner' --warnings-as-errors='*' --quiet     -extra-arg=-Wno-unknown-warning-option     --config="{CheckOptions: {misc-include-cleaner.IgnoreHeaders: '.*(duckdb|vendor|arrow|libavcodec|libavformat|libavutil|libswscale|toml[+][+])/.*'}}"     "${sources[@]}"
 }
 
 if (($# == 0)); then

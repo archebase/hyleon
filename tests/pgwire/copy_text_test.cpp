@@ -53,6 +53,12 @@ using ::hyleon::testing::SessionOptionsFor;
 using ::hyleon::testing::StartSession;
 using ::hyleon::testing::TwoColumns;
 
+#if defined(__APPLE__)
+constexpr const char* kUnwritableTempDirectory = "/System/Library";
+#else
+constexpr const char* kUnwritableTempDirectory = "/proc";
+#endif
+
 std::vector<std::string> TextRecords(const std::string& input) {
   std::istringstream stream(input);
   bool done = false;
@@ -402,7 +408,7 @@ TEST_CASE("COPY FROM text uses the standard temp directory when the session sets
 TEST_CASE("COPY FROM text reports a writer whose temporary file cannot be created",
           "[pgwire_copy_text]") {
   const CopyInWriter writer(CopyInto("t", CopyOptions::Format::Text), TwoColumns(),
-                            CopyTempFiles{"/proc", "hyleon-copy-unwritable"});
+                            CopyTempFiles{kUnwritableTempDirectory, "hyleon-copy-unwritable"});
   REQUIRE_FALSE(writer.Valid());
   REQUIRE((writer.Rows() == 0));
 }
@@ -431,13 +437,14 @@ TEST_CASE("COPY reports a temporary file it cannot create during a session", "[p
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.copy_unwritable_temp(a INTEGER, b VARCHAR)"));
   {
     duckdb::Connection connection(*deployment.database);
-    auto applied = connection.Query("SET temp_directory = '/proc'");
+    auto applied =
+        connection.Query(std::string("SET temp_directory = '") + kUnwritableTempDirectory + "'");
     REQUIRE((applied != nullptr));
     REQUIRE((!applied->HasError()));
     auto current = connection.Query("SELECT current_setting('temp_directory')");
     REQUIRE((current != nullptr));
     REQUIRE((!current->HasError()));
-    REQUIRE((current->Collection().GetValue(0, 0).ToString() == "/proc"));
+    REQUIRE((current->Collection().GetValue(0, 0).ToString() == kUnwritableTempDirectory));
   }
 
   RecordingSink handshake;
@@ -454,7 +461,8 @@ TEST_CASE("COPY reports a temporary file it cannot create during a session", "[p
                               stdin_started) == ::hyleon::pgwire::Session::CopyOutcome::Failed));
   REQUIRE((stdin_started.ErrorSqlState() == std::string(::hyleon::common::kIoError)));
   REQUIRE((stdin_started.ErrorMessage().find(
-               "could not create a file for the COPY data in /proc:") == 0));
+               std::string("could not create a file for the COPY data in ") +
+               kUnwritableTempDirectory + ":") == 0));
 
   const std::filesystem::path source =
       std::filesystem::temp_directory_path() / "hyleon-copy-unwritable-source.copy";
@@ -469,7 +477,8 @@ TEST_CASE("COPY reports a temporary file it cannot create during a session", "[p
       file_sink);
   REQUIRE((file_sink.ErrorSqlState() == std::string(::hyleon::common::kIoError)));
   REQUIRE(
-      (file_sink.ErrorMessage().find("could not create a file for the COPY data in /proc:") == 0));
+      (file_sink.ErrorMessage().find(std::string("could not create a file for the COPY data in ") +
+                                     kUnwritableTempDirectory + ":") == 0));
   std::filesystem::remove(source);
 }
 

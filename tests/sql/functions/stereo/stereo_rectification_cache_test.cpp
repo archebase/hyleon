@@ -155,7 +155,7 @@ RectifiedPair Rectify(int32_t width, int32_t height, bool single_thread) {
   return outcome;
 }
 
-const std::array<std::string_view, 12> kExpectedLeftPrefixes = {{
+constexpr std::array<std::string_view, 12> kExpectedLeftPrefixes = {{
     "000000000000000000000000000000000000000000000000000000000000000000060",
     "000000061818181B30303030474848485C60606071787878859090909BA8A8A800000",
     "E6E6E6871414145EE6E6E6B21414142EE6E6E6E419141414C9E6E6E644141414E6E6E",

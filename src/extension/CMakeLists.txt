@@ -97,7 +97,7 @@ hyleon_add_domain_library(hyleon_storage
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/transaction_state.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/update.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/write.cpp")
-target_link_libraries(hyleon_storage PUBLIC hyleon_metadata hyleon_pgwire hyleon_types hyleon_sql_parser_core)
+target_link_libraries(hyleon_storage PUBLIC hyleon_metadata hyleon_pgwire hyleon_types hyleon_sql_parser_core OpenSSL::SSL OpenSSL::Crypto)
 
 hyleon_add_domain_library(hyleon_sql_functions
     "${CMAKE_SOURCE_DIR}/src/sql/functions/ai/ai_image_arguments.cpp"

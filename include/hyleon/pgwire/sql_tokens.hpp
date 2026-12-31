@@ -186,10 +186,11 @@ public:
   SqlText() = default;
 
   explicit SqlText(std::string sql, SqlBrackets brackets = SqlBrackets::Parentheses)
-      : tokens_(TokenizeSql(sql, brackets)), sql_(std::make_unique<std::string>(std::move(sql))) {}
+      : sql_(std::make_unique<std::string>(std::move(sql))),
+        tokens_(TokenizeSql(*sql_, brackets)) {}
 
   SqlText(std::unique_ptr<std::string> sql, SqlTokens tokens)
-      : tokens_(std::move(tokens)), sql_(std::move(sql)) {}
+      : sql_(std::move(sql)), tokens_(std::move(tokens)) {}
 
   SqlText(const SqlText&) = delete;
   SqlText& operator=(const SqlText&) = delete;
@@ -210,8 +211,8 @@ public:
   }
 
 private:
-  SqlTokens tokens_;
   std::unique_ptr<std::string> sql_;
+  SqlTokens tokens_;
 };
 
 inline SqlRange Unwrap(const SqlTokens& tokens, SqlRange range) {

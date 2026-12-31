@@ -66,7 +66,7 @@ struct LanceLikeFixture {
     get.SetColumnIds({duckdb::ColumnIndex(0)});
   }
 
-  std::string Encode(const BoundFunctionExpression& like) const {
+  [[nodiscard]] std::string Encode(const BoundFunctionExpression& like) const {
     std::string ir;
     REQUIRE(TryBuildLanceExprFilterIR(get, {"s"}, {LogicalType::VARCHAR}, false, like, ir,
                                       {LancePushdownTarget::ScanFilter, nullptr}));

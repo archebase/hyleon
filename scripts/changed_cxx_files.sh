@@ -6,6 +6,7 @@ cd "$repo_root"
 
 # shellcheck source=scripts/lib.sh
 . "$repo_root/scripts/lib.sh"
+build_dir="$(hyleon_build_dir)"
 
 usage() {
   echo "usage: $0 format|tidy [--full] [--list-inputs|--list-sources|--header-filter]" >&2
@@ -96,9 +97,9 @@ header_graph_cleanup() {
 trap header_graph_cleanup EXIT
 
 require_compile_commands() {
-  local compile_commands="build/release/compile_commands.json"
+  local compile_commands="$build_dir/compile_commands.json"
   if [[ ! -f "$compile_commands" ]]; then
-    echo "changed_cxx_files.sh: $compile_commands is missing, so the translation units behind a header change and the full-tree tidy scope cannot be enumerated; configure build/release before asking for them." >&2
+    echo "changed_cxx_files.sh: $compile_commands is missing, so the translation units behind a header change and the full-tree tidy scope cannot be enumerated; configure $build_dir before asking for them." >&2
     return 3
   fi
   printf '%s\n' "$compile_commands"
@@ -206,7 +207,7 @@ if ((tidy_full_analysis == 1)); then
     files+=("$file")
   done
   if ((${#files[@]} == 0)); then
-    echo "changed_cxx_files.sh: build/release/compile_commands.json lists no translation unit under the managed C++ roots, so the full-tree tidy scope is empty; reconfigure build/release." >&2
+    echo "changed_cxx_files.sh: $build_dir/compile_commands.json lists no translation unit under the managed C++ roots, so the full-tree tidy scope is empty; reconfigure $build_dir." >&2
     exit 3
   fi
   echo "tidy scope: every managed C++ translation unit (${#files[@]}), ${tidy_full_reason}" >&2
@@ -254,7 +255,7 @@ if ((list_inputs == 1)); then
     tus_status=0
     run_header_expansion "${headers[@]}" >"$cxx_header_tus_file" || tus_status=$?
     if ((tus_status != 0)); then
-      echo "changed_cxx_files.sh: the ${#headers[@]} changed header(s) cannot be resolved to translation units through build/release/compile_commands.json." >&2
+      echo "changed_cxx_files.sh: the ${#headers[@]} changed header(s) cannot be resolved to translation units through $build_dir/compile_commands.json." >&2
       exit 4
     fi
     mapfile -t tus <"$cxx_header_tus_file"
@@ -299,7 +300,7 @@ fi
 mapfile -t expanded <"$expanded_file"
 
 if ((${#expanded[@]} == 0)); then
-  echo "changed_cxx_files.sh: none of the ${#headers[@]} changed header(s) reaches a translation unit through build/release/compile_commands.json; the tidy selection would be empty." >&2
+  echo "changed_cxx_files.sh: none of the ${#headers[@]} changed header(s) reaches a translation unit through $build_dir/compile_commands.json; the tidy selection would be empty." >&2
   exit 4
 fi
 

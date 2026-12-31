@@ -175,7 +175,7 @@ bool DuckdbMetadataStore::ReadExists(const char* probe, const MetadataParams& pa
 void DuckdbMetadataStore::BindParams(DuckStatement& statement, const MetadataParams& params) {
   for (std::size_t index = 0; index < params.size(); index++) {
     const auto& parameter = params[index];
-    const auto position = static_cast<int64_t>(index + 1);
+    const auto position = static_cast<int64_t>(index) + 1;
     switch (parameter.kind) {
       case MetadataParamKind::Text:
         statement.BindText(position, parameter.text);

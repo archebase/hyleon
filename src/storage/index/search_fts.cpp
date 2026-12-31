@@ -69,7 +69,7 @@ struct LanceSearchBindData : public TableFunctionData {
   vector<string> names;
   vector<LogicalType> types;
 
-  bool SupportStatementCache() const override {
+  [[nodiscard]] bool SupportStatementCache() const override {
     return false;
   }
 };

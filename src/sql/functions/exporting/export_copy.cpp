@@ -25,7 +25,6 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
-#include "hyleon/common/failure/exception_classify.hpp"
 #include "hyleon/common/text/numeric_text.hpp"
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/extension/copy_options.hpp"
@@ -80,7 +79,7 @@ ExportRowBuffer::~ExportRowBuffer() {
   try {
     Finish();
   } catch (...) {
-    HyleonDescribeCaughtException("the export row buffer could not be finished");
+    (void)0;
   }
 }
 

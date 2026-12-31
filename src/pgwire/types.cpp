@@ -114,7 +114,7 @@ template <class T>
 std::string NumericText(T value) {
   std::array<char, 32> text{};
   const auto result = std::to_chars(text.data(), text.data() + text.size(), value);
-  return {text.data(), static_cast<size_t>(result.ptr - text.data())};
+  return {text.data(), static_cast<size_t>(std::distance(text.data(), result.ptr))};
 }
 
 template <class T>
@@ -135,7 +135,7 @@ std::string FloatText(T value, int extra_float_digits) {
   }
   const auto result = std::to_chars(text.data(), text.data() + text.size(), value,
                                     std::chars_format::general, digits);
-  return {text.data(), static_cast<size_t>(result.ptr - text.data())};
+  return {text.data(), static_cast<size_t>(std::distance(text.data(), result.ptr))};
 }
 
 std::string_view BooleanText(bool value) {

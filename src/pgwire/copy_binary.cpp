@@ -1,5 +1,6 @@
 #include "hyleon/pgwire/binary.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <duckdb/common/types/value.hpp>
@@ -140,11 +141,16 @@ public:
 
 private:
   ReadStatus ReadExact(void* out, size_t size) {
+    errno = 0;
     in_->read(static_cast<char*>(out), static_cast<std::streamsize>(size));
+    const int read_error = errno;
     if (static_cast<size_t>(in_->gcount()) == size) {
       return ReadStatus::Ok;
     }
-    return in_->bad() ? ReadStatus::IoError : ReadStatus::EndOfFile;
+    if (in_->bad() || read_error != 0) {
+      return ReadStatus::IoError;
+    }
+    return ReadStatus::EndOfFile;
   }
 
   bool ReadUInt16(uint16_t& out, CopyError& error) {

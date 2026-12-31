@@ -115,8 +115,17 @@ std::vector<double> SelectQuantiles(const std::vector<double>& values, size_t co
                                     const std::vector<double>& qs) {
   const bool sort_all = count <= kQuantileSortThreshold;
   std::vector<double> ordered(values);
+  const auto less = [](double left, double right) {
+    if (std::isnan(left)) {
+      return false;
+    }
+    if (std::isnan(right)) {
+      return true;
+    }
+    return left < right;
+  };
   if (sort_all) {
-    std::sort(ordered.begin(), ordered.end());
+    std::sort(ordered.begin(), ordered.end(), less);
   }
   std::vector<double> result;
   result.reserve(qs.size());
@@ -128,7 +137,7 @@ std::vector<double> SelectQuantiles(const std::vector<double>& values, size_t co
     const double fraction = position - static_cast<double>(lower);
     if (!sort_all && std::find(visited.begin(), visited.end(), upper) == visited.end()) {
       const auto at = ordered.begin() + static_cast<std::ptrdiff_t>(upper);
-      std::nth_element(ordered.begin(), at, ordered.end());
+      std::nth_element(ordered.begin(), at, ordered.end(), less);
       visited.push_back(upper);
     }
     if (fraction == 0.0) {
@@ -138,7 +147,7 @@ std::vector<double> SelectQuantiles(const std::vector<double>& values, size_t co
     const double lower_value =
         sort_all ? ordered[lower]
                  : *std::max_element(ordered.begin(),
-                                     ordered.begin() + static_cast<std::ptrdiff_t>(upper));
+                                     ordered.begin() + static_cast<std::ptrdiff_t>(upper), less);
     result.push_back(Interpolate(lower_value, ordered[upper], fraction));
   }
   return result;
@@ -160,7 +169,8 @@ std::vector<double> Quantiles(const std::vector<double>& values, const std::vect
     return result;
   }
   if (count == 1) {
-    return std::vector<double>(qs.size(), values[0]);
+    std::vector<double> repeated(qs.size(), values[0]);
+    return repeated;
   }
   return SelectQuantiles(values, count, qs);
 }

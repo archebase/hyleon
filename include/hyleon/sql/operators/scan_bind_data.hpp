@@ -74,7 +74,7 @@ struct LanceScanBindData : public TableFunctionData {
 
   mutable optional_idx row_count;
 
-  bool SupportStatementCache() const override {
+  [[nodiscard]] bool SupportStatementCache() const override {
     return false;
   }
 };

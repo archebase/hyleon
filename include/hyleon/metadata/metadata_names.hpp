@@ -10,7 +10,7 @@
 namespace hyleon::metadata {
 
 struct MetadataNameEntry {
-  int value;
+  int value = 0;
   std::string_view canonical;
   std::span<const std::string_view> aliases;
 };

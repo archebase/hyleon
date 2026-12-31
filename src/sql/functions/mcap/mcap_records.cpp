@@ -30,7 +30,7 @@ namespace hyleon::sql {
 namespace {
 
 struct RecordsBindData : TableFunctionData {
-  bool SupportStatementCache() const override {
+  [[nodiscard]] bool SupportStatementCache() const override {
     return false;
   }
 

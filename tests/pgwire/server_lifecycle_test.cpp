@@ -1200,7 +1200,7 @@ bool WaitsClosedWithin(int fd, int milliseconds) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
   while (std::chrono::steady_clock::now() < deadline) {
     timeval timeout{};
-    timeout.tv_usec = static_cast<__suseconds_t>(50 * 1000);
+    timeout.tv_usec = static_cast<suseconds_t>(50 * 1000);
     if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
       return false;
     }

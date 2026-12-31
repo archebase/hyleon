@@ -90,7 +90,7 @@ int& FfmpegCaptureUsers() {
 
 string FormatFfmpegLogLine(const char* fmt, va_list args) {
   std::array<char, kFfmpegLogLineSize> line{};
-  va_list args_copy;
+  va_list args_copy{};
   va_copy(args_copy, args);
   const int written = std::vsnprintf(line.data(), line.size(), fmt, args_copy);
   va_end(args_copy);

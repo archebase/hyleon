@@ -43,6 +43,10 @@ set(HYLEON_DUCKDB_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/vendor/duckdb/src/include")
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  add_link_options("-Wl,-no_warn_duplicate_libraries" "-Wl,-no_warn_eh_frame_too_large")
+endif()
+
 set(HYLEON_LINKER "" CACHE STRING "Linker driver to use (lld, gold, bfd); empty picks gold if it exists")
 if(HYLEON_LINKER)
   add_link_options("-fuse-ld=${HYLEON_LINKER}")

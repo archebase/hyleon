@@ -63,7 +63,7 @@ struct LanceKnnBindData : public TableFunctionData {
 
   vector<string> lance_pushed_filter_ir_parts;
 
-  bool SupportStatementCache() const override {
+  [[nodiscard]] bool SupportStatementCache() const override {
     return false;
   }
 };

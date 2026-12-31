@@ -148,28 +148,44 @@ int RunWorker(::hyleon::server::ServerConfig& config) {
 }
 
 int main(int argc, char** argv) {
-  ::hyleon::server::Arguments arguments;
-  const ::hyleon::server::ArgumentAction action = ::hyleon::server::ParseArguments(
-      argc, argv, arguments, HYLEON_SERVER_VERSION, std::cout, std::cerr);
-  if (action == ::hyleon::server::ArgumentAction::ExitOk) {
-    return 0;
-  }
-  if (action == ::hyleon::server::ArgumentAction::ExitUsage) {
-    return 2;
-  }
-  ::hyleon::server::ServerConfig config;
   try {
-    config = ::hyleon::server::LoadConfigFile(arguments.config_path);
+    ::hyleon::server::Arguments arguments;
+    const ::hyleon::server::ArgumentAction action = ::hyleon::server::ParseArguments(
+        argc, argv, arguments, HYLEON_SERVER_VERSION, std::cout, std::cerr);
+    if (action == ::hyleon::server::ArgumentAction::ExitOk) {
+      return 0;
+    }
+    if (action == ::hyleon::server::ArgumentAction::ExitUsage) {
+      return 2;
+    }
+    ::hyleon::server::ServerConfig config;
+    try {
+      config = ::hyleon::server::LoadConfigFile(arguments.config_path);
+    } catch (...) {
+      ReportStartupFailure("could not load the configuration");
+      return 2;
+    }
+    if (arguments.print_config) {
+      std::cout << ::hyleon::server::RenderConfig(config);
+      return 0;
+    }
+    if (arguments.role == ::hyleon::server::ServerRole::Worker) {
+      return RunWorker(config);
+    }
+    return RunCoordinator(config);
+  } catch (const std::exception& error) {
+    try {
+      ::hyleon::pgwire::LogServerDiagnostic(error.what());
+    } catch (...) {
+      (void)0;
+    }
+    return 1;
   } catch (...) {
-    ReportStartupFailure("could not load the configuration");
-    return 2;
+    try {
+      ::hyleon::pgwire::LogServerDiagnostic("the server failed with an unknown exception");
+    } catch (...) {
+      (void)0;
+    }
+    return 1;
   }
-  if (arguments.print_config) {
-    std::cout << ::hyleon::server::RenderConfig(config);
-    return 0;
-  }
-  if (arguments.role == ::hyleon::server::ServerRole::Worker) {
-    return RunWorker(config);
-  }
-  return RunCoordinator(config);
 }

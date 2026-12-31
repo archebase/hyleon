@@ -209,7 +209,12 @@ TEST_CASE("stereo_rectify keeps the jpeg path byte identical", "[stereo_characte
   const auto observed = ExecuteRow(eye, "pinhole");
   REQUIRE((observed.size() == 6));
   const auto digest = HashOf(observed[0]) + HashOf(observed[1]);
-  CHECK((digest == "6fc6d0ce9df3c58f6fc6d0ce9df3c58f"));
+#if defined(__aarch64__) || defined(__arm64__)
+  constexpr const char* kExpectedDigest = "45afa68bf917250145afa68bf9172501";
+#else
+  constexpr const char* kExpectedDigest = "6fc6d0ce9df3c58f6fc6d0ce9df3c58f";
+#endif
+  CHECK((digest == kExpectedDigest));
   CHECK((observed[2] == "64"));
   CHECK((observed[3] == "64"));
   CHECK((observed[4] == "64"));

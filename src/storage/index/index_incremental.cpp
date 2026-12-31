@@ -24,10 +24,13 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <optional>
+#include <utility>
+#include <vector>
 
 using namespace ::duckdb;
 using namespace hyleon::storage;
@@ -264,6 +267,20 @@ void LanceBuildIndexStatementOptions(const case_insensitive_map_t<Value>& option
       has_passthrough = true;
     }
   }
+
+  std::vector<size_t> order(passthrough.size());
+  for (size_t index = 0; index < order.size(); ++index) {
+    order[index] = index;
+  }
+  std::sort(order.begin(), order.end(), [&](size_t left, size_t right) {
+    return FoldedOptionKey(passthrough[left].first) < FoldedOptionKey(passthrough[right].first);
+  });
+  vector<pair<string, Value>> sorted;
+  sorted.reserve(passthrough.size());
+  for (const size_t index : order) {
+    sorted.push_back(std::move(passthrough[index]));
+  }
+  passthrough = std::move(sorted);
 
   if (has_params && has_passthrough) {
     throw BinderException("WITH params cannot be combined with individual index parameters");
