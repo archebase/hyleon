@@ -134,7 +134,13 @@ LAUNCHER
 
   expected_dir="$regress_dir"
   if [[ "$(uname -s)" == "Darwin" && -d "$regress_dir/expected-darwin/expected" ]]; then
-    expected_dir="$regress_dir/expected-darwin"
+    # The Darwin transcripts assume standard macOS /private/tmp and /private/etc resolution.
+    local resolved_tmp resolved_etc
+    resolved_tmp="$(cd /tmp && pwd -P)"
+    resolved_etc="$(cd /etc && pwd -P)"
+    if [[ "$resolved_tmp" == "/private/tmp" && "$resolved_etc" == "/private/etc" ]]; then
+      expected_dir="$regress_dir/expected-darwin"
+    fi
   fi
 
   status=0
