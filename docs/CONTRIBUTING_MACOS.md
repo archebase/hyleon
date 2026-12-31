@@ -260,7 +260,10 @@ analysis compilation database prepared by `scripts/check.sh`: it carries the SDK
 libstdc++ headers and no binary PCH, and marks vendored headers as system headers. Install `llvm@18`
 and `gcc@13`, and put `llvm@18`'s `bin` first on `PATH` as described above. On macOS the gate
 skips its optional page-cache trim because `posix_fadvise` is unavailable; the analysis is unchanged.
-The cppcheck gate expects the pinned 2.13.0 binary described in the tools section.
+The cppcheck gate expects the pinned 2.13.0 binary described in the tools section. The
+include-cleaner gate's header mappings are calibrated to the Linux dev image. On macOS, clang-tidy
+can report include-cleaner findings in code that is clean on Linux because POSIX and standard-library
+headers are mapped differently; use the dev image for the authoritative include-cleaner verdict.
 
 ## Slow downloads in China
 
