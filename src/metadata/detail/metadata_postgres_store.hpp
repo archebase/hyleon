@@ -1,0 +1,262 @@
+#pragma once
+
+#include "delegates.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/text/bool_text.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
+#include "metadata_shared.hpp"
+
+#include <libpq-fe.h>
+#include <postgres_ext.h>
+
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace hyleon::metadata {
+
+using ParamList = std::vector<std::optional<std::string>>;
+
+inline constexpr const char* kUniqueViolationSqlState = "23505";
+
+std::string PostgresIntegerArray(const std::vector<int64_t>& values);
+
+std::optional<std::string> Text(const std::string& value);
+
+std::optional<std::string> Number(int64_t value);
+
+std::optional<std::string> Boolean(bool value);
+
+class PgResult {
+public:
+  PgResult(PGresult* result) : result_(result) {}
+  PgResult(const PgResult&) = delete;
+  PgResult& operator=(const PgResult&) = delete;
+  PgResult(PgResult&& other) noexcept : result_(other.result_) {
+    other.result_ = nullptr;
+  }
+  PgResult& operator=(PgResult&&) = delete;
+
+  ~PgResult() {
+    if (result_ != nullptr) {
+      PQclear(result_);
+    }
+  }
+
+  [[nodiscard]] int Rows() const {
+    if (result_ == nullptr) {
+      return 0;
+    }
+    return PQntuples(result_);
+  }
+
+  [[nodiscard]] std::string TextAt(int64_t row, int column) const {
+    if (result_ == nullptr) {
+      return {};
+    }
+    const auto row_index = static_cast<int>(row);
+    if (PQgetisnull(result_, row_index, column) != 0) {
+      return {};
+    }
+    return {PQgetvalue(result_, row_index, column)};
+  }
+
+  [[nodiscard]] int64_t Int64At(int64_t row, int column,
+                                std::string_view where = "a read result") const {
+    const auto value = TextAt(row, column);
+    return value.empty() ? 0 : ParseMetadataInteger(value, where);
+  }
+
+  [[nodiscard]] bool BooleanAt(int64_t row, int column,
+                               std::string_view where = "a read result") const {
+    const auto value = TextAt(row, column);
+    if (value == "t" || value == "true") {
+      return true;
+    }
+    if (value == "f" || value == "false") {
+      return false;
+    }
+    if (value.empty()) {
+      return false;
+    }
+    throw MetadataError("metadata: " + std::string(where) + " holds '" + value +
+                        "', which is not a boolean");
+  }
+
+  [[nodiscard]] bool ChangedRow(std::string_view statement = "the statement") const {
+    if (result_ == nullptr) {
+      return false;
+    }
+    const char* const tuples = PQcmdTuples(result_);
+    if (tuples == nullptr || *tuples == '\0') {
+      return false;
+    }
+    return ParseMetadataInteger(tuples, "the changed row count of " + std::string(statement)) > 0;
+  }
+
+  [[nodiscard]] bool IsDuplicate() const {
+    if (result_ == nullptr) {
+      return false;
+    }
+    const char* const state = PQresultErrorField(result_, PG_DIAG_SQLSTATE);
+    if (state != nullptr && std::string(state) == kUniqueViolationSqlState) {
+      return true;
+    }
+    const char* const message = PQresultErrorMessage(result_);
+    return message != nullptr && IsUniqueConstraintViolation(message);
+  }
+
+  [[nodiscard]] std::string Error() const {
+    if (result_ == nullptr) {
+      return "the statement returned no result handle";
+    }
+    const char* const message = PQresultErrorMessage(result_);
+    return message == nullptr ? "unknown error" : PgErrorText(message);
+  }
+
+private:
+  PGresult* result_ = nullptr;
+};
+
+class PostgresMetadataStore final : public MetadataStoreDelegates<PostgresMetadataStore> {
+public:
+  explicit PostgresMetadataStore(const MetadataConfig& config);
+  ~PostgresMetadataStore() override;
+  PostgresMetadataStore(const PostgresMetadataStore&) = delete;
+  PostgresMetadataStore& operator=(const PostgresMetadataStore&) = delete;
+  PostgresMetadataStore(PostgresMetadataStore&&) = delete;
+  PostgresMetadataStore& operator=(PostgresMetadataStore&&) = delete;
+  HYLEON_METADATA_STORE_COMMON_PUBLIC_DECLARATIONS
+
+private:
+  struct ConnectionSlot {
+    PGconn* handle = nullptr;
+    bool leased = false;
+  };
+
+  struct ActiveConnection {
+    PostgresMetadataStore* store = nullptr;
+    ConnectionSlot* slot = nullptr;
+  };
+
+  static ActiveConnection& Active() {
+    static thread_local ActiveConnection active;
+    return active;
+  }
+
+  class ScopedConnection {
+  public:
+    ScopedConnection(PostgresMetadataStore* store, ConnectionSlot* slot)
+        : store_(store), slot_(slot) {
+      auto& active = Active();
+      previous_store_ = active.store;
+      previous_slot_ = active.slot;
+      active.store = store;
+      active.slot = slot;
+    }
+    ScopedConnection(const ScopedConnection&) = delete;
+    ScopedConnection& operator=(const ScopedConnection&) = delete;
+    ScopedConnection(ScopedConnection&& other) noexcept
+        : store_(other.store_),
+          slot_(other.slot_),
+          previous_store_(other.previous_store_),
+          previous_slot_(other.previous_slot_) {
+      other.slot_ = nullptr;
+    }
+    ScopedConnection& operator=(ScopedConnection&&) = delete;
+    ~ScopedConnection() {
+      if (slot_ != nullptr) {
+        auto& active = Active();
+        active.store = previous_store_;
+        active.slot = previous_slot_;
+        store_->Return(slot_);
+      }
+    }
+
+    [[nodiscard]] PGconn* Get() const {
+      return slot_->handle;
+    }
+
+    [[nodiscard]] ConnectionSlot* Slot() const {
+      return slot_;
+    }
+
+  private:
+    PostgresMetadataStore* store_ = nullptr;
+    ConnectionSlot* slot_ = nullptr;
+    PostgresMetadataStore* previous_store_ = nullptr;
+    ConnectionSlot* previous_slot_ = nullptr;
+  };
+
+  HYLEON_METADATA_STORE_COMMON_PRIVATE_DECLARATIONS
+  PgResult Read(const char* statement, const MetadataParams& params, std::string_view operation);
+  MetadataWriteOutcome ExecuteWrite(std::string_view operation, const char* statement,
+                                    const MetadataParams& params);
+  bool ReadExists(const char* probe, const MetadataParams& params,
+                  std::string_view operation = "check whether a row is present");
+  static std::optional<std::string> CatalogIdArray(const std::vector<int64_t>& catalog_ids);
+  static ParamList Params(const MetadataParams& params);
+  static const char* TransactionBeginStatement();
+  static std::string StatementFailurePrefix(std::string_view operation);
+  [[nodiscard]] PGconn* Conn();
+  [[nodiscard]] MetadataTransactionState TransactionState();
+  [[nodiscard]] std::string PgErrorMessage();
+  [[nodiscard]] static std::string PgSqlState(PGresult* result);
+  [[nodiscard]] static ::hyleon::common::FailureReport PgFailure(std::string_view sqlstate,
+                                                                 const std::string& detail);
+  ::hyleon::common::FailureReport CleanupTransaction();
+  ::hyleon::common::FailureReport RollbackTransaction();
+  bool TryExecute(const std::string& sql, std::string& failure);
+  bool TryExecuteCommit(std::string& failure);
+  bool ReadCatalog(const std::string& name, CatalogInfo& catalog);
+  bool ReadSchema(int64_t catalog_id, const std::string& name, SchemaInfo& schema);
+  bool ReadTable(int64_t schema_id, const std::string& name, TableInfo& table);
+  bool ReadTableById(int64_t table_id, TableInfo& table);
+  bool RenameRow(int64_t table_id, const std::string& name, int64_t expected_version);
+  PgResult Run(const std::string& sql, const ParamList* parameters, bool allow_duplicate,
+               std::string_view operation = {});
+  bool ColumnPresent(const char* table, const char* column);
+  bool ReadIndex(const std::string& name, IndexInfo& index);
+  bool ReadFunction(const std::string& name, FunctionInfo& result);
+  PgResult Query(const std::string& sql, const ParamList& parameters);
+  void Execute(const std::string& sql);
+  int64_t CountRow(const std::string& sql);
+  static PGconn* ConnectFirst(const std::string& dsn);
+  ScopedConnection Acquire();
+  void Return(ConnectionSlot* slot);
+  [[nodiscard]] std::string BrokenReason() const;
+  void SetBrokenReason(const std::string& reason);
+
+  template <class Backend>
+  friend TableUpdateResult hyleon::metadata::SwapTablesOf(Backend& backend, int64_t first_id,
+                                                          int64_t second_id, int64_t first_version,
+                                                          int64_t second_version);
+
+  template <class Backend, class Body>
+  friend void hyleon::metadata::RunMetadataTransaction(Backend& backend, Body&& body);
+
+  template <class Backend>
+  friend struct hyleon::metadata::MetadataWrites;
+
+  template <class Backend>
+  friend struct hyleon::metadata::TransactionLifecycle;
+
+  friend struct hyleon::metadata::MetadataStoreDelegates<PostgresMetadataStore>;
+
+  std::mutex pool_mutex_;
+  std::condition_variable pool_available_;
+  std::vector<std::unique_ptr<ConnectionSlot>> connections_;
+  std::string dsn_;
+  mutable std::mutex broken_mutex_;
+  std::string broken_reason_;
+  bool session_transaction_ = false;
+};
+
+}

@@ -1,0 +1,580 @@
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <utility>
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/enums/access_mode.hpp"
+#include "duckdb/common/enums/on_create_conflict.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/logging/logger.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/peg/ast/column_elements.hpp"
+#include "duckdb/parser/peg/transformer/peg_transformer.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/extension_statement.hpp"
+#include "duckdb/planner/planner_extension.hpp"
+#include "duckdb/storage/storage_extension.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/common/text/bool_text.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/sql/parser/statement_grammar.hpp"
+#include "hyleon/storage/cache/dataset_cache.hpp"
+#include "hyleon/storage/catalog/registry.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
+#include "hyleon/storage/index/index_incremental.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/storage/location/dataset_name.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
+#include "hyleon/storage/transaction/writer_sink.hpp"
+#include "storage/catalog/statements_internal.hpp"
+
+using namespace hyleon::storage;
+using namespace ::duckdb;
+using namespace hyleon::sql;
+using namespace ::hyleon::common;
+using namespace ::hyleon::metadata;
+
+namespace hyleon::storage {
+namespace {
+ParserExtensionPlanResult HyleonCatalogPlan([[maybe_unused]] ParserExtensionInfo* info,
+                                            ClientContext& context,
+                                            unique_ptr<ParserExtensionParseData> parse_data_p) {
+  (void)context;
+  auto* parse_data = dynamic_cast<HyleonCatalogParseData*>(parse_data_p.get());
+  if (parse_data == nullptr) {
+    throw InternalException("HyleonCatalogPlan received unexpected parse data");
+  }
+
+  ParserExtensionPlanResult result;
+  switch (parse_data->kind) {
+    case HyleonCatalogStmtKind::CreateDatabase:
+      result.function = HyleonInternalCreateDatabaseTableFunction();
+      result.parameters = {Value(parse_data->name), Value(parse_data->uri),
+                           Value::BOOLEAN(parse_data->read_only),
+                           Value::BOOLEAN(parse_data->if_not_exists), Value(parse_data->endpoint)};
+      break;
+    case HyleonCatalogStmtKind::DropDatabase:
+      result.function = HyleonInternalDropDatabaseTableFunction();
+      result.parameters = {Value(parse_data->name), Value::BOOLEAN(parse_data->if_exists)};
+      break;
+    case HyleonCatalogStmtKind::RestoreDatabase:
+      result.function = HyleonInternalRestoreDatabaseTableFunction();
+      result.parameters = {Value(parse_data->name), Value(parse_data->new_name),
+                           Value::BOOLEAN(parse_data->if_exists)};
+      break;
+    case HyleonCatalogStmtKind::PurgeDatabase:
+      result.function = HyleonInternalPurgeDatabaseTableFunction();
+      result.parameters = {Value(parse_data->name), Value::BOOLEAN(parse_data->if_exists)};
+      break;
+    case HyleonCatalogStmtKind::CreateTableLocation:
+      result.function = HyleonInternalRegisterTableTableFunction();
+      result.parameters = {Value(parse_data->catalog), Value(parse_data->schema),
+                           Value(parse_data->table), Value(parse_data->location)};
+      break;
+    case HyleonCatalogStmtKind::RestoreTable:
+      result.function = HyleonInternalRestoreTableTableFunction();
+      result.parameters = {Value(parse_data->catalog), Value(parse_data->schema),
+                           Value(parse_data->table), Value(parse_data->new_name),
+                           Value::BOOLEAN(parse_data->if_exists)};
+      break;
+    case HyleonCatalogStmtKind::PurgeTable:
+      result.function = HyleonInternalPurgeTableTableFunction();
+      result.parameters = {Value(parse_data->catalog), Value(parse_data->schema),
+                           Value(parse_data->table), Value::BOOLEAN(parse_data->if_exists)};
+      break;
+    case HyleonCatalogStmtKind::RestoreSchema:
+      result.function = HyleonInternalRestoreSchemaTableFunction();
+      result.parameters = {Value(parse_data->catalog), Value(parse_data->schema),
+                           Value(parse_data->new_name), Value::BOOLEAN(parse_data->if_exists)};
+      break;
+    case HyleonCatalogStmtKind::PurgeSchema:
+      result.function = HyleonInternalPurgeSchemaTableFunction();
+      result.parameters = {Value(parse_data->catalog), Value(parse_data->schema),
+                           Value::BOOLEAN(parse_data->if_exists)};
+      break;
+    case HyleonCatalogStmtKind::SwapTables:
+      result.function = HyleonInternalSwapTablesTableFunction();
+      result.parameters = {Value(parse_data->catalog),       Value(parse_data->schema),
+                           Value(parse_data->table),         Value(parse_data->target_catalog),
+                           Value(parse_data->target_schema), Value(parse_data->target_table)};
+      break;
+    case HyleonCatalogStmtKind::SetTableLocation:
+      result.function = HyleonInternalSetTableLocationTableFunction();
+      result.parameters = {Value(parse_data->catalog), Value(parse_data->schema),
+                           Value(parse_data->table), Value(parse_data->location)};
+      break;
+    case HyleonCatalogStmtKind::SetTableSchema:
+      result.function = HyleonInternalSetTableSchemaTableFunction();
+      result.parameters = {Value(parse_data->catalog), Value(parse_data->schema),
+                           Value(parse_data->table), Value(parse_data->target_catalog),
+                           Value(parse_data->target_schema)};
+      break;
+    case HyleonCatalogStmtKind::SetStatisticsRetention:
+      result.function = HyleonInternalSetStatisticsRetentionTableFunction();
+      result.parameters = {Value(parse_data->catalog), Value(parse_data->schema),
+                           Value(parse_data->table), Value::BIGINT(parse_data->retention)};
+      break;
+    case HyleonCatalogStmtKind::AddPartition:
+      result.function = HyleonInternalAddPartitionTableFunction();
+      result.parameters = {Value(parse_data->catalog),
+                           Value(parse_data->schema),
+                           Value(parse_data->table),
+                           Value(parse_data->partition_name),
+                           Value::BIGINT(parse_data->partition_lower),
+                           Value::BIGINT(parse_data->partition_upper),
+                           Value("")};
+      break;
+    case HyleonCatalogStmtKind::EnableMemWal:
+      result.function = HyleonInternalEnableMemWalTableFunction();
+      result.parameters = {Value(parse_data->catalog), Value(parse_data->schema),
+                           Value(parse_data->table)};
+      break;
+    default:
+      throw InternalException("unknown hyleon catalog statement kind");
+  }
+  result.return_type = StatementReturnType::NOTHING;
+  return result;
+}
+
+}
+
+void InitializeHyleonCatalogPlan() {
+  hyleon::sql::InstallStatementParserExtension(
+      hyleon::sql::StatementParserExtension(HyleonCatalogPlan), HyleonCatalogPlan);
+}
+
+namespace {
+
+ParserExtension HyleonCatalogParserExtension() {
+  return hyleon::sql::StatementParserExtension(HyleonCatalogPlan);
+}
+
+}
+
+void AssignCatalogTableName(const QualifiedName& name, string& catalog, string& schema,
+                            string& table) {
+  const auto& path = name.Path();
+  if (path.size() >= 3) {
+    catalog = path[path.size() - 3].GetIdentifierName();
+    schema = path[path.size() - 2].GetIdentifierName();
+    table = path.back().GetIdentifierName();
+    return;
+  }
+  if (path.size() == 2) {
+    schema = path[0].GetIdentifierName();
+    table = path[1].GetIdentifierName();
+    return;
+  }
+  table = path.back().GetIdentifierName();
+}
+
+void AssignCatalogSchemaName(const QualifiedName& name, string& catalog, string& schema) {
+  const auto& path = name.Path();
+  if (path.size() == 2) {
+    catalog = path[0].GetIdentifierName();
+    schema = path[1].GetIdentifierName();
+    return;
+  }
+  schema = path.back().GetIdentifierName();
+}
+
+void RequireNameParts(const QualifiedName& name, size_t max_parts, const char* statement) {
+  if (name.Path().size() > max_parts) {
+    throw ParserException("expected a name with at most %llu parts after %s, got %llu parts",
+                          static_cast<idx_t>(max_parts), statement,
+                          static_cast<idx_t>(name.Path().size()));
+  }
+}
+
+Value CatalogOptionValue(unique_ptr<ParsedExpression>& expression) {
+  if (expression->GetExpressionClass() != ExpressionClass::CONSTANT) {
+    throw ParserException("CREATE DATABASE options must be constants");
+  }
+  return expression->Cast<ConstantExpression>().GetLiteral().ToValue();
+}
+
+void ApplyCreateDatabaseOptions(case_insensitive_map_t<unique_ptr<ParsedExpression>>& options,
+                                HyleonCatalogParseData& data) {
+  for (auto& entry : options) {
+    const auto& key = entry.first;
+    auto value = CatalogOptionValue(entry.second);
+    const auto option = ::hyleon::common::UnfoldAscii(key);
+    if (option == "READ_ONLY") {
+      if (value.type().id() == LogicalTypeId::BOOLEAN) {
+        data.read_only = value.GetValue<bool>();
+        continue;
+      }
+      const auto parsed = ::hyleon::common::ParseBoolTextOption(value.ToString());
+      if (!parsed.has_value()) {
+        throw ParserException("READ_ONLY needs true or false");
+      }
+      data.read_only = *parsed;
+      continue;
+    }
+    if (option == "ENDPOINT") {
+      if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
+        throw ParserException(
+            "ENDPOINT needs a single-quoted string literal, for example "
+            "ENDPOINT 'https://host:50051'");
+      }
+      data.endpoint = value.GetValue<string>();
+      continue;
+    }
+    throw ParserException("unknown CREATE DATABASE option: " + key +
+                          "; expected READ_ONLY or ENDPOINT");
+  }
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonCreateDatabase(PEGTransformer& transformer,
+                                                             ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::CreateDatabase);
+  transformer.TransformOptional(list, 2, data->if_not_exists);
+  data->name = transformer.Transform<string>(list.GetChild(3));
+  auto& location = list.Child<OptionalParseResult>(4);
+  if (location.HasResult()) {
+    data->uri =
+        transformer.Transform<string>(location.GetResult().Cast<ListParseResult>().GetChild(1));
+  }
+  case_insensitive_map_t<unique_ptr<ParsedExpression>> options;
+  transformer.TransformOptional(list, 5, options);
+  ApplyCreateDatabaseOptions(options, *data);
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonCreateTableLocation(PEGTransformer& transformer,
+                                                                  ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  bool or_replace = false;
+  transformer.TransformOptional(list, 1, or_replace);
+  bool if_not_exists = false;
+  transformer.TransformOptional(list, 3, if_not_exists);
+  const auto name = transformer.Transform<QualifiedName>(list.GetChild(4));
+  auto location = transformer.Transform<string>(list.GetChild(7));
+  auto& columns = list.Child<OptionalParseResult>(5);
+  if (columns.HasResult()) {
+    if (or_replace && if_not_exists) {
+      throw ParserException(
+          "Cannot specify both OR REPLACE and IF NOT EXISTS within single create statement");
+    }
+    auto elements = transformer.Transform<ColumnElements>(
+        PEGTransformerFactory::ExtractResultFromParens(columns.GetResult()));
+    if (elements.columns.LogicalColumnCount() == 0) {
+      throw ParserException("Table must have at least one column!");
+    }
+    auto info = make_uniq<CreateTableInfo>(name);
+    OnCreateConflict on_conflict = OnCreateConflict::ERROR_ON_CONFLICT;
+    if (or_replace) {
+      on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
+    } else if (if_not_exists) {
+      on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+    }
+    info->on_conflict = on_conflict;
+    info->columns = std::move(elements.columns);
+    info->constraints = std::move(elements.constraints);
+    info->options["location"] = ConstantExpression::String(std::move(location));
+    auto statement = make_uniq<CreateStatement>();
+    statement->info = std::move(info);
+    return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(statement));
+  }
+  if (or_replace) {
+    throw ParserException("OR REPLACE is not supported for CREATE TABLE ... LOCATION");
+  }
+  if (if_not_exists) {
+    throw ParserException("IF NOT EXISTS is not supported for CREATE TABLE ... LOCATION");
+  }
+  if (name.Path().size() < 2) {
+    throw ParserException(
+        "expected <schema>.<table> or <catalog>.<schema>.<table> after CREATE TABLE");
+  }
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::CreateTableLocation);
+  AssignCatalogTableName(name, data->catalog, data->schema, data->table);
+  data->location = std::move(location);
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonDropDatabase(PEGTransformer& transformer,
+                                                           ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::DropDatabase);
+  transformer.TransformOptional(list, 2, data->if_exists);
+  data->name = transformer.Transform<string>(list.GetChild(3));
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonRestoreDatabase(PEGTransformer& transformer,
+                                                              ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::RestoreDatabase);
+  transformer.TransformOptional(list, 2, data->if_exists);
+  data->name = transformer.Transform<string>(list.GetChild(3));
+  auto& new_name = list.Child<OptionalParseResult>(4);
+  if (new_name.HasResult()) {
+    data->new_name =
+        transformer.Transform<string>(new_name.GetResult().Cast<ListParseResult>().GetChild(1));
+  }
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonRestoreSchema(PEGTransformer& transformer,
+                                                            ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::RestoreSchema);
+  transformer.TransformOptional(list, 2, data->if_exists);
+  const auto name = transformer.Transform<QualifiedName>(list.GetChild(3));
+  RequireNameParts(name, 2, "RESTORE SCHEMA");
+  AssignCatalogSchemaName(name, data->catalog, data->schema);
+  auto& new_name = list.Child<OptionalParseResult>(4);
+  if (new_name.HasResult()) {
+    data->new_name =
+        transformer.Transform<string>(new_name.GetResult().Cast<ListParseResult>().GetChild(1));
+  }
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonRestoreTable(PEGTransformer& transformer,
+                                                           ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::RestoreTable);
+  transformer.TransformOptional(list, 2, data->if_exists);
+  const auto name = transformer.Transform<QualifiedName>(list.GetChild(3));
+  RequireNameParts(name, 3, "RESTORE TABLE");
+  AssignCatalogTableName(name, data->catalog, data->schema, data->table);
+  auto& new_name = list.Child<OptionalParseResult>(4);
+  if (new_name.HasResult()) {
+    data->new_name =
+        transformer.Transform<string>(new_name.GetResult().Cast<ListParseResult>().GetChild(1));
+  }
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonPurgeDatabase(PEGTransformer& transformer,
+                                                            ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::PurgeDatabase);
+  transformer.TransformOptional(list, 2, data->if_exists);
+  data->name = transformer.Transform<string>(list.GetChild(3));
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonPurgeSchema(PEGTransformer& transformer,
+                                                          ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::PurgeSchema);
+  transformer.TransformOptional(list, 2, data->if_exists);
+  const auto name = transformer.Transform<QualifiedName>(list.GetChild(3));
+  RequireNameParts(name, 2, "PURGE SCHEMA");
+  AssignCatalogSchemaName(name, data->catalog, data->schema);
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonPurgeTable(PEGTransformer& transformer,
+                                                         ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::PurgeTable);
+  transformer.TransformOptional(list, 2, data->if_exists);
+  const auto name = transformer.Transform<QualifiedName>(list.GetChild(3));
+  RequireNameParts(name, 3, "PURGE TABLE");
+  AssignCatalogTableName(name, data->catalog, data->schema, data->table);
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonPurgeLocation(
+    [[maybe_unused]] PEGTransformer& transformer, [[maybe_unused]] ParseResult& parse_result) {
+  throw ParserException(
+      "PURGE LOCATION is gone: a storage location is not an object. DROP DATABASE records the "
+      "tombstone of the whole database, and PURGE DATABASE deletes the datasets it owned");
+}
+
+int64_t PartitionBoundOf(const ParsedExpression& bound) {
+  if (bound.GetExpressionClass() != ExpressionClass::CONSTANT) {
+    throw ParserException("ADD PARTITION bounds must be integer literals");
+  }
+  int64_t value = 0;
+  if (!bound.Cast<ConstantExpression>().GetLiteral().TryGetInt64(value)) {
+    throw ParserException("ADD PARTITION bounds must be integer literals that fit a BIGINT");
+  }
+  return value;
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonAlterTableAddPartition(PEGTransformer& transformer,
+                                                                     ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto table = transformer.Transform<QualifiedName>(list.GetChild(2));
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::AddPartition);
+  RequireNameParts(table, 3, "ALTER TABLE");
+  AssignCatalogTableName(table, data->catalog, data->schema, data->table);
+  data->partition_name = transformer.Transform<string>(list.GetChild(5));
+  auto lower = transformer.Transform<unique_ptr<ParsedExpression>>(list.GetChild(9));
+  auto upper = transformer.Transform<unique_ptr<ParsedExpression>>(list.GetChild(13));
+  data->partition_lower = PartitionBoundOf(*lower);
+  data->partition_upper = PartitionBoundOf(*upper);
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonAlterTableSetSchema(PEGTransformer& transformer,
+                                                                  ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::SetTableSchema);
+  const auto table = transformer.Transform<QualifiedName>(list.GetChild(2));
+  const auto schema = transformer.Transform<QualifiedName>(list.GetChild(5));
+  RequireNameParts(table, 3, "ALTER TABLE");
+  RequireNameParts(schema, 2, "SET SCHEMA");
+  AssignCatalogTableName(table, data->catalog, data->schema, data->table);
+  AssignCatalogSchemaName(schema, data->target_catalog, data->target_schema);
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonAlterTableSetLocation(PEGTransformer& transformer,
+                                                                    ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::SetTableLocation);
+  const auto table = transformer.Transform<QualifiedName>(list.GetChild(2));
+  RequireNameParts(table, 3, "ALTER TABLE");
+  AssignCatalogTableName(table, data->catalog, data->schema, data->table);
+  data->location = transformer.Transform<string>(list.GetChild(5));
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonAlterTableSwapWith(PEGTransformer& transformer,
+                                                                 ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::SwapTables);
+  const auto table = transformer.Transform<QualifiedName>(list.GetChild(2));
+  const auto target = transformer.Transform<QualifiedName>(list.GetChild(5));
+  RequireNameParts(table, 3, "SWAP WITH");
+  RequireNameParts(target, 3, "SWAP WITH");
+  AssignCatalogTableName(table, data->catalog, data->schema, data->table);
+  AssignCatalogTableName(target, data->target_catalog, data->target_schema, data->target_table);
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonAlterTableEnableMemWal(PEGTransformer& transformer,
+                                                                     ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  auto data = make_uniq<HyleonCatalogParseData>(HyleonCatalogStmtKind::EnableMemWal);
+  const auto table = transformer.Transform<QualifiedName>(list.GetChild(2));
+  RequireNameParts(table, 3, "ALTER TABLE");
+  AssignCatalogTableName(table, data->catalog, data->schema, data->table);
+  return HyleonExtensionStatementResult(transformer, HyleonCatalogParserExtension(),
+                                        std::move(data));
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonAlterTableReset(
+    [[maybe_unused]] PEGTransformer& transformer, [[maybe_unused]] ParseResult& parse_result) {
+  throw ParserException("ALTER TABLE RESET is not supported");
+}
+
+arena_ptr<TransformResultValue> FinalizeHyleonAlterTableSetOptions(
+    [[maybe_unused]] PEGTransformer& transformer, [[maybe_unused]] ParseResult& parse_result) {
+  throw ParserException("ALTER TABLE SET (...) is not supported");
+}
+
+}  // namespace hyleon::storage
+
+namespace hyleon::sql {
+
+vector<GrammarChange> HyleonCatalogGrammarChanges() {
+  vector<GrammarChange> changes;
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonCreateDatabaseStatement <- 'CREATE' 'DATABASE' IfNotExists? Identifier ('LOCATION' "
+      "StringLiteral)? WithList?",
+      StartHyleonRule<FinalizeHyleonCreateDatabase>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonCreateTableLocationStatement <- 'CREATE' OrReplace? 'TABLE' IfNotExists? "
+      "QualifiedName Parens(CreateTableColumnList)? 'LOCATION' StringLiteral",
+      StartHyleonRule<FinalizeHyleonCreateTableLocation>));
+
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonDropDatabaseStatement <- 'DROP' 'DATABASE' IfExists? Identifier",
+      StartHyleonRule<FinalizeHyleonDropDatabase>));
+
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonRestoreDatabaseStatement <- 'RESTORE' 'DATABASE' IfExists? Identifier ('AS' "
+      "Identifier)?",
+      StartHyleonRule<FinalizeHyleonRestoreDatabase>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonRestoreSchemaStatement <- 'RESTORE' 'SCHEMA' IfExists? QualifiedName ('AS' "
+      "Identifier)?",
+      StartHyleonRule<FinalizeHyleonRestoreSchema>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonRestoreTableStatement <- 'RESTORE' 'TABLE' IfExists? QualifiedName ('AS' Identifier)?",
+      StartHyleonRule<FinalizeHyleonRestoreTable>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonPurgeDatabaseStatement <- 'PURGE' 'DATABASE' IfExists? Identifier",
+      StartHyleonRule<FinalizeHyleonPurgeDatabase>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonPurgeSchemaStatement <- 'PURGE' 'SCHEMA' IfExists? QualifiedName",
+      StartHyleonRule<FinalizeHyleonPurgeSchema>));
+  changes.push_back(
+      GrammarChange::AddRule("HyleonPurgeTableStatement <- 'PURGE' 'TABLE' IfExists? QualifiedName",
+                             StartHyleonRule<FinalizeHyleonPurgeTable>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonPurgeLocationStatement <- 'PURGE' 'LOCATION' HyleonPurgeLocationTarget?",
+      StartHyleonRule<FinalizeHyleonPurgeLocation>));
+  changes.push_back(GrammarChange::AddRule("HyleonPurgeLocationTarget <- StringLiteral / ColId"));
+
+  changes.push_back(
+      GrammarChange::AddRule("HyleonAlterTableAddPartitionStatement <- 'ALTER' 'TABLE' "
+                             "QualifiedName 'ADD' 'PARTITION' Identifier "
+                             "'VALUES' 'FROM' '(' NumberLiteral ')' 'TO' '(' NumberLiteral ')'",
+                             StartHyleonRule<FinalizeHyleonAlterTableAddPartition>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonAlterTableSetSchemaStatement <- 'ALTER' 'TABLE' QualifiedName 'SET' 'SCHEMA' "
+      "QualifiedName",
+      StartHyleonRule<FinalizeHyleonAlterTableSetSchema>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonAlterTableSetLocationStatement <- 'ALTER' 'TABLE' QualifiedName 'SET' 'LOCATION' "
+      "StringLiteral",
+      StartHyleonRule<FinalizeHyleonAlterTableSetLocation>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonAlterTableSwapWithStatement <- 'ALTER' 'TABLE' QualifiedName 'SWAP' 'WITH' "
+      "QualifiedName",
+      StartHyleonRule<FinalizeHyleonAlterTableSwapWith>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonAlterTableEnableMemWalStatement <- 'ALTER' 'TABLE' QualifiedName 'ENABLE' 'MEM_WAL'",
+      StartHyleonRule<FinalizeHyleonAlterTableEnableMemWal>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonAlterTableSetOptionsStatement <- 'ALTER' 'TABLE' QualifiedName 'SET' RelOptionList",
+      StartHyleonRule<FinalizeHyleonAlterTableSetOptions>));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonAlterTableResetStatement <- 'ALTER' 'TABLE' QualifiedName 'RESET' RelOptionList",
+      StartHyleonRule<FinalizeHyleonAlterTableReset>));
+
+  for (const auto& statement_rule :
+       {"HyleonCreateTableLocationStatement", "HyleonAlterTableAddPartitionStatement",
+        "HyleonAlterTableSetSchemaStatement", "HyleonAlterTableSetLocationStatement",
+        "HyleonAlterTableSwapWithStatement", "HyleonAlterTableEnableMemWalStatement",
+        "HyleonAlterTableSetOptionsStatement", "HyleonAlterTableResetStatement",
+        "HyleonCreateDatabaseStatement", "HyleonDropDatabaseStatement",
+        "HyleonRestoreDatabaseStatement", "HyleonRestoreSchemaStatement",
+        "HyleonRestoreTableStatement", "HyleonPurgeDatabaseStatement", "HyleonPurgeSchemaStatement",
+        "HyleonPurgeTableStatement", "HyleonPurgeLocationStatement"}) {
+    changes.push_back(GrammarChange::PrependChoice("Statement", statement_rule));
+  }
+  return changes;
+}
+
+}  // namespace hyleon::common

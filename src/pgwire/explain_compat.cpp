@@ -1,9 +1,9 @@
-#include "explain_compat.hpp"
+#include "detail/explain_compat.hpp"
 
 #include <cstddef>
 #include <optional>
 
-#include "sql_tokens.hpp"
+#include "hyleon/pgwire/sql_tokens.hpp"
 
 namespace hyleon::pgwire {
 

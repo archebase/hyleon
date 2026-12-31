@@ -1,4 +1,4 @@
-#include "json_compat.hpp"
+#include "detail/json_compat.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -13,16 +13,18 @@
 #include <utility>
 #include <vector>
 
+#include "common/detail/internal_names.hpp"
+#include "detail/sql_escapes.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/sql_statement.hpp"
-#include "pgwire/ascii_case.hpp"
-#include "pgwire/errors.hpp"
-#include "pgwire/internal_names.hpp"
-#include "pgwire/numeric_text.hpp"
-#include "pgwire/whitespace.hpp"
-#include "sql_escapes.hpp"
-#include "sql_tokens.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/common/text/numeric_text.hpp"
+#include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/pgwire/sql_tokens.hpp"
+
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 namespace {
@@ -36,7 +38,7 @@ constexpr std::string_view kUnbalancedExpression = "unbalanced PostgreSQL JSON e
 
 void Unsupported(SqlRewriteErrorOutlet failure) {
   ReportRewriteFailure(failure, std::string(kUnsupportedOperands),
-                       std::string(sqlstate::FEATURE_NOT_SUPPORTED));
+                       std::string(hyleon::common::kFeatureNotSupported));
 }
 
 void Reject(SqlRewriteErrorOutlet failure) {
@@ -227,7 +229,7 @@ ParsedPath PathArray(std::string_view literal, SqlRewriteErrorOutlet failure) {
     return failure_path;
   }
   std::string text;
-  if (!DecodeSqlLiteral(literal, SqlLiteralKind::kString, text)) {
+  if (!DecodeSqlLiteral(literal, SqlLiteralKind::String, text)) {
     Reject(failure);
     return failure_path;
   }
@@ -352,7 +354,7 @@ std::vector<Edit> ArrayTableEdits(const SqlTokens& tokens, const std::string& sq
         sql.substr(tokens.items[i + 1].end, tokens.items[close].begin - tokens.items[i + 1].end);
     std::string replacement = "unnest";
     replacement.append(between)
-        .append(hyleon::internal::HelperFunctionSql("__hyleon_json_array_values"))
+        .append(::hyleon::common::HelperFunctionSql("__hyleon_json_array_values"))
         .append("(")
         .append(argument)
         .append("))");
@@ -453,7 +455,7 @@ std::vector<Edit> OperatorEdits(const SqlTokens& tokens, const std::string& sql,
       continue;
     }
     std::string replacement =
-        path ? hyleon::internal::HelperFunctionSql("__hyleon_jsonb_path") + "(("
+        path ? ::hyleon::common::HelperFunctionSql("__hyleon_jsonb_path") + "(("
              : "pg_catalog.jsonb_exists((";
     replacement.append(lhs).append("),(").append(rhs).append("))");
     edits.push_back(
@@ -462,18 +464,18 @@ std::vector<Edit> OperatorEdits(const SqlTokens& tokens, const std::string& sql,
   return edits;
 }
 
-enum class JsonPhase : unsigned char { kType, kOperator, kAlias, kArrayTable };
+enum class JsonPhase : unsigned char { Type, Operator, Alias, ArrayTable };
 
 std::vector<Edit> PhaseEdits(JsonPhase phase, const SqlTokens& tokens, const std::string& sql,
                              SqlRewriteErrorOutlet failure) {
   switch (phase) {
-    case JsonPhase::kType:
+    case JsonPhase::Type:
       return TypeEdits(tokens);
-    case JsonPhase::kOperator:
+    case JsonPhase::Operator:
       return OperatorEdits(tokens, sql, failure);
-    case JsonPhase::kAlias:
+    case JsonPhase::Alias:
       return AliasEdits(tokens);
-    case JsonPhase::kArrayTable:
+    case JsonPhase::ArrayTable:
       return ArrayTableEdits(tokens, sql);
   }
   return {};
@@ -490,7 +492,7 @@ SqlText RewritePostgresJson(std::string_view sql, const SqlTokens& initial_token
   if (!initial_tokens.balanced) {
     if (sql.find('#') != std::string_view::npos || sql.find('?') != std::string_view::npos) {
       ReportRewriteFailure(failure, std::string(kUnbalancedExpression),
-                           std::string(sqlstate::SYNTAX_ERROR));
+                           std::string(hyleon::common::kSyntaxError));
     }
     return {};
   }
@@ -504,7 +506,7 @@ SqlText RewritePostgresJson(std::string_view sql, const SqlTokens& initial_token
     const SqlTokens& tokens = rewritten_tokens ? *rewritten_tokens : initial_tokens;
     std::vector<Edit> edits;
     for (const JsonPhase phase :
-         {JsonPhase::kType, JsonPhase::kOperator, JsonPhase::kAlias, JsonPhase::kArrayTable}) {
+         {JsonPhase::Type, JsonPhase::Operator, JsonPhase::Alias, JsonPhase::ArrayTable}) {
       edits = PhaseEdits(phase, tokens, result, failure);
       if (failure != nullptr && failure->has_value()) {
         return {};
@@ -528,11 +530,11 @@ SqlText RewritePostgresJson(std::string_view sql, const SqlTokens& initial_token
         return {};
       }
       auto text = std::make_unique<std::string>(std::move(result));
-      SqlTokens tokens_of_result = TokenizeSql(*text, SqlBrackets::kParenthesesAndSquares);
+      SqlTokens tokens_of_result = TokenizeSql(*text, SqlBrackets::ParenthesesAndSquares);
       return {std::move(text), std::move(tokens_of_result)};
     }
     ApplyEdits(result, edits);
-    rewritten_tokens = TokenizeSql(result, SqlBrackets::kParenthesesAndSquares);
+    rewritten_tokens = TokenizeSql(result, SqlBrackets::ParenthesesAndSquares);
     changed = true;
   }
   Reject(failure);

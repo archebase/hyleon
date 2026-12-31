@@ -51,7 +51,7 @@ cd hyleon
 vendor/vcpkg/bootstrap-vcpkg.sh -disableMetrics
 cmake --preset release
 cmake --build build/release --target hyleon_server
-./build/release/src/hyleon_server/hyleon-server --config config.example.toml
+./build/release/src/server/hyleon-server --config config.example.toml
 ```
 
 The same binary starts a worker when its pod runs it with `--role worker`.

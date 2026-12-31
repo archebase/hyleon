@@ -39,7 +39,7 @@ def test_missing_library_raises_native_library_error():
 
 
 def test_version_is_exposed():
-    assert hyleon.__version__ == "0.1.0"
+    assert hyleon.__version__ == "0.3.0"
 
 
 def test_library_exports_the_core_abi(library_path):

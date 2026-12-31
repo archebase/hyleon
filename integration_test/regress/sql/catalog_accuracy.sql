@@ -46,7 +46,7 @@ WHERE spcname = 'pg_default' AND spcowner = 1;
 
 SELECT count(*) AS extension_owner_matches
 FROM pg_catalog.pg_extension
-WHERE extname = 'physical_ai' AND extowner = 1;
+WHERE extname = 'hyleon' AND extowner = 1;
 
 SELECT count(*) AS attrdef_rows
 FROM pg_catalog.pg_attrdef AS defaults

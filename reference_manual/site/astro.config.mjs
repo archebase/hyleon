@@ -27,7 +27,7 @@ const markdownCompaction = () => ({
 });
 
 /**
- * Writes `sidebar-tree.json` (root locale) and `en/sidebar-tree.json` once per build: the
+ * Writes `sidebar-tree.json` (root English locale) and `zh/sidebar-tree.json` once per build: the
  * sidebar tree is identical on every page of a locale (only `aria-current` differs), so
  * Sidebar.astro serializes it on its first render per locale and the client script
  * rebuilds the same DOM from this shared, cached asset. See src/components/SidebarTree.astro
@@ -68,15 +68,15 @@ const page = (rel) => {
 const group = (labelZh, labelEn, items) => {
   const present = items.filter(Boolean);
   if (present.length === 0) return null;
-  return { label: labelZh, translations: { en: labelEn }, items: present };
+  return { label: labelEn, translations: { "zh-CN": labelZh }, items: present };
 };
 
 /** Group whose entries are every page below a content directory. */
 const autogroup = (labelZh, labelEn, directory) => {
   if (!dirExists(directory)) return null;
   return {
-    label: labelZh,
-    translations: { en: labelEn },
+    label: labelEn,
+    translations: { "zh-CN": labelZh },
     items: [{ autogenerate: { directory } }],
   };
 };
@@ -84,8 +84,8 @@ const autogroup = (labelZh, labelEn, directory) => {
 const chapterGroup = (chapter) => {
   if (!dirExists(chapter.id)) return null;
   return {
-    label: chapter.label_zh,
-    translations: { en: chapter.label_en },
+    label: chapter.label_en,
+    translations: { "zh-CN": chapter.label_zh },
     items: [{ autogenerate: { directory: chapter.id } }],
   };
 };
@@ -256,7 +256,7 @@ const sqlLanguage = () => {
       autogroup("UDF", "UDF", "sql-language/functions-and-operators/udf"),
       ...readFunctionCategories().map((category) =>
         pageExists(category.rel)
-          ? { label: category.titleZh, translations: { en: category.titleEn }, slug: category.rel }
+          ? { label: category.titleEn, translations: { "zh-CN": category.titleZh }, slug: category.rel }
           : null
       ),
     ]),
@@ -279,8 +279,8 @@ const sqlLanguage = () => {
   ].filter(Boolean);
   if (items.length === 0) return null;
   return {
-    label: "SQL 语言",
-    translations: { en: "SQL Language" },
+    label: "SQL Language",
+    translations: { "zh-CN": "SQL 语言" },
     items,
   };
 };
@@ -309,10 +309,6 @@ const collapseGroups = (items) =>
     return { ...item, collapsed: true, items: collapseGroups(item.items) };
   });
 
-const head = [
-  { tag: "link", attrs: { rel: "icon", type: "image/svg+xml", href: base + "favicon.svg" } },
-];
-
 export default defineConfig({
   site,
   base,
@@ -329,17 +325,17 @@ export default defineConfig({
   integrations: [
     starlight({
       title: manual.title,
-      description: "Hyleon 产品参考手册：Serverless Lakehouse for Multimodal AI 的 SQL 语言、管理、客户端、内部机制与附录。",
+      description: "Hyleon product reference manual: SQL language, administration, clients, internals and appendixes for a Serverless Lakehouse for Multimodal AI.",
       defaultLocale: "root",
       // We ship our own src/pages/404.astro so there is exactly one /404 route.
       disable404Route: true,
       locales: {
-        root: { label: "简体中文", lang: "zh-CN" },
-        en: { label: "English", lang: "en" },
+        root: { label: "English", lang: "en" },
+        zh: { label: "简体中文", lang: "zh-CN" },
       },
       customCss: ["./src/styles/custom.css", "./src/styles/code-tokens.css"],
-      head,
       components: {
+        Head: "./src/components/Head.astro",
         PageTitle: "./src/components/PageTitle.astro",
         Footer: "./src/components/Footer.astro",
         TableOfContents: "./src/components/TableOfContents.astro",

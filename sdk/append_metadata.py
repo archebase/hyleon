@@ -63,7 +63,7 @@ def main() -> int:
     parser.add_argument(
         "--api", default="v1.5.6", help="the engine's C API version this was built for"
     )
-    parser.add_argument("--library-version", default="0.1.0")
+    parser.add_argument("--library-version", default="0.3.0")
     parser.add_argument("--output", default=None)
     arguments = parser.parse_args()
 

@@ -1,11 +1,11 @@
 -- Lance custom SQL is provided by the opt-in grammar extension
 SELECT extension_name, loaded
 FROM duckdb_extensions()
-WHERE extension_name = 'physical_ai';
+WHERE extension_name = 'hyleon';
 
 SELECT name
 FROM duckdb_grammar_extensions()
-WHERE name = 'physical_ai';
+WHERE name = 'hyleon';
 
 -- Maintenance compaction is OPTIMIZE now; the grammar extension claims it for the Lance statements.
 -- The answer carries a metrics JSON; only operation, target and non-negative counters are asserted.

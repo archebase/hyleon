@@ -358,6 +358,7 @@ unquote() {
 is_test_translation_unit() {
   case "$1" in
     */test/*_test.cpp | */test/*_test.cc | */test/*_test.cxx) return 0 ;;
+    */tests/*_test.cpp | */tests/*_test.cc | */tests/*_test.cxx) return 0 ;;
   esac
   return 1
 }
@@ -372,7 +373,7 @@ select_units() {
   skip_note=""
   while IFS= read -r file; do
     file="$(unquote "$file")"
-    if [[ "$file" != src/* ]]; then
+    if [[ "$file" != src/* && "$file" != include/* && "$file" != tests/* ]]; then
       continue
     fi
     if [[ ! -f "$file" ]]; then

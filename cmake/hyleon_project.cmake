@@ -37,7 +37,7 @@ file(READ "${CMAKE_SOURCE_DIR}/vendor/duckdb/scripts/ci/release_version.txt" HYL
 string(STRIP "${HYLEON_DUCKDB_RELEASE}" HYLEON_DUCKDB_RELEASE)
 set(HYLEON_DUCKDB_VERSION "v${HYLEON_DUCKDB_RELEASE}.0")
 
-set(HYLEON_SOURCE_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/src")
+set(HYLEON_SOURCE_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/include")
 set(HYLEON_DUCKDB_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/vendor/duckdb/src/include")
 
 find_package(Threads REQUIRED)

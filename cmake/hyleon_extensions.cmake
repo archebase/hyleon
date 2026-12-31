@@ -7,12 +7,12 @@ duckdb_extension_load(httpfs
     GIT_TAG 77392a72077a85897db2519fae11e2c0da972b8a
 )
 
-duckdb_extension_load(physical_ai
-    SOURCE_DIR "${HYLEON_ROOT}/src/physical_ai"
-    INCLUDE_DIR "${HYLEON_ROOT}/src/physical_ai/include"
+duckdb_extension_load(hyleon
+    SOURCE_DIR "${HYLEON_ROOT}/src/extension"
+    INCLUDE_DIR "${HYLEON_ROOT}/include"
 )
 
-duckdb_extension_statically_link(httpfs physical_ai)
+duckdb_extension_statically_link(httpfs hyleon)
 
 function(add_extension_definitions)
 endfunction()

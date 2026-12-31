@@ -1,4 +1,4 @@
-#include "metadata/metadata_store.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -7,12 +7,16 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#include "metadata_internal.hpp"
+#include "detail/backend_factory.hpp"
+#include "detail/ddl.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "metadata/metadata_names.hpp"
-#include "pgwire/ascii_case.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/metadata/metadata_names.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
+
+using namespace ::hyleon::common;
 
 namespace hyleon::metadata {
 
@@ -340,11 +344,11 @@ template <std::size_t Count>
 std::optional<int> LookupValue(const std::array<MetadataNameEntry, Count>& entries,
                                std::string_view text) {
   for (const auto& entry : entries) {
-    if (pgwire::EqualFold(text, entry.canonical)) {
+    if (::hyleon::common::EqualFold(text, entry.canonical)) {
       return entry.value;
     }
     for (const auto alias : entry.aliases) {
-      if (pgwire::EqualFold(text, alias)) {
+      if (::hyleon::common::EqualFold(text, alias)) {
         return entry.value;
       }
     }
@@ -367,21 +371,21 @@ std::vector<std::string_view> SpokenNames(const std::array<MetadataNameEntry, Co
 }
 
 std::string_view NameOf(MetadataBackend value) {
-  return LookupName(table::kMetadataBackends, "the metadata backend table",
+  return LookupName(names::kMetadataBackends, "the metadata backend table",
                     static_cast<int>(value));
 }
 
 std::string_view NameOf(CatalogStorage value) {
-  return LookupName(table::kCatalogStorages, "the catalog storage table", static_cast<int>(value));
+  return LookupName(names::kCatalogStorages, "the catalog storage table", static_cast<int>(value));
 }
 
 std::string_view NameOf(CatalogOwnership value) {
-  return LookupName(table::kCatalogOwnerships, "the catalog ownership table",
+  return LookupName(names::kCatalogOwnerships, "the catalog ownership table",
                     static_cast<int>(value));
 }
 
 std::optional<MetadataBackend> ParseMetadataBackend(std::string_view text) {
-  const auto value = LookupValue(table::kMetadataBackends, text);
+  const auto value = LookupValue(names::kMetadataBackends, text);
   if (!value) {
     return std::nullopt;
   }
@@ -389,7 +393,7 @@ std::optional<MetadataBackend> ParseMetadataBackend(std::string_view text) {
 }
 
 std::optional<CatalogStorage> ParseCatalogStorage(std::string_view text) {
-  const auto value = LookupValue(table::kCatalogStorages, text);
+  const auto value = LookupValue(names::kCatalogStorages, text);
   if (!value) {
     return std::nullopt;
   }
@@ -397,7 +401,7 @@ std::optional<CatalogStorage> ParseCatalogStorage(std::string_view text) {
 }
 
 std::optional<CatalogOwnership> ParseCatalogOwnership(std::string_view text) {
-  const auto value = LookupValue(table::kCatalogOwnerships, text);
+  const auto value = LookupValue(names::kCatalogOwnerships, text);
   if (!value) {
     return std::nullopt;
   }
@@ -406,19 +410,19 @@ std::optional<CatalogOwnership> ParseCatalogOwnership(std::string_view text) {
 
 std::string AcceptableNames(MetadataBackend value) {
   static_cast<void>(value);
-  return duckdb::StringUtil::Join(SpokenNames(table::kMetadataBackends), ", ",
+  return duckdb::StringUtil::Join(SpokenNames(names::kMetadataBackends), ", ",
                                   [](std::string_view name) { return std::string(name); });
 }
 
 std::string AcceptableNames(CatalogStorage value) {
   static_cast<void>(value);
-  return duckdb::StringUtil::Join(SpokenNames(table::kCatalogStorages), ", ",
+  return duckdb::StringUtil::Join(SpokenNames(names::kCatalogStorages), ", ",
                                   [](std::string_view name) { return std::string(name); });
 }
 
 std::string AcceptableNames(CatalogOwnership value) {
   static_cast<void>(value);
-  return duckdb::StringUtil::Join(SpokenNames(table::kCatalogOwnerships), ", ",
+  return duckdb::StringUtil::Join(SpokenNames(names::kCatalogOwnerships), ", ",
                                   [](std::string_view name) { return std::string(name); });
 }
 

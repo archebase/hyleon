@@ -1,4 +1,4 @@
-#include "pgwire/types.hpp"
+#include "hyleon/pgwire/types.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,13 +36,15 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/uhugeint.hpp"
 #include "duckdb/common/types/uuid.hpp"
-#include "pgwire/ascii_case.hpp"
-#include "pgwire/binary.hpp"
-#include "pgwire/buffer.hpp"
-#include "pgwire/hex.hpp"
-#include "pgwire/protocol.hpp"
-#include "pgwire/values.hpp"
-#include "pgwire/whitespace.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/common/text/hex.hpp"
+#include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/pgwire/binary.hpp"
+#include "hyleon/pgwire/buffer.hpp"
+#include "hyleon/pgwire/protocol.hpp"
+#include "hyleon/pgwire/values.hpp"
+
+using namespace ::hyleon::common;
 
 namespace hyleon::pgwire {
 
@@ -54,14 +56,14 @@ struct ArrayType {
 };
 
 constexpr std::array<ArrayType, 22> kArrayTypes = {{
-    {pg_oid::BOOL, 1000},        {pg_oid::BYTEA, 1001},    {pg_oid::NAME, 1003},
-    {pg_oid::INT2, 1005},        {pg_oid::INT4, 1007},     {pg_oid::TEXT, 1009},
-    {pg_oid::BPCHAR, 1014},      {pg_oid::VARCHAR, 1015},  {pg_oid::INT8, 1016},
-    {pg_oid::FLOAT4, 1021},      {pg_oid::FLOAT8, 1022},   {pg_oid::OID, 1028},
-    {pg_oid::TIMESTAMP, 1115},   {pg_oid::DATE, 1182},     {pg_oid::TIME, 1183},
-    {pg_oid::TIMESTAMPTZ, 1185}, {pg_oid::INTERVAL, 1187}, {pg_oid::NUMERIC, 1231},
-    {pg_oid::TIMETZ, 1270},      {pg_oid::UUID, 2951},     {pg_oid::JSON, 199},
-    {pg_oid::JSONB, 3807},
+    {pg_oid::kBool, 1000},        {pg_oid::kBytea, 1001},    {pg_oid::kName, 1003},
+    {pg_oid::kInt2, 1005},        {pg_oid::kInt4, 1007},     {pg_oid::kText, 1009},
+    {pg_oid::kBpchar, 1014},      {pg_oid::kVarchar, 1015},  {pg_oid::kInt8, 1016},
+    {pg_oid::kFloat4, 1021},      {pg_oid::kFloat8, 1022},   {pg_oid::kOid, 1028},
+    {pg_oid::kTimestamp, 1115},   {pg_oid::kDate, 1182},     {pg_oid::kTime, 1183},
+    {pg_oid::kTimestamptz, 1185}, {pg_oid::kInterval, 1187}, {pg_oid::kNumeric, 1231},
+    {pg_oid::kTimetz, 1270},      {pg_oid::kUuid, 2951},     {pg_oid::kJson, 199},
+    {pg_oid::kJsonb, 3807},
 }};
 
 const ArrayType* FindArrayTypeByElementOid(uint32_t element_oid) {
@@ -75,28 +77,28 @@ const ArrayType* FindArrayTypeByArrayOid(uint32_t array_oid) {
 }
 
 constexpr std::array<PgOidType, 22> kPgOidTypes = {{
-    {pg_oid::BOOL, true, "boolean", "bool"},
-    {pg_oid::BYTEA, true, "bytea", "bytea"},
-    {pg_oid::NAME, true, "name", "name"},
-    {pg_oid::INT8, true, "bigint", "int8"},
-    {pg_oid::INT2, true, "smallint", "int2"},
-    {pg_oid::INT4, true, "integer", "int4"},
-    {pg_oid::TEXT, true, "text", "text"},
-    {pg_oid::OID, false, "oid", nullptr},
-    {pg_oid::JSON, true, "json", "json"},
-    {pg_oid::FLOAT4, true, "real", "float4"},
-    {pg_oid::FLOAT8, true, "double precision", "float8"},
-    {pg_oid::BPCHAR, true, "character", "bpchar"},
-    {pg_oid::VARCHAR, true, "character varying", "varchar"},
-    {pg_oid::DATE, true, "date", "date"},
-    {pg_oid::TIME, true, "time", "time"},
-    {pg_oid::TIMESTAMP, true, "timestamp", "timestamp"},
-    {pg_oid::TIMESTAMPTZ, true, "timestamp with time zone", "timestamptz"},
-    {pg_oid::INTERVAL, false, "interval", "interval"},
-    {pg_oid::TIMETZ, false, "time with time zone", "timetz"},
-    {pg_oid::NUMERIC, true, "numeric", "numeric"},
-    {pg_oid::UUID, true, "uuid", "uuid"},
-    {pg_oid::JSONB, true, "jsonb", "jsonb"},
+    {pg_oid::kBool, true, "boolean", "bool"},
+    {pg_oid::kBytea, true, "bytea", "bytea"},
+    {pg_oid::kName, true, "name", "name"},
+    {pg_oid::kInt8, true, "bigint", "int8"},
+    {pg_oid::kInt2, true, "smallint", "int2"},
+    {pg_oid::kInt4, true, "integer", "int4"},
+    {pg_oid::kText, true, "text", "text"},
+    {pg_oid::kOid, false, "oid", nullptr},
+    {pg_oid::kJson, true, "json", "json"},
+    {pg_oid::kFloat4, true, "real", "float4"},
+    {pg_oid::kFloat8, true, "double precision", "float8"},
+    {pg_oid::kBpchar, true, "character", "bpchar"},
+    {pg_oid::kVarchar, true, "character varying", "varchar"},
+    {pg_oid::kDate, true, "date", "date"},
+    {pg_oid::kTime, true, "time", "time"},
+    {pg_oid::kTimestamp, true, "timestamp", "timestamp"},
+    {pg_oid::kTimestamptz, true, "timestamp with time zone", "timestamptz"},
+    {pg_oid::kInterval, false, "interval", "interval"},
+    {pg_oid::kTimetz, false, "time with time zone", "timetz"},
+    {pg_oid::kNumeric, true, "numeric", "numeric"},
+    {pg_oid::kUuid, true, "uuid", "uuid"},
+    {pg_oid::kJsonb, true, "jsonb", "jsonb"},
 }};
 
 const PgOidType* FindOidType(uint32_t oid) {
@@ -169,58 +171,58 @@ PgType MapLogicalType(const duckdb::LogicalType& type) {
   const duckdb::LogicalTypeId id = type.id();
   switch (id) {
     case duckdb::LogicalTypeId::BOOLEAN:
-      return PgType{pg_oid::BOOL, 1, -1};
+      return PgType{pg_oid::kBool, 1, -1};
     case duckdb::LogicalTypeId::TINYINT:
     case duckdb::LogicalTypeId::SMALLINT:
     case duckdb::LogicalTypeId::UTINYINT:
-      return PgType{pg_oid::INT2, 2, -1};
+      return PgType{pg_oid::kInt2, 2, -1};
     case duckdb::LogicalTypeId::INTEGER:
     case duckdb::LogicalTypeId::USMALLINT:
-      return PgType{pg_oid::INT4, 4, -1};
+      return PgType{pg_oid::kInt4, 4, -1};
     case duckdb::LogicalTypeId::BIGINT:
     case duckdb::LogicalTypeId::UINTEGER:
-      return PgType{pg_oid::INT8, 8, -1};
+      return PgType{pg_oid::kInt8, 8, -1};
     case duckdb::LogicalTypeId::UBIGINT:
     case duckdb::LogicalTypeId::HUGEINT:
     case duckdb::LogicalTypeId::UHUGEINT:
     case duckdb::LogicalTypeId::BIGNUM:
-      return PgType{pg_oid::NUMERIC, -1, -1};
+      return PgType{pg_oid::kNumeric, -1, -1};
     case duckdb::LogicalTypeId::FLOAT:
-      return PgType{pg_oid::FLOAT4, 4, -1};
+      return PgType{pg_oid::kFloat4, 4, -1};
     case duckdb::LogicalTypeId::DOUBLE:
-      return PgType{pg_oid::FLOAT8, 8, -1};
+      return PgType{pg_oid::kFloat8, 8, -1};
     case duckdb::LogicalTypeId::TIMESTAMP:
     case duckdb::LogicalTypeId::TIMESTAMP_SEC:
     case duckdb::LogicalTypeId::TIMESTAMP_MS:
     case duckdb::LogicalTypeId::TIMESTAMP_NS:
-      return PgType{pg_oid::TIMESTAMP, 8, -1};
+      return PgType{pg_oid::kTimestamp, 8, -1};
     case duckdb::LogicalTypeId::TIMESTAMP_TZ:
     case duckdb::LogicalTypeId::TIMESTAMP_TZ_NS:
-      return PgType{pg_oid::TIMESTAMPTZ, 8, -1};
+      return PgType{pg_oid::kTimestamptz, 8, -1};
     case duckdb::LogicalTypeId::DATE:
-      return PgType{pg_oid::DATE, 4, -1};
+      return PgType{pg_oid::kDate, 4, -1};
     case duckdb::LogicalTypeId::TIME:
     case duckdb::LogicalTypeId::TIME_NS:
-      return PgType{pg_oid::TIME, 8, -1};
+      return PgType{pg_oid::kTime, 8, -1};
     case duckdb::LogicalTypeId::TIME_TZ:
-      return PgType{pg_oid::TIMETZ, 12, -1};
+      return PgType{pg_oid::kTimetz, 12, -1};
     case duckdb::LogicalTypeId::INTERVAL:
-      return PgType{pg_oid::INTERVAL, 16, -1};
+      return PgType{pg_oid::kInterval, 16, -1};
     case duckdb::LogicalTypeId::VARCHAR:
     case duckdb::LogicalTypeId::STRING_LITERAL:
     case duckdb::LogicalTypeId::ENUM:
       if (type.IsJSONType()) {
-        return PgType{pg_oid::JSONB, -1, -1};
+        return PgType{pg_oid::kJsonb, -1, -1};
       }
-      return PgType{pg_oid::VARCHAR, -1, -1};
+      return PgType{pg_oid::kVarchar, -1, -1};
     case duckdb::LogicalTypeId::BLOB:
-      return PgType{pg_oid::BYTEA, -1, -1};
+      return PgType{pg_oid::kBytea, -1, -1};
     case duckdb::LogicalTypeId::UUID:
-      return PgType{pg_oid::UUID, 16, -1};
+      return PgType{pg_oid::kUuid, 16, -1};
     case duckdb::LogicalTypeId::DECIMAL: {
       const uint8_t width = duckdb::DecimalType::GetWidth(type);
       const uint8_t scale = duckdb::DecimalType::GetScale(type);
-      auto decimal = PgType{pg_oid::NUMERIC, -1, -1};
+      auto decimal = PgType{pg_oid::kNumeric, -1, -1};
       decimal.modifier = static_cast<int32_t>((static_cast<uint32_t>(width) << 16U) |
                                               static_cast<uint32_t>(scale)) +
                          4;
@@ -236,11 +238,11 @@ PgType MapLogicalType(const duckdb::LogicalType& type) {
     case duckdb::LogicalTypeId::UNION:
     case duckdb::LogicalTypeId::VARIANT:
     case duckdb::LogicalTypeId::GEOMETRY:
-      return PgType{pg_oid::VARCHAR, -1, -1};
+      return PgType{pg_oid::kVarchar, -1, -1};
     case duckdb::LogicalTypeId::SQLNULL:
-      return PgType{pg_oid::TEXT, -1, -1};
+      return PgType{pg_oid::kText, -1, -1};
     default:
-      return PgType{pg_oid::VARCHAR, -1, -1};
+      return PgType{pg_oid::kVarchar, -1, -1};
   }
 }
 
@@ -251,7 +253,7 @@ FieldDescription MakeFieldDescription(const std::string& name, const duckdb::Log
   field.type_oid = mapped.oid;
   field.type_size = mapped.size;
   field.type_modifier = mapped.modifier;
-  field.format = FORMAT_TEXT;
+  field.format = kFormatText;
   return field;
 }
 
@@ -514,6 +516,7 @@ std::string FormatDecimalDigits(std::string digits, bool negative,
 template <class T>
 std::string FormatDecimalText(T value, const duckdb::LogicalType& type) {
   using Unsigned = std::make_unsigned_t<T>;
+
   const bool negative = value < 0;
   auto magnitude = static_cast<Unsigned>(value);
   if (negative) {

@@ -1,5 +1,6 @@
 add_library(hyleon_duckdb_headers INTERFACE)
-target_include_directories(hyleon_duckdb_headers SYSTEM INTERFACE "${HYLEON_DUCKDB_INCLUDE_DIR}")
+target_include_directories(hyleon_duckdb_headers SYSTEM INTERFACE
+                           "$<BUILD_INTERFACE:${HYLEON_DUCKDB_INCLUDE_DIR}>")
 
 function(hyleon_link_engine target)
   get_property(engine_items GLOBAL PROPERTY HYLEON_ENGINE_LINK_ITEMS)

@@ -51,10 +51,10 @@ USAGE = "usage: check_tidy.py options [--record] | memory jobs [--requested N] |
 @dataclass(frozen=True)
 class EnforcedOption:
     name: str
-    lower: int
-    upper: int
+    lower: int | None
+    upper: int | None
     regime: str
-    recorded: int
+    recorded: int | str
 
     def moved(self, configured: int) -> str | None:
         if self.regime == CEILING and configured > self.recorded:
@@ -64,6 +64,10 @@ class EnforcedOption:
         return None
 
     def problems(self, configured: str) -> list[str]:
+        if self.lower is None:
+            if configured == self.recorded:
+                return []
+            return [f"is `{configured}`, not the recorded `{self.recorded}`"]
         if not COUNT.fullmatch(configured):
             return [f"{self.name} is `{configured}`, which is not an integer"]
         value = int(configured)
@@ -72,7 +76,9 @@ class EnforcedOption:
         moved = self.moved(value)
         return [] if moved is None else [f"{self.name} {moved}"]
 
-    def entry(self, value: int) -> str:
+    def entry(self, value: int | str) -> str:
+        if self.lower is None:
+            return f"  {self.name} {self.regime} {value}"
         return f"  {self.name} {self.lower}..{self.upper} {self.regime} {value}"
 
 
@@ -85,6 +91,8 @@ def switched(value: str) -> str:
 
 def parse_option(entry: str, where: str) -> EnforcedOption:
     parts = entry.split()
+    if len(parts) == 3 and parts[1] == FIXED:
+        return EnforcedOption(parts[0], None, None, parts[1], parts[2])
     if len(parts) < 4:
         raise ValueError(f"{where}: expected `check-option <lower>..<upper> <regime> <value>`")
     name, interval, regime, recorded = parts[0], INTERVAL.fullmatch(parts[1]), parts[2], parts[3]
@@ -175,7 +183,8 @@ def values_problems(configured: dict[str, str], enforced: list[EnforcedOption]) 
         value = configured.get(option.name)
         if value is None:
             continue
-        settings = option.problems(switched(value))
+        rendered = value if option.lower is None else switched(value)
+        settings = option.problems(rendered)
         failures.extend(f"{CONFIG_NAME}: {problem}" for problem in settings)
     return failures
 
@@ -195,11 +204,14 @@ def record(root: Path) -> tuple[list[str], list[str]]:
     block = [OPTIONS_HEADING]
     for option in enforced:
         value = configured[option.name]
-        block.append(
-            option.entry(
-                int(switched(value)) if COUNT.fullmatch(switched(value)) else option.recorded
+        if option.lower is None:
+            block.append(option.entry(value))
+        else:
+            block.append(
+                option.entry(
+                    int(switched(value)) if COUNT.fullmatch(switched(value)) else option.recorded
+                )
             )
-        )
     updated = suppression_manifest.Document(
         [
             *document.without(OPTIONS_HEADING).sections,

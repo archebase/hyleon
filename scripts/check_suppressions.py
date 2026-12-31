@@ -28,7 +28,7 @@ import suppression_manifest
 
 Names = TypeVar("Names")
 
-SOURCE_DIRS = (Path("src"),)
+SOURCE_DIRS = (Path("include"), Path("src"), Path("tests"))
 SOURCE_SCOPE = " and ".join(f"{directory}/" for directory in SOURCE_DIRS)
 SOURCE_SUFFIXES = frozenset({".h", ".hpp", ".cc", ".cpp", ".cxx"})
 WRITE_MANIFEST_FLAG = "--write-manifest"

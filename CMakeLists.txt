@@ -30,7 +30,9 @@ set(z_vcpkg_curl_libraries_warning_issued
     1
     CACHE INTERNAL "Suppress the vcpkg curl wrapper advisory")
 
+add_subdirectory(src/common)
 add_subdirectory(src/metadata)
+add_subdirectory(src/pgwire)
 
 add_subdirectory(vendor/duckdb)
 
@@ -67,14 +69,23 @@ if(UNIX AND NOT APPLE AND TARGET duckdb)
   target_link_options(duckdb PRIVATE "LINKER:-Bsymbolic")
 endif()
 
-add_subdirectory(src/pgwire)
-add_subdirectory(src/hyleon_server)
+add_subdirectory(src/server)
 
 option(HYLEON_BUILD_PYTHON_SDK "Build the hyleon embedding library for the Python SDK" OFF)
 if(HYLEON_BUILD_PYTHON_SDK)
-  add_subdirectory(src/hyleon)
+  add_subdirectory(src/c_api)
 endif()
-add_subdirectory(src/test_support)
+
+set(HYLEON_TEST_PUBLIC_INCLUDE_DIRS
+    "${CMAKE_SOURCE_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/tests/include")
+
+hyleon_add_cxx_test_group(sql_domains DIRECTORY tests/sql LIBRARIES hyleon_extension)
+hyleon_add_cxx_test_group(storage_domains DIRECTORY tests/storage LIBRARIES hyleon_extension)
+hyleon_add_cxx_test_group(types_domains DIRECTORY tests/types LIBRARIES hyleon_extension)
+hyleon_add_cxx_test_group(media_domains DIRECTORY tests/media LIBRARIES hyleon_extension)
+hyleon_add_cxx_test_group(extension_domain_tests DIRECTORY tests/extension LIBRARIES hyleon_extension)
+hyleon_add_cxx_test_group(support_tests SOURCES tests/support/test_helpers_test.cpp LIBRARIES hyleon_test_main)
 
 hyleon_add_cxx_tests_target()
 hyleon_write_coverage_manifest()
