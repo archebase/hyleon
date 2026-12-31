@@ -97,6 +97,33 @@ ServerlessTaskRecord ReadTask(const PGresult* result, int row) {
   return task;
 }
 
+class PgResult {
+public:
+  PgResult(PGresult* result, PGconn* connection, ExecStatusType expected,
+           std::string_view operation)
+      : result_(result) {
+    if (PQresultStatus(result_) != expected) {
+      const std::string message = PQerrorMessage(connection);
+      PQclear(result_);
+      result_ = nullptr;
+      throw ServerlessTaskStoreError(std::string(operation) + ": " + message);
+    }
+  }
+  PgResult(const PgResult&) = delete;
+  PgResult& operator=(const PgResult&) = delete;
+  ~PgResult() {
+    if (result_ != nullptr) {
+      PQclear(result_);
+    }
+  }
+  [[nodiscard]] PGresult* Get() const {
+    return result_;
+  }
+
+private:
+  PGresult* result_ = nullptr;
+};
+
 }
 
 std::string_view TaskStateName(ServerlessTaskState state) {
@@ -181,13 +208,8 @@ CREATE TABLE IF NOT EXISTS hyleon_task (
   worker_pod TEXT
 )
 )SQL";
-  PGresult* const result = PQexec(connection_, sql);
-  if (PQresultStatus(result) != PGRES_COMMAND_OK) {
-    const std::string message = PQerrorMessage(connection_);
-    PQclear(result);
-    throw ServerlessTaskStoreError("cannot initialize hyleon_task: " + message);
-  }
-  PQclear(result);
+  const PgResult result(PQexec(connection_, sql), connection_, PGRES_COMMAND_OK,
+                        "cannot initialize hyleon_task");
 }
 
 void ServerlessTaskStore::CreateTask(const ServerlessTaskRecord& task) {
@@ -204,65 +226,45 @@ void ServerlessTaskStore::CreateTask(const ServerlessTaskRecord& task) {
   const char* const sql =
       "INSERT INTO hyleon_task(task_id, task_type, payload, output_prefix, state, result_uri, "
       "error_message, attempt, worker_pod) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)";
-  PGresult* const result =
-      PQexecParams(connection_, sql, 9, nullptr, values.data(), nullptr, nullptr, 0);
-  if (PQresultStatus(result) != PGRES_COMMAND_OK) {
-    const std::string message = PQerrorMessage(connection_);
-    PQclear(result);
-    throw ServerlessTaskStoreError("cannot create task: " + message);
-  }
-  PQclear(result);
+  const PgResult result(
+      PQexecParams(connection_, sql, 9, nullptr, values.data(), nullptr, nullptr, 0), connection_,
+      PGRES_COMMAND_OK, "cannot create task");
 }
 
 std::optional<ServerlessTaskRecord> ServerlessTaskStore::GetTask(const std::string& task_id) {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   const std::array<const char*, 1> values = {task_id.c_str()};
-  PGresult* const result = PQexecParams(connection_, "SELECT * FROM hyleon_task WHERE task_id=$1",
-                                        1, nullptr, values.data(), nullptr, nullptr, 0);
-  if (PQresultStatus(result) != PGRES_TUPLES_OK) {
-    const std::string message = PQerrorMessage(connection_);
-    PQclear(result);
-    throw ServerlessTaskStoreError("cannot read task: " + message);
-  }
+  const PgResult result(PQexecParams(connection_, "SELECT * FROM hyleon_task WHERE task_id=$1", 1,
+                                     nullptr, values.data(), nullptr, nullptr, 0),
+                        connection_, PGRES_TUPLES_OK, "cannot read task");
   std::optional<ServerlessTaskRecord> task;
-  if (PQntuples(result) == 1) {
-    task = ReadTask(result, 0);
+  if (PQntuples(result.Get()) == 1) {
+    task = ReadTask(result.Get(), 0);
   }
-  PQclear(result);
   return task;
 }
 
 int64_t ServerlessTaskStore::CountQueuedTasks() {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
-  PGresult* const result =
-      PQexec(connection_, "SELECT count(*) FROM hyleon_task WHERE state='QUEUED'");
-  if (PQresultStatus(result) != PGRES_TUPLES_OK) {
-    const std::string message = PQerrorMessage(connection_);
-    PQclear(result);
-    throw ServerlessTaskStoreError("cannot count queued tasks: " + message);
-  }
-  const int64_t count = std::stoll(Column(result, 0, "count"));
-  PQclear(result);
+  const PgResult result(
+      PQexec(connection_, "SELECT count(*) FROM hyleon_task WHERE state='QUEUED'"), connection_,
+      PGRES_TUPLES_OK, "cannot count queued tasks");
+  const int64_t count = std::stoll(Column(result.Get(), 0, "count"));
   return count;
 }
 
 std::vector<ServerlessTaskRecord> ServerlessTaskStore::ListRunningTasks() {
   const std::lock_guard lock(mutex_);
   EnsureConnected();
-  PGresult* const result = PQexec(connection_, "SELECT * FROM hyleon_task WHERE state='RUNNING'");
-  if (PQresultStatus(result) != PGRES_TUPLES_OK) {
-    const std::string message = PQerrorMessage(connection_);
-    PQclear(result);
-    throw ServerlessTaskStoreError("cannot list running tasks: " + message);
-  }
+  const PgResult result(PQexec(connection_, "SELECT * FROM hyleon_task WHERE state='RUNNING'"),
+                        connection_, PGRES_TUPLES_OK, "cannot list running tasks");
   std::vector<ServerlessTaskRecord> tasks;
-  tasks.reserve(static_cast<std::size_t>(PQntuples(result)));
-  for (int row = 0; row < PQntuples(result); ++row) {
-    tasks.push_back(ReadTask(result, row));
+  tasks.reserve(static_cast<std::size_t>(PQntuples(result.Get())));
+  for (int row = 0; row < PQntuples(result.Get()); ++row) {
+    tasks.push_back(ReadTask(result.Get(), row));
   }
-  PQclear(result);
   return tasks;
 }
 
@@ -272,7 +274,7 @@ std::vector<ServerlessTaskRecord> ServerlessTaskStore::ClaimQueuedTasks(
   EnsureConnected();
   const std::string limit_text = std::to_string(limit);
   const std::array<const char*, 2> values = {limit_text.c_str(), worker_pod.c_str()};
-  PGresult* const result =
+  const PgResult result(
       PQexecParams(connection_,
                    "WITH picked AS ("
                    "  SELECT task_id FROM hyleon_task WHERE state='QUEUED' ORDER BY task_id "
@@ -280,18 +282,13 @@ std::vector<ServerlessTaskRecord> ServerlessTaskStore::ClaimQueuedTasks(
                    ") "
                    "UPDATE hyleon_task AS t SET state='RUNNING', worker_pod=$2 FROM picked "
                    "WHERE t.task_id = picked.task_id AND t.state='QUEUED' RETURNING t.*",
-                   2, nullptr, values.data(), nullptr, nullptr, 0);
-  if (PQresultStatus(result) != PGRES_TUPLES_OK) {
-    const std::string message = PQerrorMessage(connection_);
-    PQclear(result);
-    throw ServerlessTaskStoreError("cannot claim queued tasks: " + message);
-  }
+                   2, nullptr, values.data(), nullptr, nullptr, 0),
+      connection_, PGRES_TUPLES_OK, "cannot claim queued tasks");
   std::vector<ServerlessTaskRecord> tasks;
-  tasks.reserve(static_cast<std::size_t>(PQntuples(result)));
-  for (int row = 0; row < PQntuples(result); ++row) {
-    tasks.push_back(ReadTask(result, row));
+  tasks.reserve(static_cast<std::size_t>(PQntuples(result.Get())));
+  for (int row = 0; row < PQntuples(result.Get()); ++row) {
+    tasks.push_back(ReadTask(result.Get(), row));
   }
-  PQclear(result);
   return tasks;
 }
 
@@ -306,18 +303,14 @@ bool ServerlessTaskStore::CommitTaskResult(const std::string& task_id, int attem
   const std::array<const char*, 6> values = {state_text.c_str(),    result_uri.c_str(),
                                              error_message.c_str(), task_id.c_str(),
                                              attempt_text.c_str(),  worker_pod.c_str()};
-  PGresult* const result = PQexecParams(
-      connection_,
-      "UPDATE hyleon_task SET state=$1, result_uri=$2, error_message=$3, worker_pod=NULL "
-      "WHERE task_id=$4 AND attempt=$5 AND worker_pod=$6 AND state='RUNNING'",
-      6, nullptr, values.data(), nullptr, nullptr, 0);
-  if (PQresultStatus(result) != PGRES_COMMAND_OK) {
-    const std::string message = PQerrorMessage(connection_);
-    PQclear(result);
-    throw ServerlessTaskStoreError("cannot finish task: " + message);
-  }
-  const int rows = std::stoi(PQcmdTuples(result));
-  PQclear(result);
+  const PgResult result(
+      PQexecParams(connection_,
+                   "UPDATE hyleon_task SET state=$1, result_uri=$2, error_message=$3, "
+                   "worker_pod=NULL WHERE task_id=$4 AND attempt=$5 AND worker_pod=$6 "
+                   "AND state='RUNNING'",
+                   6, nullptr, values.data(), nullptr, nullptr, 0),
+      connection_, PGRES_COMMAND_OK, "cannot finish task");
+  const int rows = std::stoi(PQcmdTuples(result.Get()));
   return rows == 1;
 }
 
@@ -326,21 +319,16 @@ std::optional<ServerlessTaskRecord> ServerlessTaskStore::CancelTask(const std::s
   const std::lock_guard lock(mutex_);
   EnsureConnected();
   const std::array<const char*, 2> values = {task_id.c_str(), reason.c_str()};
-  PGresult* const result =
+  const PgResult result(
       PQexecParams(connection_,
                    "UPDATE hyleon_task SET state='CANCELLED', error_message=$2, worker_pod=NULL "
                    "WHERE task_id=$1 AND state IN ('QUEUED','RUNNING') RETURNING *",
-                   2, nullptr, values.data(), nullptr, nullptr, 0);
-  if (PQresultStatus(result) != PGRES_TUPLES_OK) {
-    const std::string message = PQerrorMessage(connection_);
-    PQclear(result);
-    throw ServerlessTaskStoreError("cannot cancel task: " + message);
-  }
+                   2, nullptr, values.data(), nullptr, nullptr, 0),
+      connection_, PGRES_TUPLES_OK, "cannot cancel task");
   std::optional<ServerlessTaskRecord> task;
-  if (PQntuples(result) == 1) {
-    task = ReadTask(result, 0);
+  if (PQntuples(result.Get()) == 1) {
+    task = ReadTask(result.Get(), 0);
   }
-  PQclear(result);
   return task;
 }
 
@@ -359,15 +347,10 @@ bool ServerlessTaskStore::RequeueTask(const std::string& task_id, int attempt,
           : "UPDATE hyleon_task SET state='QUEUED', worker_pod=NULL, "
             "attempt=attempt+1 WHERE task_id=$1 AND attempt=$2 AND worker_pod=$3 "
             "AND state='RUNNING'";
-  PGresult* const result = PQexecParams(connection_, sql, worker_pod.empty() ? 2 : 3, nullptr,
-                                        values.data(), nullptr, nullptr, 0);
-  if (PQresultStatus(result) != PGRES_COMMAND_OK) {
-    const std::string message = PQerrorMessage(connection_);
-    PQclear(result);
-    throw ServerlessTaskStoreError("cannot requeue task: " + message);
-  }
-  const int rows = std::stoi(PQcmdTuples(result));
-  PQclear(result);
+  const PgResult result(PQexecParams(connection_, sql, worker_pod.empty() ? 2 : 3, nullptr,
+                                     values.data(), nullptr, nullptr, 0),
+                        connection_, PGRES_COMMAND_OK, "cannot requeue task");
+  const int rows = std::stoi(PQcmdTuples(result.Get()));
   return rows == 1;
 }
 
