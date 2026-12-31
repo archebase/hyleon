@@ -54,8 +54,7 @@ TEST_CASE("S3 manifest version lookup and open cost", "[fragment_cache_s3_benchm
     const auto bucket_start = uri.find("://");
     const auto bucket_end = uri.find('/', bucket_start + 3);
     const auto bucket = uri.substr(bucket_start + 3, bucket_end - bucket_start - 3);
-    endpoint_value =
-        hyleon::storage::LanceEndpointWithBucket(endpoint_value, bucket);
+    endpoint_value = hyleon::storage::LanceEndpointWithBucket(endpoint_value, bucket);
   }
   std::array<const char*, 5> keys = {"aws_access_key_id", "aws_secret_access_key", "aws_region",
                                      "aws_endpoint", "aws_virtual_hosted_style_request"};

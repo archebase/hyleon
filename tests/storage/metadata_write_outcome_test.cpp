@@ -1,5 +1,5 @@
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/main/connection.hpp"

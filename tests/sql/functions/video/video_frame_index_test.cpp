@@ -64,8 +64,7 @@ TEST_CASE("zero and positive frame indexes are accepted by the shared guard",
   hyleon::sql::RequireNonNegativeFrameIndex(7);
   hyleon::sql::RequireNonNegativeFrameIndexes({0, 3, 7});
   hyleon::sql::RequireNonNegativeFrameIndexes({});
-  REQUIRE_THROWS_AS(hyleon::sql::RequireNonNegativeFrameIndex(-1),
-                    duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::RequireNonNegativeFrameIndex(-1), duckdb::InvalidInputException);
   REQUIRE_THROWS_AS(hyleon::sql::RequireNonNegativeFrameIndexes({0, -2}),
                     duckdb::InvalidInputException);
 }

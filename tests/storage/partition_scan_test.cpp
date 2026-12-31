@@ -19,20 +19,19 @@ TEST_CASE("literal partition filters produce generic bounds", "[partition_scan]"
 }
 
 TEST_CASE("partition scan selects intersecting leaves and marks full scan", "[partition_scan]") {
-  using ::hyleon::storage::LancePartitionLeaf;
   using ::hyleon::metadata::PartitionRange;
+  using ::hyleon::storage::LancePartitionLeaf;
   const std::vector<LancePartitionLeaf> leaves = {
       {{0, 100}, "p0"}, {{100, 200}, "p1"}, {{200, 300}, "p2"}};
   hyleon::storage::LancePartitionScanPlan plan;
   plan.leaves = leaves;
-  plan.selection =
-      hyleon::storage::SelectLancePartitionLeaves(plan.leaves, 110, 110);
+  plan.selection = hyleon::storage::SelectLancePartitionLeaves(plan.leaves, 110, 110);
   REQUIRE(!plan.selection.full_scan);
   REQUIRE((plan.selected_count() == 1));
   REQUIRE((plan.pruned_count() == 2));
   REQUIRE((plan.selection.selected[0].location == "p1"));
-  plan.selection = hyleon::storage::SelectLancePartitionLeaves(
-      plan.leaves, std::nullopt, std::nullopt);
+  plan.selection =
+      hyleon::storage::SelectLancePartitionLeaves(plan.leaves, std::nullopt, std::nullopt);
   REQUIRE(plan.selection.full_scan);
   REQUIRE((plan.selected_count() == 3));
   REQUIRE((plan.pruned_count() == 0));

@@ -15,20 +15,20 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/types.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
-#include "hyleon/extension/session_option.hpp"
-#include "hyleon/sql/functions/function_type_list.hpp"
-#include "hyleon/sql/functions/library_path.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/failure/exception_classify.hpp"
+#include "hyleon/extension/session_option.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/metadata/metadata_write_policy.hpp"
 #include "hyleon/pgwire/server_diagnostics.hpp"
+#include "hyleon/sql/functions/function_type_list.hpp"
+#include "hyleon/sql/functions/library_path.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;
 using namespace hyleon::extension;
@@ -228,9 +228,9 @@ bool IsTableReturn(const std::string& return_type) {
 void DropShadowMacro(ClientContext& context, const std::string& name);
 
 std::string ShadowCatalog(ClientContext& context) {
-  auto configured = hyleon::extension::ReadOptionText(
-      context, ::hyleon::sql::HYLEON_FUNCTION_OPTIONS(),
-      ::hyleon::sql::kHyleonFunctionOptionDefaultCatalog);
+  auto configured =
+      hyleon::extension::ReadOptionText(context, ::hyleon::sql::HYLEON_FUNCTION_OPTIONS(),
+                                        ::hyleon::sql::kHyleonFunctionOptionDefaultCatalog);
   if (!configured.empty()) {
     return configured;
   }
@@ -352,8 +352,7 @@ vector<RegisteredOverload> LoadDeclared(ClientContext& context, const Declaratio
 
 void RegisterFunction(ClientContext& context, const Declaration& declaration) {
   auto& store = GetMetadataStore(context);
-  const auto path =
-      ::hyleon::sql::ResolveLibraryPath(context, declaration.library);
+  const auto path = ::hyleon::sql::ResolveLibraryPath(context, declaration.library);
   const auto content_digest = ::hyleon::sql::DigestOfFile(context, path);
   const auto registered = LoadDeclared(context, declaration, path, content_digest);
   ShadowUndeclaredFunctions(context, registered);
@@ -673,14 +672,12 @@ void RegisterHyleonFunctionStatements(ExtensionLoader& loader) {
 
 void RegisterHyleonFunctionOptions(DatabaseInstance& db) {
   auto& config = DBConfig::GetConfig(db);
-  hyleon::extension::RegisterSessionOptions(
-      config, ::hyleon::sql::HYLEON_FUNCTION_OPTIONS());
+  hyleon::extension::RegisterSessionOptions(config, ::hyleon::sql::HYLEON_FUNCTION_OPTIONS());
 }
 
 bool ReplayFunction(ClientContext& context, ::hyleon::metadata::FunctionInfo& function,
                     ::hyleon::metadata::MetadataStore& store) {
-  const auto path =
-      ::hyleon::sql::ResolveLibraryPath(context, function.library);
+  const auto path = ::hyleon::sql::ResolveLibraryPath(context, function.library);
   const auto content_digest = ::hyleon::sql::DigestOfFile(context, path);
   const bool changed = content_digest != function.content_digest;
   Declaration declaration;

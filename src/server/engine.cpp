@@ -19,8 +19,6 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 
-#include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/sql/cache_config.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/common/text/sql_quote.hpp"
@@ -33,6 +31,8 @@
 #include "hyleon/pgwire/server_diagnostics.hpp"
 #include "hyleon/server/config.hpp"
 #include "hyleon/server/startup.hpp"
+#include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/storage/sql/cache_config.hpp"
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
@@ -65,8 +65,8 @@ std::string BuildAttachSql(const metadata::CatalogInfo& catalog) {
   return "ATTACH IF NOT EXISTS " + duckdb::SQLString::ToString(catalog.location) + " AS " +
          duckdb::SQLQuotedIdentifier::ToString(catalog.name) +
          " (TYPE LANCE, READ_ONLY false, LANCE_READ_ONLY " +
-         std::string(::hyleon::common::BoolText(catalog.ReadOnly())) +
-         ", HYLEON_CATALOG_ID " + std::to_string(catalog.id) + ");";
+         std::string(::hyleon::common::BoolText(catalog.ReadOnly())) + ", HYLEON_CATALOG_ID " +
+         std::to_string(catalog.id) + ");";
 }
 
 std::string BuildGrammarSetupSql(const std::vector<std::string>& extensions) {

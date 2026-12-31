@@ -2,10 +2,6 @@
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "hyleon/sql/operators/expr_ir.hpp"
-#include "hyleon/sql/operators/pushdown_guard.hpp"
-#include "hyleon/storage/ffi/probe_guard.hpp"
-#include "hyleon/storage/lance_common.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -18,6 +14,10 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/table_filter.hpp"
+#include "hyleon/sql/operators/expr_ir.hpp"
+#include "hyleon/sql/operators/pushdown_guard.hpp"
+#include "hyleon/storage/ffi/probe_guard.hpp"
+#include "hyleon/storage/lance_common.hpp"
 
 #include <array>
 #include <cstddef>

@@ -202,26 +202,26 @@ void RunErrorChecks(hyleon_handle* handle) {
 
   std::string caught;
   auto record = [&](const std::string& message) { caught = message; };
-  Expect(::hyleon::c_api::AbiBoundary<int>(
-             "hyleon_execute", record, 1, []() -> int { throw std::bad_alloc(); }) == 1,
+  Expect(::hyleon::c_api::AbiBoundary<int>("hyleon_execute", record, 1,
+                                           []() -> int { throw std::bad_alloc(); }) == 1,
          "an out of memory exception returns the failure code");
   Expect(caught == "hyleon_execute: out of memory",
          "an out of memory exception names the operation");
   Expect(
-      ::hyleon::c_api::AbiBoundary<int>(
-          "hyleon_prepare", record, 1, []() -> int { throw std::logic_error("the detail"); }) == 1,
+      ::hyleon::c_api::AbiBoundary<int>("hyleon_prepare", record, 1,
+                                        []() -> int { throw std::logic_error("the detail"); }) == 1,
       "a standard exception returns the failure code");
   Expect(caught == "hyleon_prepare: the detail",
          "a standard exception names the operation and keeps the detail");
   Expect(::hyleon::c_api::AbiBoundary<int>("hyleon_bind_blob", record, 1,
-                                                       []() -> int { throw 42; }) == 1,
+                                           []() -> int { throw 42; }) == 1,
          "an unknown exception returns the failure code");
   Expect(caught == "hyleon_bind_blob: the operation failed without a reason",
          "an unknown exception names the operation");
   caught.clear();
-  Expect(::hyleon::c_api::AbiBoundary<int>("hyleon_open", record, 7,
-                                                       []() -> int { return 3; }) == 3,
-         "a body that does not throw keeps its return value");
+  Expect(
+      ::hyleon::c_api::AbiBoundary<int>("hyleon_open", record, 7, []() -> int { return 3; }) == 3,
+      "a body that does not throw keeps its return value");
   Expect(caught.empty(), "a body that does not throw records no error");
 
   error = nullptr;

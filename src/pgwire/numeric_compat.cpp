@@ -539,8 +539,7 @@ std::optional<Replacement> MatchIntegralDifference(const SqlTokens& tokens, size
   }
   const size_t scale = divisor->coefficient.size() - 1;
   std::string text = "decimal_division(CAST((" +
-                     ::hyleon::common::HelperFunctionSql("__hyleon_integral_numeric") +
-                     "((";
+                     ::hyleon::common::HelperFunctionSql("__hyleon_integral_numeric") + "((";
   text.append(*a)
       .append(")) - ")
       .append(::hyleon::common::HelperFunctionSql("__hyleon_integral_numeric"))

@@ -375,9 +375,8 @@ void ExplainTreeRenderer::ApplyDetailPolicy(TreeNode& node) {
     if (!IsSummaryDetail(node.display_name, detail.label)) {
       continue;
     }
-    auto value = detail.label == metric_label::kPath
-                     ? ::hyleon::common::PathBasename(detail.value)
-                     : detail.value;
+    auto value = detail.label == metric_label::kPath ? ::hyleon::common::PathBasename(detail.value)
+                                                     : detail.value;
     summary.push_back({detail.label, std::move(value)});
   }
   node.details = std::move(summary);
@@ -471,8 +470,7 @@ void ExplainTreeRenderer::RenderDetails(const TreeNode& node, BaseTreeRenderer& 
       break;
     }
     ss << ", ";
-    auto value =
-        ::hyleon::common::TruncateWithEllipsis(detail.value, max_detail_value_width_);
+    auto value = ::hyleon::common::TruncateWithEllipsis(detail.value, max_detail_value_width_);
     ss.Render(FormatDetail(detail.label, value), TreeRenderType::VALUE);
     rendered++;
   }
@@ -484,8 +482,7 @@ void ExplainTreeRenderer::RenderDetails(const TreeNode& node, BaseTreeRenderer& 
       continue;
     }
     ss << ", ";
-    auto value =
-        ::hyleon::common::TruncateWithEllipsis(detail.value, max_detail_value_width_);
+    auto value = ::hyleon::common::TruncateWithEllipsis(detail.value, max_detail_value_width_);
     ss.Render(FormatDetail(detail.label, value), TreeRenderType::VALUE);
   }
 }

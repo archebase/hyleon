@@ -4,11 +4,11 @@
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
-#include "hyleon/common/failure/errors.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
 
 using namespace hyleon::storage;
 using namespace ::hyleon::common;

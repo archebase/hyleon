@@ -1,11 +1,11 @@
 #include "catch.hpp"
 
 #include "duckdb/common/enums/expression_type.hpp"
-#include "hyleon/sql/operators/pushdown_guard.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "hyleon/sql/operators/pushdown_guard.hpp"
 
 using namespace hyleon::sql;
 

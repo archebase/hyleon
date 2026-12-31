@@ -289,8 +289,8 @@ private:
   [[nodiscard]] MetadataTransactionState TransactionState();
   [[nodiscard]] std::string PgErrorMessage();
   [[nodiscard]] static std::string PgSqlState(PGresult* result);
-  [[nodiscard]] static ::hyleon::common::FailureReport PgFailure(
-      std::string_view sqlstate, const std::string& detail);
+  [[nodiscard]] static ::hyleon::common::FailureReport PgFailure(std::string_view sqlstate,
+                                                                 const std::string& detail);
   ::hyleon::common::FailureReport CleanupTransaction();
   ::hyleon::common::FailureReport RollbackTransaction();
   bool TryExecute(const std::string& sql, std::string& failure);

@@ -14,13 +14,13 @@
 #include <system_error>
 #include <utility>
 #include "duckdb/common/string_util.hpp"
-#include "hyleon/storage/storage_path.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "httplib.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/common/text/uri.hpp"
 #include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/storage/storage_path.hpp"
 using namespace ::duckdb;
 namespace hyleon::storage {
 
@@ -41,8 +41,8 @@ bool SplitLanceLocationScheme(const string& uri, LanceLocationScheme& out) {
     out.location = uri;
     return false;
   }
-  out.prefix = string(::hyleon::common::UriSchemeOf(uri)) +
-               string(::hyleon::common::kUriSchemeSeparator);
+  out.prefix =
+      string(::hyleon::common::UriSchemeOf(uri)) + string(::hyleon::common::kUriSchemeSeparator);
   out.location = uri.substr(out.prefix.size());
   return true;
 }
@@ -430,8 +430,7 @@ void RemoveLanceCatalogDatasets(ClientContext& context, const LanceCatalogOwners
   };
   auto belongs_to_another_database = [&](const string& directory) {
     auto recorded_owner = ReadLanceCatalogOwnerFile(context, directory);
-    return !recorded_owner.empty() &&
-           !::hyleon::common::EqualFold(recorded_owner, owned.owner);
+    return !recorded_owner.empty() && !::hyleon::common::EqualFold(recorded_owner, owned.owner);
   };
 
   vector<string> schema_directories;
@@ -521,8 +520,7 @@ bool TryParseHttpSourceUrl(const string& uri, HttpSourceUrl& out, string& error)
     return false;
   }
   if (!::hyleon::common::UriIsHttpScheme(uri)) {
-    error =
-        "scheme \"" + string(::hyleon::common::UriSchemeOf(uri)) + "\" is not http or https";
+    error = "scheme \"" + string(::hyleon::common::UriSchemeOf(uri)) + "\" is not http or https";
     return false;
   }
   ::hyleon::common::UriParts parts;

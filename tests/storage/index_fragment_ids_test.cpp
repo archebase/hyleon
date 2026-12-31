@@ -2,9 +2,9 @@
 #include "catch.hpp"
 
 #include "duckdb.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 
@@ -22,8 +22,7 @@ template <typename Callback>
 void InTransaction(PlanFixture& fixture, Callback&& callback) {
   auto& connection = fixture.Db();
   connection.context->RunFunctionInTransaction([&]() {
-    std::forward<Callback>(callback)(
-        hyleon::storage::GetMetadataStore(*connection.context));
+    std::forward<Callback>(callback)(hyleon::storage::GetMetadataStore(*connection.context));
   });
 }
 

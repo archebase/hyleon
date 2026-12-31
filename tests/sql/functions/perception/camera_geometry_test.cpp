@@ -8,8 +8,8 @@
 #include <stdexcept>
 
 #include "catch.hpp"
-#include "hyleon/types/hyleon_types.hpp"
 #include "hyleon/testing/image_fixture.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 using namespace hyleon::media;
 using namespace hyleon::types;
 using namespace ::hyleon::testing;

@@ -1,8 +1,8 @@
 #include "ai_assertions.hpp"
 
+#include "hyleon/common/json/json_support.hpp"
 #include "hyleon/sql/functions/ai_internal.hpp"
 #include "hyleon/sql/functions/ai_provider_gate.hpp"
-#include "hyleon/common/json/json_support.hpp"
 #include "hyleon/testing/plan_assertions.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
@@ -1101,9 +1101,8 @@ TEST_CASE("concurrent gateway lookups do not serialize behind other providers", 
       workers.emplace_back([&names, &sink, lookups_per_thread, thread]() {
         int64_t local = 0;
         for (int64_t lookup = 0; lookup < lookups_per_thread; lookup++) {
-          local += static_cast<int64_t>(hyleon::sql::AIProviderGate::For(
-                                            names[(lookup + thread) % names.size()])
-                                            ->Limit());
+          local += static_cast<int64_t>(
+              hyleon::sql::AIProviderGate::For(names[(lookup + thread) % names.size()])->Limit());
         }
         sink.fetch_add(local);
       });
@@ -1129,8 +1128,7 @@ TEST_CASE("concurrent gateway lookups do not serialize behind other providers", 
 }
 
 TEST_CASE("setting the same provider limit again does not rewrite the gate", "[ai_assertions]") {
-  auto gate =
-      hyleon::sql::AIProviderGate::For("http://127.0.0.1:1/limit-write-provider");
+  auto gate = hyleon::sql::AIProviderGate::For("http://127.0.0.1:1/limit-write-provider");
   REQUIRE((gate->Limit() == 0));
 
   gate->SetLimit(3);

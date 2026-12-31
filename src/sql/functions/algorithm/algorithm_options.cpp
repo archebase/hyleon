@@ -2,9 +2,9 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "hyleon/extension/session_option.hpp"
 #include "duckdb/main/config.hpp"
 #include "hyleon/common/text/string_util.hpp"
+#include "hyleon/extension/session_option.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace ::hyleon::common;

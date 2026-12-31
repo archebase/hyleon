@@ -14,9 +14,9 @@
 #include "duckdb.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "hyleon/sql/functions/video_gop_split.hpp"
-#include "hyleon/media/h264_nal.hpp"
 #include "duckdb/hyleon_extension.hpp"
+#include "hyleon/media/h264_nal.hpp"
+#include "hyleon/sql/functions/video_gop_split.hpp"
 
 #include "../mcap/mcap_test_support.hpp"
 #include "hyleon/pgwire/temp_file.hpp"

@@ -16,7 +16,6 @@ class DataChunk;
 class Vector;
 }
 
-
 namespace hyleon::types {
 using namespace ::duckdb;
 

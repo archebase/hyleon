@@ -382,7 +382,8 @@ bool HandleFrontendMessage(char type, const std::string& payload, Session& sessi
         return false;
     }
   } catch (const ProtocolError& protocol_error) {
-    AppendErrorResponse(out, {kSeverityError, hyleon::common::kProtocolViolation, protocol_error.what()});
+    AppendErrorResponse(
+        out, {kSeverityError, hyleon::common::kProtocolViolation, protocol_error.what()});
     if (type == 'Q') {
       AppendReadyForQuery(out, session.StatusByte());
     } else {
@@ -453,8 +454,8 @@ void ServeMessages(int client_fd, Session& session, SocketSink& sink, size_t max
         return;
       case PayloadOutcome::TooLarge:
         out.Clear();
-        AppendErrorResponse(
-            out, {kSeverityFatal, hyleon::common::kOutOfMemory, "the message could not be buffered"});
+        AppendErrorResponse(out, {kSeverityFatal, hyleon::common::kOutOfMemory,
+                                  "the message could not be buffered"});
         sink.Send(out);
         ::shutdown(client_fd, SHUT_RD);
         return;

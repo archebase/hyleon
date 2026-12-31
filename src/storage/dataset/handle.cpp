@@ -9,19 +9,19 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table/arrow.hpp"
-#include "hyleon/auth/access_control.hpp"
-#include "hyleon/storage/storage_path.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/qualified_name.hpp"
+#include "hyleon/auth/access_control.hpp"
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/common/text/identifier_char.hpp"
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/common/text/uri.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/storage/storage_path.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -33,12 +33,12 @@
 #include <utility>
 #include <vector>
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
-#include "hyleon/storage/ffi/arrow_compat.hpp"
-#include "hyleon/storage/sql/session_state.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "hyleon/common/failure/exception_classify.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/storage/ffi/arrow_compat.hpp"
+#include "hyleon/storage/sql/session_state.hpp"
 
 using namespace ::hyleon::common;
 using namespace ::hyleon::storage;
@@ -107,8 +107,7 @@ bool LanceFieldPathSegmentNeedsQuoting(const string& segment) {
   if (segment.empty()) {
     return true;
   }
-  return std::ranges::any_of(segment,
-                             [](char c) { return ::hyleon::common::IsIdentifierByte(c); });
+  return std::ranges::any_of(segment, [](char c) { return ::hyleon::common::IsIdentifierByte(c); });
 }
 
 string FormatLanceFieldPath(const vector<string>& segments) {
@@ -438,9 +437,9 @@ LanceDatasetHandle LanceOpenTableDataset(ClientContext& context, const LanceTabl
 
   string table_uri;
   auto dataset = LanceOpenDatasetInNamespace(context, target, cfg.table_id, table_uri);
-  out_display_uri = table_uri.empty() ? ::hyleon::common::JoinUrlPath(
-                                            cfg.endpoint_options.endpoint, cfg.table_id)
-                                      : table_uri;
+  out_display_uri = table_uri.empty()
+                        ? ::hyleon::common::JoinUrlPath(cfg.endpoint_options.endpoint, cfg.table_id)
+                        : table_uri;
   return dataset;
 }
 
@@ -533,13 +532,13 @@ vector<string> LancePrimaryKeyColumns(const vector<unique_ptr<Constraint>>& cons
 string LanceMemWalCompactionOptionsJson(bool retain_source_sstables) {
   if (retain_source_sstables) {
     return ::hyleon::common::JsonObjectElements({{"mem_wal_compaction", "true"},
-                                                       {"fragment_compaction", "false"},
-                                                       {"index_maintenance", "false"},
-                                                       {"retain_mem_wal_sstables", "true"}});
+                                                 {"fragment_compaction", "false"},
+                                                 {"index_maintenance", "false"},
+                                                 {"retain_mem_wal_sstables", "true"}});
   }
   return ::hyleon::common::JsonObjectElements({{"mem_wal_compaction", "true"},
-                                                     {"fragment_compaction", "false"},
-                                                     {"index_maintenance", "false"}});
+                                               {"fragment_compaction", "false"},
+                                               {"index_maintenance", "false"}});
 }
 
 void LanceInitializeMemWalForNewTable(void* dataset, const vector<string>& primary_key_columns) {

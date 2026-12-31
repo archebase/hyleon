@@ -1,8 +1,8 @@
 #include "hyleon/storage/sql/session_state.hpp"
 
+#include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
-#include "hyleon/common/text/bool_text.hpp"
 
 #include <atomic>
 #include <cstdint>

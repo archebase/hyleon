@@ -75,8 +75,7 @@ void RejectedLineBreakDelimiter(const std::string& sql) {
   CopyRequest statement;
   CopyError error;
   REQUIRE((ParseCopyStatement(sql, statement, error) == CopyParseOutcome::Rejected));
-  REQUIRE(
-      (error.sqlstate == std::string(::hyleon::common::kInvalidParameterValue)));
+  REQUIRE((error.sqlstate == std::string(::hyleon::common::kInvalidParameterValue)));
   REQUIRE((error.message.find("cannot be newline or carriage return") != std::string::npos));
 }
 
@@ -84,8 +83,7 @@ void RejectedLineBreakQuoteOrEscape(const std::string& sql, const std::string& e
   CopyRequest statement;
   CopyError error;
   REQUIRE((ParseCopyStatement(sql, statement, error) == CopyParseOutcome::Rejected));
-  REQUIRE(
-      (error.sqlstate == std::string(::hyleon::common::kInvalidParameterValue)));
+  REQUIRE((error.sqlstate == std::string(::hyleon::common::kInvalidParameterValue)));
   REQUIRE((error.message == expected_message));
 }
 
@@ -271,8 +269,7 @@ TEST_CASE("a COPY header option rejects a value outside the boolean spellings",
     CopyError error;
     const std::string sql = std::string("COPY t FROM STDIN (FORMAT csv, HEADER ") + spelling + ")";
     REQUIRE((ParseCopyStatement(sql, statement, error) == CopyParseOutcome::Rejected));
-    REQUIRE((error.sqlstate ==
-             std::string(::hyleon::common::kInvalidParameterValue)));
+    REQUIRE((error.sqlstate == std::string(::hyleon::common::kInvalidParameterValue)));
     REQUIRE((error.message.find("COPY header requires a Boolean value") != std::string::npos));
   }
   const CopyRequest without_value = Parsed("COPY t FROM STDIN (FORMAT csv, HEADER)");
@@ -700,8 +697,7 @@ TEST_CASE("a binary COPY keeps no rows when a later batch fails to insert",
                         "CREATE TABLE u (a INTEGER PRIMARY KEY, b VARCHAR)");
   session.Write(BinaryCopyRecords(300, 0, 300));
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kUniqueViolation)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kUniqueViolation)));
   REQUIRE(!session.Error().message.empty());
   auto counted = session.Query("SELECT count(*) FROM u");
   REQUIRE((counted->Collection().GetValue(0, 0).GetValue<int64_t>() == 0));
@@ -744,8 +740,7 @@ TEST_CASE("a binary COPY keeps no rows when a row before the first batch boundar
   CopyInSession session(CopyInto("t", CopyOptions::Format::Binary));
   session.Write(BinaryCopyRecords(10, 5));
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kBadCopyFileFormat)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((!session.Connection().context->HasActiveTransaction()));
   auto counted = session.Query("SELECT count(*) FROM t");
   REQUIRE((counted->Collection().GetValue(0, 0).GetValue<int64_t>() == 0));
@@ -784,8 +779,7 @@ TEST_CASE("a binary COPY keeps no rows when a timestamp is outside the range",
 
   session.Write(data);
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kDatetimeFieldOverflow)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kDatetimeFieldOverflow)));
   REQUIRE(!session.Error().message.empty());
   auto counted = session.Query("SELECT count(*) FROM t");
   REQUIRE((counted->Collection().GetValue(0, 0).GetValue<int64_t>() == 0));
@@ -803,8 +797,7 @@ TEST_CASE("a binary COPY rejects a field larger than the maximum size", "[pgwire
 
   session.Write(data);
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kBadCopyFileFormat)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "COPY field exceeds the maximum size of 1073741824 bytes"));
   auto counted = session.Query("SELECT count(*) FROM t");
   REQUIRE((counted->Collection().GetValue(0, 0).GetValue<int64_t>() == 0));
@@ -821,8 +814,7 @@ TEST_CASE("a binary COPY rejects a header extension larger than the maximum size
 
   session.Write(data);
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kBadCopyFileFormat)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message ==
            "COPY file header extension exceeds the maximum size of 1073741824 bytes"));
   auto counted = session.Query("SELECT count(*) FROM t");
@@ -836,8 +828,7 @@ TEST_CASE("a binary COPY rejects data that follows the EOF marker", "[pgwire_cop
   data += "trailing";
   session.Write(data);
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kBadCopyFileFormat)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "received copy data after EOF marker"));
   REQUIRE((!session.Connection().context->HasActiveTransaction()));
 
@@ -852,8 +843,7 @@ TEST_CASE("a binary COPY reports a short read as a truncated COPY", "[pgwire_cop
   data.resize(data.size() - 3);
   session.Write(data);
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kBadCopyFileFormat)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "unexpected EOF in COPY data"));
   REQUIRE((!session.Connection().context->HasActiveTransaction()));
 }
@@ -915,8 +905,7 @@ TEST_CASE("a binary COPY rolls back when the insert path throws", "[pgwire_copy_
 
   session.Write(data);
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kInvalidTextRepresentation)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kInvalidTextRepresentation)));
   REQUIRE((session.Error().message ==
            "Invalid Input Error: Failed to cast value: Could not convert string "
            "'abc' to INT32"));
@@ -948,8 +937,7 @@ TEST_CASE("a failed cleanup is merged through the single transaction failure ent
   const FailureReport uncommitted =
       MergeTransactionFailure(original, "COPY", cleanup, original.sqlstate);
   REQUIRE((uncommitted.message.find(cleanup.message) != std::string::npos));
-  REQUIRE((uncommitted.sqlstate ==
-           std::string(::hyleon::common::kSerializationFailure)));
+  REQUIRE((uncommitted.sqlstate == std::string(::hyleon::common::kSerializationFailure)));
 
   const FailureReport only_cleanup =
       MergeTransactionFailure(FailureReport{}, "COPY", cleanup, cleanup.sqlstate);
@@ -981,8 +969,7 @@ void RequireRollbackFailureMergedIntoCopyError(const CopyInSession& session) {
                                         "failed: ") != std::string::npos));
   REQUIRE((session.Error().message.find("cannot rollback - no transaction is active") !=
            std::string::npos));
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kNoActiveSqlTransaction)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kNoActiveSqlTransaction)));
 }
 
 void RequireNoRollbackLeftBehind(CopyInSession& session) {
@@ -1061,6 +1048,5 @@ TEST_CASE("E string escapes in the COPY options", "[pgwire_copy_options]") {
   CopyError legacy_error;
   REQUIRE((ParseCopyStatement("COPY t FROM STDIN CSV DELIMITER E'\\uD83D'", statement,
                               legacy_error) == CopyParseOutcome::Rejected));
-  REQUIRE(
-      (legacy_error.sqlstate == std::string(::hyleon::common::kSyntaxError)));
+  REQUIRE((legacy_error.sqlstate == std::string(::hyleon::common::kSyntaxError)));
 }

@@ -8,9 +8,9 @@
 #include <string_view>
 
 #include "duckdb/common/exception.hpp"
+#include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/media/h264_nal.hpp"
 #include "hyleon/media/h264_sps.hpp"
-#include "hyleon/common/bytes/little_endian.hpp"
 using namespace ::duckdb;
 using namespace hyleon::media;
 using namespace ::hyleon::common;

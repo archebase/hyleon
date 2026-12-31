@@ -16,20 +16,20 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "hyleon/extension/named_arguments.hpp"
 #include "hyleon/extension/value_row_emitter.hpp"
+#include "hyleon/media/ffmpeg_support.hpp"
+#include "hyleon/sql/functions/fmp4_encode.hpp"
 #include "hyleon/sql/functions/mcap_container.hpp"
 #include "hyleon/sql/functions/mcap_episode.hpp"
 #include "hyleon/sql/functions/mcap_family_reader.hpp"
 #include "hyleon/sql/functions/mcap_function_common.hpp"
 #include "hyleon/sql/functions/mcap_h264.hpp"
 #include "hyleon/sql/functions/mcap_time.hpp"
-#include "hyleon/sql/functions/fmp4_encode.hpp"
 #include "hyleon/sql/functions/video_decode.hpp"
-#include "hyleon/media/ffmpeg_support.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::sql;
@@ -704,8 +704,7 @@ void ImageFmp4Scan([[maybe_unused]] ClientContext& context, TableFunctionInput& 
     if (!has_row) {
       break;
     }
-    hyleon::extension::SetRowValues(output, produced, row,
-                                            ImageFmp4FunctionName(bind.role));
+    hyleon::extension::SetRowValues(output, produced, row, ImageFmp4FunctionName(bind.role));
     produced++;
   }
   output.SetChildCardinality(produced);

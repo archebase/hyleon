@@ -22,8 +22,7 @@ namespace {
 void ImagePixelsScalar(DataChunk& args, [[maybe_unused]] ExpressionState& state, Vector& result) {
   hyleon::extension::ForEachNonNullScalarRow(args, 2, result, [&](idx_t row) {
     auto image = hyleon::types::ReadImage(args, 0, row);
-    auto plane = hyleon::sql::DecodeImageToPlane(
-        image, hyleon::types::ReadString(args, 1, row));
+    auto plane = hyleon::sql::DecodeImageToPlane(image, hyleon::types::ReadString(args, 1, row));
     hyleon::types::WriteBlob(result, row, plane.data(), plane.size());
   });
 }
@@ -36,8 +35,8 @@ void ImageResizeScalar(DataChunk& args, [[maybe_unused]] ExpressionState& state,
     }
     const auto max_dim = hyleon::types::ReadBigInt(args, 1, row);
     const hyleon::media::ResizeOptions options{max_dim, quality};
-    auto resized = hyleon::sql::ResizeEncodedImage(
-        hyleon::types::ReadString(args, 0, row), options);
+    auto resized =
+        hyleon::sql::ResizeEncodedImage(hyleon::types::ReadString(args, 0, row), options);
     hyleon::types::WriteBlob(result, row, resized.data(), resized.size());
   });
 }

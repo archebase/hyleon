@@ -12,10 +12,10 @@
 
 #include "algorithm_mock_server.hpp"
 #include "duckdb.hpp"
-#include "hyleon/sql/functions/algorithm_framing.hpp"
-#include "hyleon/sql/functions/algorithm_jobs.hpp"
 #include "duckdb/hyleon_extension.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/sql/functions/algorithm_framing.hpp"
+#include "hyleon/sql/functions/algorithm_jobs.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 using namespace hyleon::sql;
 using namespace ::hyleon::common;
@@ -252,8 +252,7 @@ std::string PackU64(uint64_t value) {
 
 struct RawField {
   std::string name = "data";
-  hyleon::sql::AlgorithmFieldType type =
-      hyleon::sql::AlgorithmFieldType::STRING;
+  hyleon::sql::AlgorithmFieldType type = hyleon::sql::AlgorithmFieldType::STRING;
   uint64_t rows = 0;
   std::string body;
 };
@@ -297,9 +296,8 @@ std::string DecodeError(const std::string& encoded) {
   return {};
 }
 
-std::string EncodeError(
-    const AlgorithmMessage& message,
-    uint32_t max_row_bytes = hyleon::sql::kAlgorithmMaxRowBytes) {
+std::string EncodeError(const AlgorithmMessage& message,
+                        uint32_t max_row_bytes = hyleon::sql::kAlgorithmMaxRowBytes) {
   try {
     EncodeAlgorithmMessage(message, max_row_bytes);
   } catch (const duckdb::InvalidInputException& error) {
@@ -774,7 +772,6 @@ TEST_CASE("execute_job writes every column of a nine column answer", "[execute_j
 }
 
 TEST_CASE("the encoder and the decoder prescribe the same four frame bounds", "[execute_job]") {
-
   AlgorithmMessage wide_params;
   wide_params.params = std::string(kAlgorithmMaxParamsBytes + 1, 'p');
   REQUIRE((EncodeError(wide_params) == "algorithm params are 1048577 bytes, at most 1048576 fit"));

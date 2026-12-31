@@ -527,8 +527,7 @@ void StampSpreadUpdate(Vector* inputs, AggregateInputData& input,
   hyleon::types::BigIntColumnReader const depth(input_vectors[1]);
   hyleon::types::BigIntColumnReader const pose(input_vectors[2]);
   hyleon::types::DoubleColumnReader const parameter(input_vectors[3]);
-  const std::array<hyleon::types::BigIntColumnReader const*, 3> roles = {&video, &depth,
-                                                                                 &pose};
+  const std::array<hyleon::types::BigIntColumnReader const*, 3> roles = {&video, &depth, &pose};
   for (idx_t row = 0; row < count; row++) {
     auto& state = *states[row];
     CaptureParameter(state, parameter, row);

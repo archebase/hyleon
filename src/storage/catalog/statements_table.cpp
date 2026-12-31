@@ -32,11 +32,11 @@
 
 #include "hyleon/auth/access_control.hpp"
 
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
 #include "hyleon/common/text/sql_quote.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/metadata/metadata_write_policy.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
 
 #include <cstdint>
 #include <cstring>

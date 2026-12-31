@@ -2,8 +2,8 @@
 #include <cstdint>
 #include <mutex>
 
-#include "hyleon/sql/functions/ai_internal.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "hyleon/sql/functions/ai_internal.hpp"
 
 using namespace ::duckdb;
 namespace hyleon::sql {

@@ -10,8 +10,13 @@
 
 #include "hyleon/auth/access_control.hpp"
 
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/failure/exception_classify.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/extension/copy_options.hpp"
 #include "hyleon/extension/session_option.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/metadata/metadata_write_policy.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/dataset/dataset_cache.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"
@@ -22,11 +27,6 @@
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "hyleon/storage/transaction/write.hpp"
 #include "hyleon/storage/transaction/writer_sink.hpp"
-#include "hyleon/common/failure/errors.hpp"
-#include "hyleon/common/failure/exception_classify.hpp"
-#include "hyleon/common/text/ascii_case.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
-#include "hyleon/metadata/metadata_write_policy.hpp"
 
 #include <cstdint>
 #include <exception>
@@ -153,14 +153,14 @@ void LanceWriteCopyOptions([[maybe_unused]] ClientContext& context, CopyOptionsI
 void ApplyFragmentSizeSetting(ClientContext& context, LanceWriteBindData& bind_data) {
   const auto default_rows = kLanceDefaultMaxRowsPerFile;
   const auto rows = hyleon::extension::ReadSessionOptionValue(context, LANCE_OPTIONS(),
-                                                                      kLanceOptionMaxRowsPerFile)
+                                                              kLanceOptionMaxRowsPerFile)
                         .GetValue<uint64_t>();
   if (rows != 0 && bind_data.max_rows_per_file == default_rows) {
     bind_data.max_rows_per_file = rows;
   }
   const auto default_bytes = kLanceDefaultMaxBytesPerFile;
   const auto bytes = hyleon::extension::ReadSessionOptionValue(context, LANCE_OPTIONS(),
-                                                                       kLanceOptionMaxBytesPerFile)
+                                                               kLanceOptionMaxBytesPerFile)
                          .GetValue<uint64_t>();
   if (bytes != 0 && bind_data.max_bytes_per_file == default_bytes) {
     bind_data.max_bytes_per_file = bytes;
@@ -178,8 +178,8 @@ unique_ptr<FunctionData> LanceWriteBind(ClientContext& context, CopyFunctionBind
   bind_data->types = sql_types;
 
   const auto& info = input.info;
-  const auto mode = ::hyleon::common::FoldAscii(
-      kLanceWriteCopyOptions().Read(info, "mode", bind_data->mode));
+  const auto mode =
+      ::hyleon::common::FoldAscii(kLanceWriteCopyOptions().Read(info, "mode", bind_data->mode));
   if (mode != "create" && mode != "append" && mode != "overwrite") {
     throw BinderException("mode must be one of [create, append, overwrite]");
   }
@@ -384,8 +384,7 @@ namespace hyleon::testing {
 void LanceWriteWarnReplacedVersionsLeft(::duckdb::ClientContext& context,
                                         const std::string& dataset_path,
                                         const std::exception& error) {
-  ::hyleon::common::HyleonRethrowIfFatal(
-      error, ::hyleon::common::FailureGranularity::Row);
+  ::hyleon::common::HyleonRethrowIfFatal(error, ::hyleon::common::FailureGranularity::Row);
   DUCKDB_LOG_WARNING(context, "The versions of the replaced Lance dataset %s were left behind: %s",
                      dataset_path, error.what());
 }

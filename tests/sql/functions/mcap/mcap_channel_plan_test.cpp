@@ -43,10 +43,9 @@ const std::vector<hyleon::sql::McapFamily>& Families() {
   return families;
 }
 
-hyleon::sql::McapChannelSummary Channel(uint16_t channel_id,
-                                                            const std::string& topic,
-                                                            const std::string& schema_name,
-                                                            const std::string& message_encoding) {
+hyleon::sql::McapChannelSummary Channel(uint16_t channel_id, const std::string& topic,
+                                        const std::string& schema_name,
+                                        const std::string& message_encoding) {
   hyleon::sql::McapChannelSummary channel;
   channel.channel_id = channel_id;
   channel.schema_id = channel_id;
@@ -80,9 +79,8 @@ hyleon::sql::McapSummary MixedSummary() {
   return summary;
 }
 
-std::vector<hyleon::sql::McapTopic> LegacyTopics(
-    const hyleon::sql::McapSummary& summary,
-    hyleon::sql::McapFamily family) {
+std::vector<hyleon::sql::McapTopic> LegacyTopics(const hyleon::sql::McapSummary& summary,
+                                                 hyleon::sql::McapFamily family) {
   std::vector<hyleon::sql::McapTopic> topics;
   for (const auto& channel : summary.channels) {
     auto topic = hyleon::sql::TopicOf(channel);
@@ -93,12 +91,10 @@ std::vector<hyleon::sql::McapTopic> LegacyTopics(
   return topics;
 }
 
-std::vector<hyleon::sql::McapTopic> LegacyVideoTopics(
-    const hyleon::sql::McapSummary& summary) {
+std::vector<hyleon::sql::McapTopic> LegacyVideoTopics(const hyleon::sql::McapSummary& summary) {
   std::vector<hyleon::sql::McapTopic> topics;
   for (const auto& channel : summary.channels) {
-    if (!hyleon::sql::IsVideoTopic(
-            hyleon::sql::TopicOf(channel))) {
+    if (!hyleon::sql::IsVideoTopic(hyleon::sql::TopicOf(channel))) {
       continue;
     }
     topics.push_back(hyleon::sql::TopicOf(channel));
@@ -134,13 +130,11 @@ std::string SummarylessVideoContainer() {
     const auto index = static_cast<int64_t>(messages.size());
     std::string frame("\x00\x00\x00\x01", 4);
     frame.push_back(static_cast<char>(keyframe ? 0x65 : 0x41));
-    frame.append(static_cast<size_t>(hyleon::sql::kMcapRecordWindowBytes),
-                 static_cast<char>(0x88));
+    frame.append(static_cast<size_t>(hyleon::sql::kMcapRecordWindowBytes), static_cast<char>(0x88));
     messages.push_back(CompressedVideoMessage(
         {"/cam_0/compressed", 1000000000LL + index, static_cast<uint32_t>(index), frame}));
   }
-  return WithoutSummaryPointer(
-      hyleon::sql::WriteMcap(messages, "ros2", "hyleon"));
+  return WithoutSummaryPointer(hyleon::sql::WriteMcap(messages, "ros2", "hyleon"));
 }
 
 }
@@ -158,15 +152,13 @@ TEST_CASE("the channel plan picks what every family wants", "[mcap_channel_plan]
     }
     REQUIRE_FALSE((plan.Wants(7) && family != hyleon::sql::McapFamily::All));
   }
-  const hyleon::sql::McapChannelPlan video(
-      summary, hyleon::sql::McapFamily::Video);
+  const hyleon::sql::McapChannelPlan video(summary, hyleon::sql::McapFamily::Video);
   RequireSameTopics(video.topics, LegacyVideoTopics(summary));
 }
 
 TEST_CASE("the channel plan keeps the declared order of its channels", "[mcap_channel_plan]") {
   auto summary = MixedSummary();
-  const hyleon::sql::McapChannelPlan plan(
-      summary, hyleon::sql::McapFamily::All);
+  const hyleon::sql::McapChannelPlan plan(summary, hyleon::sql::McapFamily::All);
   REQUIRE((plan.topics.size() == summary.channels.size()));
   for (size_t index = 0; index < summary.channels.size(); index++) {
     REQUIRE((plan.topics[index].channel_id == summary.channels[index].channel_id));
@@ -203,21 +195,17 @@ TEST_CASE("a message view carries the timing fields and an owned payload of its 
 
 TEST_CASE("a summary that cannot drive chunk reads plans a whole-file scan",
           "[mcap_channel_plan]") {
-  const auto listing = hyleon::sql::McapChannelPlan(
-      MixedSummary(), hyleon::sql::McapFamily::All);
+  const auto listing = hyleon::sql::McapChannelPlan(MixedSummary(), hyleon::sql::McapFamily::All);
   REQUIRE_FALSE(listing.whole_file);
 
   hyleon::sql::McapSummary no_chunks;
   no_chunks.has_summary = true;
   no_chunks.channels = MixedSummary().channels;
-  REQUIRE(hyleon::sql::McapChannelPlan(
-              no_chunks, hyleon::sql::McapFamily::All)
-              .whole_file);
+  REQUIRE(hyleon::sql::McapChannelPlan(no_chunks, hyleon::sql::McapFamily::All).whole_file);
   REQUIRE_FALSE(hyleon::sql::McapChannelPlan::CoversOnlyChunks(no_chunks));
 
   const hyleon::sql::McapSummary empty;
-  const hyleon::sql::McapChannelPlan unannounced(
-      empty, hyleon::sql::McapFamily::All);
+  const hyleon::sql::McapChannelPlan unannounced(empty, hyleon::sql::McapFamily::All);
   REQUIRE(unannounced.whole_file);
   REQUIRE(unannounced.topics.empty());
   REQUIRE(unannounced.wanted.empty());
@@ -262,13 +250,13 @@ TEST_CASE("a summaryless video file is scanned once on the access unit path",
 
   const auto object_size = hyleon::sql::McapObjectSize(location);
   uint64_t scans = 0;
-  hyleon::sql::VisitMcapObjectRecords(
-      location, object_size, [&](const hyleon::sql::McapRecord& record) {
-        if (record.kind == hyleon::sql::McapRecord::Kind::Message) {
-          scans++;
-        }
-        return true;
-      });
+  hyleon::sql::VisitMcapObjectRecords(location, object_size,
+                                      [&](const hyleon::sql::McapRecord& record) {
+                                        if (record.kind == hyleon::sql::McapRecord::Kind::Message) {
+                                          scans++;
+                                        }
+                                        return true;
+                                      });
   const auto messages = scans;
 
   hyleon::sql::McapAccessUnitReader reader(location, summary);
@@ -290,8 +278,7 @@ void RequireWholeFileScanCounts(const hyleon::sql::McapWholeFileScan& scan) {
   REQUIRE(scan.has_statistics);
 }
 
-void RequireEpisodeCounts(const hyleon::sql::McapEpisode& episode,
-                          uint64_t messages,
+void RequireEpisodeCounts(const hyleon::sql::McapEpisode& episode, uint64_t messages,
                           const std::vector<hyleon::sql::McapTopic>& declared) {
   REQUIRE((episode.MessageCount() == messages));
   REQUIRE((episode.Topics().size() == declared.size()));
@@ -313,15 +300,14 @@ TEST_CASE("the shared whole-file scan records the same counts as the episode pat
   hyleon::storage::LanceObjectLocation location;
   location.uri = path;
   uint64_t messages = 0;
-  hyleon::sql::McapRecord::Kind last_kind =
-      hyleon::sql::McapRecord::Kind::Header;
-  const auto scan = hyleon::sql::ScanMcapWholeFile(
-      location, hyleon::sql::McapObjectSize(location),
-      [&](const hyleon::sql::McapWholeFileRecord& record) {
-        messages++;
-        last_kind = record.record->kind;
-        return true;
-      });
+  hyleon::sql::McapRecord::Kind last_kind = hyleon::sql::McapRecord::Kind::Header;
+  const auto scan =
+      hyleon::sql::ScanMcapWholeFile(location, hyleon::sql::McapObjectSize(location),
+                                     [&](const hyleon::sql::McapWholeFileRecord& record) {
+                                       messages++;
+                                       last_kind = record.record->kind;
+                                       return true;
+                                     });
   REQUIRE((messages == 3));
   REQUIRE((last_kind == hyleon::sql::McapRecord::Kind::Message));
   RequireWholeFileScanCounts(scan);
@@ -331,7 +317,6 @@ TEST_CASE("the shared whole-file scan records the same counts as the episode pat
   REQUIRE((declared[0].topic == "/cam_0/image_raw"));
 
   const hyleon::sql::McapEpisode episode(
-      location, std::make_shared<const hyleon::sql::McapSummary>(),
-      hyleon::sql::McapFamily::All);
+      location, std::make_shared<const hyleon::sql::McapSummary>(), hyleon::sql::McapFamily::All);
   RequireEpisodeCounts(episode, messages, declared);
 }

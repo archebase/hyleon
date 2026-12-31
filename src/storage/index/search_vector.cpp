@@ -11,6 +11,9 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/table_filter.hpp"
 
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/failure/exception_classify.hpp"
+#include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/extension/named_arguments.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/sql/operators/filter_ir.hpp"
@@ -22,9 +25,6 @@
 #include "hyleon/storage/index/search_common.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/sql/resolver.hpp"
-#include "hyleon/common/failure/errors.hpp"
-#include "hyleon/common/failure/exception_classify.hpp"
-#include "hyleon/common/text/bool_text.hpp"
 
 #include <cstdint>
 #include <exception>
@@ -112,11 +112,9 @@ unique_ptr<FunctionData> LanceSearchVectorBind(ClientContext& context,
   }
 
   auto result = make_uniq<LanceKnnBindData>();
-  result->vector_column =
-      hyleon::extension::ArgumentString(input, 1, "LanceSearchVectorBind");
-  result->query =
-      ParseQueryVector(hyleon::extension::Argument(input, 2, "LanceSearchVectorBind"),
-                       "lance_vector_search");
+  result->vector_column = hyleon::extension::ArgumentString(input, 1, "LanceSearchVectorBind");
+  result->query = ParseQueryVector(hyleon::extension::Argument(input, 2, "LanceSearchVectorBind"),
+                                   "lance_vector_search");
   result->namespace_filter = hyleon::extension::StringArgument(input, "filter", {});
 
   result->explain_verbose =

@@ -269,8 +269,7 @@ void RequireHybridSearchControls(PlanFixture& fixture, duckdb::Connection& db,
 
 void RequireNamespaceBackedSearch(duckdb::Connection& db) {
   const std::string attached = "search_ns.public.search_test_data";
-  Execute(db, "ATTACH '" + SourceDataset("tests/storage/data") +
-                  "' AS search_ns (TYPE LANCE)");
+  Execute(db, "ATTACH '" + SourceDataset("tests/storage/data") + "' AS search_ns (TYPE LANCE)");
   Execute(db, "USE search_ns");
   REQUIRE((ScalarCount(db, "SELECT count(*) FROM lance_fts('" + attached +
                                "', 'text', 'puppy', k = 10)") == 2));

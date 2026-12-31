@@ -227,8 +227,7 @@ private:
 namespace {
 
 bool StrictUniqueEnabled(ClientContext& context) {
-  return hyleon::extension::ReadOptionFlag(context, LANCE_OPTIONS(),
-                                                   kLanceStrictUniqueSetting);
+  return hyleon::extension::ReadOptionFlag(context, LANCE_OPTIONS(), kLanceStrictUniqueSetting);
 }
 
 string UniqueConstraintKeyColumns(const TableCatalogEntry& table, const UniqueConstraint& unique) {

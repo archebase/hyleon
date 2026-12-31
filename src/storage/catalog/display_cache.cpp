@@ -5,12 +5,12 @@
 #include <string>
 #include <vector>
 
-#include "hyleon/storage/catalog/display_cache.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/catalog_display.hpp"
+#include "hyleon/storage/catalog/display_cache.hpp"
 
 using namespace ::hyleon::storage;
 using namespace ::hyleon::common;
@@ -32,9 +32,9 @@ std::string SerializeFragmentsJson(const std::vector<FragmentDisplay>& fragments
     std::string row = "{";
     ::hyleon::common::JsonAppendObjectField(row, first, "fragment_id", fragment.fragment_id);
     ::hyleon::common::JsonAppendObjectField(row, first, "num_rows",
-                                                  optional_count(fragment.num_rows));
+                                            optional_count(fragment.num_rows));
     ::hyleon::common::JsonAppendObjectField(row, first, "disk_bytes",
-                                                  optional_count(fragment.disk_bytes));
+                                            optional_count(fragment.disk_bytes));
     row.push_back('}');
     json += row;
   }

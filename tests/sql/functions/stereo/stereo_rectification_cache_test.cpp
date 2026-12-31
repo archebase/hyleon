@@ -9,10 +9,10 @@
 #include "catch.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/types/value.hpp"
-#include "hyleon/types/hyleon_types.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 using namespace hyleon::types;
 using namespace ::hyleon::testing;
 
@@ -32,8 +32,7 @@ struct RectifiedPair {
   std::string error;
 };
 
-hyleon::types::ImageValue GrayFrame(int32_t width, int32_t height, Texture texture,
-                                            int32_t shift) {
+hyleon::types::ImageValue GrayFrame(int32_t width, int32_t height, Texture texture, int32_t shift) {
   hyleon::types::ImageValue image;
   image.width = width;
   image.height = height;
@@ -66,8 +65,7 @@ hyleon::types::ImageValue GrayFrame(int32_t width, int32_t height, Texture textu
   return image;
 }
 
-hyleon::types::CameraInfoValue Camera(int32_t index, bool right, int32_t width,
-                                              int32_t height) {
+hyleon::types::CameraInfoValue Camera(int32_t index, bool right, int32_t width, int32_t height) {
   hyleon::types::CameraInfoValue camera;
   camera.width = width;
   camera.height = height;
@@ -87,8 +85,8 @@ std::vector<duckdb::Value> TextureImages(int32_t width, int32_t height, bool mir
   for (int32_t index = 0; index < kDistinctCalibrations; index++) {
     const auto texture = static_cast<Texture>(index % kTextureCount);
     const int32_t shift = index / kTextureCount;
-    values.push_back(hyleon::types::MakeImage(
-        GrayFrame(width, height, texture, mirrored ? shift + 2 : shift)));
+    values.push_back(
+        hyleon::types::MakeImage(GrayFrame(width, height, texture, mirrored ? shift + 2 : shift)));
   }
   return values;
 }
@@ -141,8 +139,7 @@ RectifiedPair Rectify(int32_t width, int32_t height, bool single_thread) {
     INFO((prepared->HasError() ? prepared->GetError() : std::string("ok")));
     REQUIRE((!prepared->HasError()));
     auto result = prepared->Execute(
-        duckdb::Value::LIST(hyleon::types::ImageType(),
-                            TextureImages(width, height, false)),
+        duckdb::Value::LIST(hyleon::types::ImageType(), TextureImages(width, height, false)),
         duckdb::Value::LIST(hyleon::types::ImageType(), TextureImages(width, height, true)),
         duckdb::Value::LIST(hyleon::types::CameraInfoType(), Cameras(width, height, false)),
         duckdb::Value::LIST(hyleon::types::CameraInfoType(), Cameras(width, height, true)));

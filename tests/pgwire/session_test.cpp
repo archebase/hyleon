@@ -1054,8 +1054,7 @@ namespace {
 void RequireDataRowHeader(const std::string& data, size_t field_count) {
   REQUIRE((data[0] == 'D'));
   const auto message_length = static_cast<uint32_t>(data.size() - 1);
-  REQUIRE(
-      (data[1] == static_cast<char>(::hyleon::common::ReadBigEndianU32(data, 1) >> 24U)));
+  REQUIRE((data[1] == static_cast<char>(::hyleon::common::ReadBigEndianU32(data, 1) >> 24U)));
   REQUIRE((static_cast<uint8_t>(data[4]) == (message_length & 0xFFU)));
   REQUIRE((WireInt16(data, 5) == static_cast<int16_t>(field_count)));
 }

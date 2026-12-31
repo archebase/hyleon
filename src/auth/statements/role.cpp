@@ -13,21 +13,21 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types.hpp"
-#include "hyleon/auth/access_control.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "hyleon/auth/access_control.hpp"
+#include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/scram.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;
 using namespace hyleon::extension;
@@ -36,7 +36,6 @@ using namespace ::hyleon::pgwire;
 #include "../detail/role_statements_internal.hpp"
 
 namespace hyleon::auth {
-
 
 using ::hyleon::metadata::MetadataError;
 using ::hyleon::metadata::MetadataStore;
@@ -360,8 +359,6 @@ std::string ObjectDescription(const HyleonRoleParseData& data) {
   name += data.table;
   return type + " " + name;
 }
-
-
 
 TableFunction HyleonCreateRoleTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::BOOLEAN,

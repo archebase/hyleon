@@ -9,9 +9,9 @@
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/types/value.hpp"
-#include "hyleon/extension/integer_value.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
+#include "hyleon/extension/integer_value.hpp"
 
 namespace hyleon::extension {
 using namespace ::duckdb;

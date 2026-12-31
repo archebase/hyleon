@@ -1,8 +1,8 @@
 #include "catch.hpp"
 
 #include <string>
-#include "hyleon/storage/storage_path.hpp"
 #include "hyleon/common/text/string_util.hpp"
+#include "hyleon/storage/storage_path.hpp"
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 

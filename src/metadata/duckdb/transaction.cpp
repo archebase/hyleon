@@ -47,8 +47,7 @@ duckdb::shared_ptr<duckdb::DuckDB> OpenMetadataDatabase(const std::string& path)
     throw MetadataError(OpenMetadataDatabaseFailure(path, error.what()));
   } catch (...) {
     throw MetadataError(OpenMetadataDatabaseFailure(
-        path,
-        ::hyleon::common::DescribeCaughtException("the engine gave no reason").message));
+        path, ::hyleon::common::DescribeCaughtException("the engine gave no reason").message));
   }
   if (database == nullptr) {
     throw MetadataError("metadata: cannot open the DuckDB metadata database '" + path + "'");
@@ -367,13 +366,10 @@ bool DuckdbMetadataStore::RebuildConnection(std::string& failure) {
     broken_reason_.clear();
     return true;
   } catch (const std::exception& error) {
-    ::hyleon::common::RethrowIfFatal(error,
-                                              ::hyleon::common::FailureGranularity::Row);
-    failure =
-        ::hyleon::common::DescribeFailure(error, "the engine gave no reason").message;
+    ::hyleon::common::RethrowIfFatal(error, ::hyleon::common::FailureGranularity::Row);
+    failure = ::hyleon::common::DescribeFailure(error, "the engine gave no reason").message;
   } catch (...) {
-    failure =
-        ::hyleon::common::DescribeCaughtException("the engine gave no reason").message;
+    failure = ::hyleon::common::DescribeCaughtException("the engine gave no reason").message;
   }
   broken_reason_ =
       "metadata: the duckdb metadata connection cannot be restored after a failed transaction: " +
@@ -439,10 +435,10 @@ bool DuckdbMetadataStore::TryExecuteCommit(std::string& failure) {
     return true;
   }
   const ::hyleon::common::FailureReport reported =
-      result == nullptr ? ::hyleon::common::DescribeFailure(
-                              "the duckdb backend returned no result for " + std::string(statement))
-                        : ::hyleon::common::DescribeFailure(result->GetErrorObject(),
-                                                                     std::string(statement));
+      result == nullptr
+          ? ::hyleon::common::DescribeFailure("the duckdb backend returned no result for " +
+                                              std::string(statement))
+          : ::hyleon::common::DescribeFailure(result->GetErrorObject(), std::string(statement));
   failure = TransactionFailure(statement, reported.sqlstate, reported.message).message;
   return false;
 }

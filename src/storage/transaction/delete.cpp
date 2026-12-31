@@ -255,8 +255,7 @@ public:
   }
 
   unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext& context) const override {
-    LanceAuthorizeTableWrite(context, table, hyleon::auth::DeletePrivilege(context),
-                             "DELETE");
+    LanceAuthorizeTableWrite(context, table, hyleon::auth::DeletePrivilege(context), "DELETE");
     return make_uniq<LanceDeleteByRowIdsGlobalState>();
   }
 
@@ -426,8 +425,8 @@ public:
 
     state.emitted = true;
 
-    LanceAuthorizeTableWrite(context.client, table,
-                             hyleon::auth::DeletePrivilege(context.client), "DELETE");
+    LanceAuthorizeTableWrite(context.client, table, hyleon::auth::DeletePrivilege(context.client),
+                             "DELETE");
 
     LanceReserveAppendOnlyMemWalBase(context.client, table);
 

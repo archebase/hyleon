@@ -89,8 +89,7 @@ void WriteImageEpisode(const std::string& path) {
   WriteMcapFile(path, messages);
 }
 
-std::vector<hyleon::sql::McapMessage> ImageMessages(
-    const std::vector<int64_t>& log_times) {
+std::vector<hyleon::sql::McapMessage> ImageMessages(const std::vector<int64_t>& log_times) {
   std::vector<hyleon::sql::McapMessage> messages;
   messages.reserve(log_times.size());
   for (size_t index = 0; index < log_times.size(); index++) {

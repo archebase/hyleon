@@ -387,7 +387,8 @@ bool RejectMissingColumn(const std::vector<CopyTargetColumn>& columns, CopyError
 }
 
 bool RejectExtraColumn(CopyError& error) {
-  return RejectCopy(error, hyleon::common::kBadCopyFileFormat, "extra data after last expected column");
+  return RejectCopy(error, hyleon::common::kBadCopyFileFormat,
+                    "extra data after last expected column");
 }
 
 bool RejectCopyNullMarker(CopyError& error) {

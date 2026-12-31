@@ -5,10 +5,10 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
 
+#include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/storage/ffi/exception_runner.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
-#include "hyleon/common/text/ascii_case.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -403,9 +403,8 @@ string DescribeStreamNextFailure(const LanceStreamNextOutcome& outcome) {
 }
 
 bool ContainsAnyMarker(const string& text, const std::span<const char* const> markers) {
-  return std::ranges::any_of(markers, [&](const char* marker) {
-    return ::hyleon::common::ContainsFold(text, marker);
-  });
+  return std::ranges::any_of(
+      markers, [&](const char* marker) { return ::hyleon::common::ContainsFold(text, marker); });
 }
 
 }

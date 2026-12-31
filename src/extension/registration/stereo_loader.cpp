@@ -13,9 +13,9 @@
 #include "hyleon/storage/cache_eviction.hpp"
 #include "hyleon/storage/object_cache_generation.hpp"
 
+#include "hyleon/media/camera_geometry.hpp"
 #include "hyleon/sql/functions/image_decode.hpp"
 #include "hyleon/sql/functions/stereo_rectify.hpp"
-#include "hyleon/media/camera_geometry.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 
 #include "duckdb.hpp"
@@ -122,13 +122,11 @@ CalibrationInputs ReadCalibrationInputs(DataChunk& args, idx_t row) {
   FillArray(hyleon::media::RequireCameraIntrinsics(right_camera.k, "right camera k").Span(),
             inputs.K2, "right camera k");
   if (!left_camera.d.empty()) {
-    hyleon::types::RequireDoubleCount(left_camera.d.size(), distortion_length,
-                                              "left camera d");
+    hyleon::types::RequireDoubleCount(left_camera.d.size(), distortion_length, "left camera d");
     FillArray(left_camera.d, inputs.D1, "left camera d");
   }
   if (!right_camera.d.empty()) {
-    hyleon::types::RequireDoubleCount(right_camera.d.size(), distortion_length,
-                                              "right camera d");
+    hyleon::types::RequireDoubleCount(right_camera.d.size(), distortion_length, "right camera d");
     FillArray(right_camera.d, inputs.D2, "right camera d");
   }
   if (left_camera.p.size() != 12 || right_camera.p.size() != 12) {
@@ -141,9 +139,9 @@ CalibrationInputs ReadCalibrationInputs(DataChunk& args, idx_t row) {
   hyleon::media::RequireFiniteValues(inputs.K1, "left camera k");
   hyleon::media::RequireFiniteValues(inputs.K2, "right camera k");
   hyleon::media::RequireFiniteValues(std::span(inputs.D1).first(distortion_length),
-                                             "left camera d");
+                                     "left camera d");
   hyleon::media::RequireFiniteValues(std::span(inputs.D2).first(distortion_length),
-                                             "right camera d");
+                                     "right camera d");
   hyleon::media::RequireFiniteValues(left_camera.p, "left camera p");
   hyleon::media::RequireFiniteValues(right_camera.p, "right camera p");
   RequirePositiveFocal(inputs.K1, "left camera k");
@@ -252,15 +250,14 @@ RectificationGroup BuildRectificationGroup(const CalibrationInputs& inputs, int3
   const auto size = hyleon::sql::MakeStereoSize(width, height);
   RectificationGroup group;
   try {
-    const auto pose = hyleon::sql::RelativePoseFromProjection(
-        std::span<const double, 12>(inputs.P1.data(), 12),
-        std::span<const double, 12>(inputs.P2.data(), 12));
-    const auto rect = hyleon::sql::StereoRectifyPinhole(inputs.K1, inputs.K2,
-                                                                              pose.R, pose.T, size);
-    hyleon::sql::InitUndistortRectifyMap(
-        {inputs.K1, inputs.D1, rect.R1, rect.P1}, size, group.left, inputs.model);
-    hyleon::sql::InitUndistortRectifyMap(
-        {inputs.K2, inputs.D2, rect.R2, rect.P2}, size, group.right, inputs.model);
+    const auto pose =
+        hyleon::sql::RelativePoseFromProjection(std::span<const double, 12>(inputs.P1.data(), 12),
+                                                std::span<const double, 12>(inputs.P2.data(), 12));
+    const auto rect = hyleon::sql::StereoRectifyPinhole(inputs.K1, inputs.K2, pose.R, pose.T, size);
+    hyleon::sql::InitUndistortRectifyMap({inputs.K1, inputs.D1, rect.R1, rect.P1}, size, group.left,
+                                         inputs.model);
+    hyleon::sql::InitUndistortRectifyMap({inputs.K2, inputs.D2, rect.R2, rect.P2}, size,
+                                         group.right, inputs.model);
   } catch (const std::invalid_argument& error) {
     throw InvalidInputException("%s", error.what());
   }
@@ -286,9 +283,9 @@ RectificationGroupPtr RectificationGroupFor(const CalibrationInputs& inputs, int
   for (const auto& kept : cache.entries) {
     held_bytes += GroupBytes(*kept.second.group);
   }
-  const auto evicted = hyleon::storage::CacheEvictionCount(
-      {kRectificationCacheEntries, hyleon::storage::kUnboundedBytes, held_bytes,
-       cache.order.size()});
+  const auto evicted = hyleon::storage::CacheEvictionCount({kRectificationCacheEntries,
+                                                            hyleon::storage::kUnboundedBytes,
+                                                            held_bytes, cache.order.size()});
   for (std::size_t index = 0; index < evicted; index++) {
     cache.entries.erase(cache.order.front());
     cache.order.pop_front();
@@ -296,8 +293,7 @@ RectificationGroupPtr RectificationGroupFor(const CalibrationInputs& inputs, int
   return inserted.first->second.group;
 }
 
-void RemapInto(const hyleon::sql::GrayPlaneView& plane,
-               hyleon::sql::StereoSize size,
+void RemapInto(const hyleon::sql::GrayPlaneView& plane, hyleon::sql::StereoSize size,
                const hyleon::sql::RectificationMaps& maps, string& output) {
   const auto plane_bytes = static_cast<size_t>(size.width) * static_cast<size_t>(size.height);
   if (plane.size < plane_bytes) {
@@ -305,13 +301,12 @@ void RemapInto(const hyleon::sql::GrayPlaneView& plane,
                                 size.width, size.height, plane.size);
   }
   output.resize(plane_bytes);
-  hyleon::sql::Remap(const_data_ptr_cast(plane.data), size, maps,
-                                           data_ptr_cast(output.data()), size);
+  hyleon::sql::Remap(const_data_ptr_cast(plane.data), size, maps, data_ptr_cast(output.data()),
+                     size);
 }
 
 void RectifyRow(const CalibrationInputs& calibration, const hyleon::types::ImageValue& left,
-                const hyleon::types::ImageValue& right,
-                hyleon::types::ImageValue& left_image,
+                const hyleon::types::ImageValue& right, hyleon::types::ImageValue& left_image,
                 hyleon::types::ImageValue& right_image) {
   hyleon::media::ImageShapeOf(left, "the left IMAGE");
   hyleon::media::RequireSameImageShape(left, right, "both frames");
@@ -354,9 +349,8 @@ void StereoRectifyScalar(DataChunk& args, [[maybe_unused]] ExpressionState& stat
 void RegisterStereo(ExtensionLoader& loader) {
   loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
       "stereo_rectify",
-      {hyleon::types::ImageType(), hyleon::types::ImageType(),
-       hyleon::types::CameraInfoType(), hyleon::types::CameraInfoType(),
-       LogicalType::VARCHAR},
+      {hyleon::types::ImageType(), hyleon::types::ImageType(), hyleon::types::CameraInfoType(),
+       hyleon::types::CameraInfoType(), LogicalType::VARCHAR},
       StereoPairType(), StereoRectifyScalar));
 }
 

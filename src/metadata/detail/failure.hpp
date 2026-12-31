@@ -24,17 +24,18 @@ using ::hyleon::common::TransactionFailureSqlstate;
 using ::hyleon::common::TransactionStatementFailure;
 
 template <class Rollback>
-::hyleon::common::FailureReport CleanupTransactionFailure(
-    Rollback&& rollback, std::string_view transaction_name, std::string_view unreported_reason,
-    std::string& broken_reason) {
+::hyleon::common::FailureReport CleanupTransactionFailure(Rollback&& rollback,
+                                                          std::string_view transaction_name,
+                                                          std::string_view unreported_reason,
+                                                          std::string& broken_reason) {
   try {
     return std::forward<Rollback>(rollback)();
   } catch (...) {
     const std::exception_ptr thrown_error = std::current_exception();
     const ::hyleon::common::FailureReport thrown =
         ::hyleon::common::DescribeCaughtException(unreported_reason);
-    broken_reason = "metadata: " + ::hyleon::common::CleanupFailure(transaction_name) +
-                    ": " + thrown.message;
+    broken_reason =
+        "metadata: " + ::hyleon::common::CleanupFailure(transaction_name) + ": " + thrown.message;
     const ::hyleon::common::FailureReport cleanup{
         broken_reason, std::string(TransactionFailureSqlstate(thrown.sqlstate))};
     if (::hyleon::common::IsFatalException(thrown_error)) {
@@ -62,8 +63,7 @@ inline std::string DescribeCurrentException() {
   if (::hyleon::common::IsFatalException(thrown)) {
     std::rethrow_exception(thrown);
   }
-  return ::hyleon::common::DescribeCaughtException("metadata: the transaction body failed")
-      .message;
+  return ::hyleon::common::DescribeCaughtException("metadata: the transaction body failed").message;
 }
 
 inline std::string OpenMetadataDatabaseFailure(const std::string& path, const std::string& reason) {
@@ -114,8 +114,7 @@ inline MetadataError UnexpectedConstraintViolation(std::string_view what) {
 }
 
 inline MetadataError MetadataTransactionConflict() {
-  return {"metadata: transaction conflict",
-          ::hyleon::common::kSerializationFailure};
+  return {"metadata: transaction conflict", ::hyleon::common::kSerializationFailure};
 }
 
 inline MetadataError MetadataTransactionDisappearedBeforePrepare() {

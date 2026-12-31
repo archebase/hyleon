@@ -41,21 +41,21 @@ void DepthDecompressImageScalar(DataChunk& args, [[maybe_unused]] ExpressionStat
 void RegisterDepthFunctions(ExtensionLoader& loader) {
   const auto image_args = vector<LogicalType>{hyleon::types::ImageType()};
   const auto image_type = hyleon::types::ImageType();
-  loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
-      "depth_compress_rvl", image_args, LogicalType::BLOB,
-      DepthCompressImageScalar<DepthCodec::RVL>));
-  loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
-      "depth_compress_png", image_args, LogicalType::BLOB,
-      DepthCompressImageScalar<DepthCodec::PNG>));
-  loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
-      "depth_compress_ffv1", image_args, LogicalType::BLOB,
-      DepthCompressImageScalar<DepthCodec::FFV1>));
-  loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
-      "depth_decompress_rvl", {LogicalType::BLOB}, image_type,
-      DepthDecompressImageScalar<DepthCodec::RVL>));
-  loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
-      "depth_decompress_png", {LogicalType::BLOB}, image_type,
-      DepthDecompressImageScalar<DepthCodec::PNG>));
+  loader.RegisterFunction(
+      hyleon::extension::MakeScalarFunction("depth_compress_rvl", image_args, LogicalType::BLOB,
+                                            DepthCompressImageScalar<DepthCodec::RVL>));
+  loader.RegisterFunction(
+      hyleon::extension::MakeScalarFunction("depth_compress_png", image_args, LogicalType::BLOB,
+                                            DepthCompressImageScalar<DepthCodec::PNG>));
+  loader.RegisterFunction(
+      hyleon::extension::MakeScalarFunction("depth_compress_ffv1", image_args, LogicalType::BLOB,
+                                            DepthCompressImageScalar<DepthCodec::FFV1>));
+  loader.RegisterFunction(
+      hyleon::extension::MakeScalarFunction("depth_decompress_rvl", {LogicalType::BLOB}, image_type,
+                                            DepthDecompressImageScalar<DepthCodec::RVL>));
+  loader.RegisterFunction(
+      hyleon::extension::MakeScalarFunction("depth_decompress_png", {LogicalType::BLOB}, image_type,
+                                            DepthDecompressImageScalar<DepthCodec::PNG>));
   loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
       "depth_decompress_ffv1", {LogicalType::BLOB}, image_type,
       DepthDecompressImageScalar<DepthCodec::FFV1>));

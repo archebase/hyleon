@@ -15,6 +15,7 @@
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "hyleon/sql/functions/mcap_channel_plan.hpp"
 #include "hyleon/sql/functions/mcap_container.hpp"
 #include "hyleon/sql/functions/mcap_function_common.hpp"
@@ -22,7 +23,6 @@
 #include "hyleon/sql/functions/mcap_source.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;
 using namespace hyleon::types;

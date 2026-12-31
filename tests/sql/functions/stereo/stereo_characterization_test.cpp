@@ -6,11 +6,11 @@
 
 #include "catch.hpp"
 #include "duckdb/common/types/value.hpp"
-#include "hyleon/types/hyleon_types.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 using namespace hyleon::sql;
 using namespace hyleon::types;
 using namespace ::hyleon::testing;
@@ -58,8 +58,7 @@ hyleon::types::ImageValue Mono16Frame(int32_t step, unsigned char seed) {
   return image;
 }
 
-hyleon::types::CameraInfoValue Camera(const std::string& model, double baseline,
-                                              bool wide) {
+hyleon::types::CameraInfoValue Camera(const std::string& model, double baseline, bool wide) {
   hyleon::types::CameraInfoValue camera;
   camera.width = kWidth;
   camera.height = kHeight;
@@ -124,10 +123,10 @@ std::vector<std::string> ExecuteRow(const Eye& eye, const std::string& model) {
       "pair.left_rect.height, pair.left_rect.step, pair.left_rect.encoding "
       "FROM (SELECT stereo_rectify($1, $2, $3, $4, $5) AS pair) AS t");
   REQUIRE((!statement->HasError()));
-  auto result = statement->Execute(
-      hyleon::types::MakeImage(eye.left), hyleon::types::MakeImage(eye.right),
-      hyleon::types::MakeCameraInfo(eye.left_camera),
-      hyleon::types::MakeCameraInfo(eye.right_camera), duckdb::Value(model));
+  auto result =
+      statement->Execute(hyleon::types::MakeImage(eye.left), hyleon::types::MakeImage(eye.right),
+                         hyleon::types::MakeCameraInfo(eye.left_camera),
+                         hyleon::types::MakeCameraInfo(eye.right_camera), duckdb::Value(model));
   if (result->HasError()) {
     FAIL(result->GetError());
   }

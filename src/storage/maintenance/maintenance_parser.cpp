@@ -24,8 +24,12 @@
 #include "duckdb/planner/planner_extension.hpp"
 
 #include "hyleon/auth/access_control.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/common/json/json_support.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/sql/parser/statement_grammar.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/dataset/dataset_cache.hpp"
@@ -38,10 +42,6 @@
 #include "hyleon/storage/sql/dataset_name.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "hyleon/storage/sql/resolver.hpp"
-#include "hyleon/sql/parser/statement_grammar.hpp"
-#include "hyleon/common/json/json_support.hpp"
-#include "hyleon/common/text/ascii_case.hpp"
-#include "hyleon/common/text/bool_text.hpp"
 
 #include <cstdint>
 #include <string>
@@ -149,8 +149,7 @@ ParserExtension LanceMaintenanceParserExtension() {
 }
 void InitializeLanceMaintenancePlan() {
   hyleon::sql::InstallStatementParserExtension(
-      hyleon::sql::StatementParserExtension(LanceMaintenancePlan),
-      LanceMaintenancePlan);
+      hyleon::sql::StatementParserExtension(LanceMaintenancePlan), LanceMaintenancePlan);
 }
 
 namespace {

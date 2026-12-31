@@ -3,10 +3,10 @@
 #include "duckdb.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/sql/functions/mcap_codec.hpp"
 #include "hyleon/sql/functions/mcap_format.hpp"
 #include "hyleon/sql/functions/mcap_writer.hpp"
-#include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 
 #include <algorithm>
@@ -236,8 +236,7 @@ struct VideoMessageFields {
   std::string frame;
 };
 
-inline hyleon::sql::McapMessage CompressedVideoMessage(
-    const VideoMessageFields& fields) {
+inline hyleon::sql::McapMessage CompressedVideoMessage(const VideoMessageFields& fields) {
   hyleon::sql::McapMessage message;
   message.topic = fields.topic;
   message.schema_name = "foxglove.CompressedVideo";
@@ -246,8 +245,7 @@ inline hyleon::sql::McapMessage CompressedVideoMessage(
   message.log_time_ns = fields.log_time_ns;
   message.sequence = fields.sequence;
   message.sequence_set = true;
-  message.data = hyleon::sql::EncodeCompressedVideo(
-      {.format = "h264", .data = fields.frame});
+  message.data = hyleon::sql::EncodeCompressedVideo({.format = "h264", .data = fields.frame});
   return message;
 }
 
@@ -511,8 +509,8 @@ struct SchemaMessageFields {
   bool sequence_set = false;
 };
 
-inline hyleon::sql::McapMessage SchemaMessage(
-    const MessageSchema& schema, const SchemaMessageFields& fields) {
+inline hyleon::sql::McapMessage SchemaMessage(const MessageSchema& schema,
+                                              const SchemaMessageFields& fields) {
   hyleon::sql::McapMessage message;
   message.topic = fields.topic;
   message.schema_name = schema.name;

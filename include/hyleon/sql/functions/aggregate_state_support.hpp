@@ -12,8 +12,8 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/function/aggregate_function.hpp"
-#include "hyleon/types/hyleon_types.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 using namespace hyleon::types;
 
 namespace hyleon::sql {
@@ -107,8 +107,7 @@ void CopyItems(const ELEMENT* source, idx_t count, ELEMENT*& target, idx_t& targ
 }
 
 template <class STATE>
-void CaptureParameter(STATE& state, const hyleon::types::DoubleColumnReader& input,
-                      idx_t row) {
+void CaptureParameter(STATE& state, const hyleon::types::DoubleColumnReader& input, idx_t row) {
   if (state.parameter_set || input.IsNull(row)) {
     return;
   }

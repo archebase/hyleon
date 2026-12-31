@@ -44,8 +44,7 @@ int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out
           }
           if (duckdb_prepare(handle->connection, sql, &statement) == DuckDBError) {
             const char* text = statement != nullptr ? duckdb_prepare_error(statement) : nullptr;
-            RecordError(state, err,
-                        ::hyleon::c_api::OperationErrorText("hyleon_prepare", text));
+            RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_prepare", text));
             if (statement != nullptr) {
               duckdb_destroy_prepare(&statement);
             }
@@ -168,9 +167,8 @@ int hyleon_execute_prepared(hyleon_prepared* prepared, hyleon_result** out, char
         }
         if (duckdb_execute_prepared(prepared->statement, &result->result) == DuckDBError) {
           const char* text = duckdb_result_error(&result->result);
-          RecordError(
-              state, err,
-              ::hyleon::c_api::OperationErrorText("hyleon_execute_prepared", text));
+          RecordError(state, err,
+                      ::hyleon::c_api::OperationErrorText("hyleon_execute_prepared", text));
           duckdb_destroy_result(&result->result);
           delete result;
           return 1;

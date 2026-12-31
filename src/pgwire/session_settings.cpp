@@ -446,8 +446,8 @@ Session::SessionStatementOutcome Session::TrySessionOption(
     case SessionStatementKind::NotHandled:
       return SessionStatementOutcome::NotHandled;
     case SessionStatementKind::InvalidLiteral:
-      ReportError(hyleon::common::kInvalidParameterValue, "invalid escape sequence in a setting value",
-                  sink);
+      ReportError(hyleon::common::kInvalidParameterValue,
+                  "invalid escape sequence in a setting value", sink);
       return SessionStatementOutcome::Failed;
     case SessionStatementKind::AllSettings:
       return ApplyAllSessionSettings(analysis.keyword, sink, rows);
@@ -489,8 +489,8 @@ Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
   auto& setting = analysis.statement->Cast<duckdb::SetStatement>();
   const std::string_view canonical = analysis.canonical;
   if (analysis.local_scope && state_ != TransactionState::InTransaction) {
-    AppendNoticeResponse(
-        out_, {"WARNING", hyleon::common::kWarning, "SET LOCAL can only be used in transaction blocks"});
+    AppendNoticeResponse(out_, {"WARNING", hyleon::common::kWarning,
+                                "SET LOCAL can only be used in transaction blocks"});
     AppendCommandComplete(out_, SettingTag("SET"));
     return SessionStatementOutcome::Handled;
   }

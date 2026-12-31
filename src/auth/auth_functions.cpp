@@ -6,13 +6,13 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "hyleon/extension/value_row_emitter.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "hyleon/extension/value_row_emitter.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 #include <algorithm>
 #include <exception>

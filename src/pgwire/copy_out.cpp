@@ -436,7 +436,8 @@ Session::CopyOutcome Session::StartCopyOut(const CopyRequest& parsed, MessageSin
     if (close_failed) {
       std::error_code ignored;
       std::filesystem::remove(staged_path, ignored);
-      ReportError(hyleon::common::kIoError, "could not write file \"" + statement.path + "\"", sink);
+      ReportError(hyleon::common::kIoError, "could not write file \"" + statement.path + "\"",
+                  sink);
       return CopyOutcome::Failed;
     }
     std::error_code move_error;

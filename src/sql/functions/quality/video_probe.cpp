@@ -169,14 +169,12 @@ namespace {
 unique_ptr<FunctionData> VideoProbeBind(ClientContext& context, TableFunctionBindInput& input,
                                         vector<LogicalType>& return_types,
                                         vector<Identifier>& names) {
-  if (input.inputs.empty() ||
-      hyleon::extension::Argument(input, 0, "VideoProbeBind").IsNull()) {
+  if (input.inputs.empty() || hyleon::extension::Argument(input, 0, "VideoProbeBind").IsNull()) {
     throw InvalidInputException("video_probe needs a container path");
   }
   auto bind = make_uniq<VideoProbeBindData>();
-  bind->rows =
-      ProbeVideoStreams(context, FileSystem::GetFileSystem(context),
-                        hyleon::extension::ArgumentString(input, 0, "VideoProbeBind"));
+  bind->rows = ProbeVideoStreams(context, FileSystem::GetFileSystem(context),
+                                 hyleon::extension::ArgumentString(input, 0, "VideoProbeBind"));
   return_types = {LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::INTEGER,
                   LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::BIGINT,
                   LogicalType::DOUBLE,  LogicalType::DOUBLE};

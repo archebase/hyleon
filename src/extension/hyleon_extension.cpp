@@ -4,16 +4,16 @@
 #include "duckdb/hyleon_extension.hpp"
 
 #include "duckdb.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "hyleon/auth/auth_functions.hpp"
 #include "hyleon/auth/role_statements.hpp"
+#include "hyleon/pgwire/catalog_display.hpp"
 #include "hyleon/sql/functions/export_registration.hpp"
 #include "hyleon/sql/functions/function_statements.hpp"
 #include "hyleon/sql/functions/mcap_copy.hpp"
 #include "hyleon/sql/functions/mcap_functions.hpp"
 #include "hyleon/sql/functions/mp4_copy.hpp"
 #include "hyleon/storage/catalog/display.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-#include "hyleon/pgwire/catalog_display.hpp"
 #include "registration/ai_loader.hpp"
 #include "registration/algorithm_loader.hpp"
 #include "registration/blob_loader.hpp"
@@ -54,8 +54,7 @@ void HyleonExtension::Load(ExtensionLoader& loader) {
   hyleon::extension::RegisterQuality(loader);
   hyleon::extension::RegisterStereo(loader);
   hyleon::extension::RegisterExplain(loader);
-  ::hyleon::pgwire::SetCatalogDisplaySource(
-      hyleon::storage::CreateMetadataCatalogDisplaySource());
+  ::hyleon::pgwire::SetCatalogDisplaySource(hyleon::storage::CreateMetadataCatalogDisplaySource());
 }
 
 std::string HyleonExtension::Name() {

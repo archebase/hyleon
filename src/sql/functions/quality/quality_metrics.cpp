@@ -9,8 +9,8 @@
 #include <span>
 #include <vector>
 
-#include "hyleon/sql/functions/series_metrics.hpp"
 #include "hyleon/media/camera_geometry.hpp"
+#include "hyleon/sql/functions/series_metrics.hpp"
 using namespace ::duckdb;
 using namespace hyleon::media;
 
@@ -104,8 +104,7 @@ void FillResiduals(const SegmentRows& segment, const std::vector<double>& dt, do
       std::array<double, 3> const pred = {p1[0] + r * (p1[0] - p0[0]), p1[1] + r * (p1[1] - p0[1]),
                                           p1[2] + r * (p1[2] - p0[2])};
       double const e =
-          hyleon::media::Norm3(p2[0] - pred[0], p2[1] - pred[1], p2[2] - pred[2]) /
-          scale_ref;
+          hyleon::media::Norm3(p2[0] - pred[0], p2[1] - pred[1], p2[2] - pred[2]) / scale_ref;
       e_max = std::max(e_max, e);
       e_sum += e;
       if (node == 0) {
@@ -117,8 +116,7 @@ void FillResiduals(const SegmentRows& segment, const std::vector<double>& dt, do
         std::array<double, 3> const hpred = {
             h1[0] + r * (h1[0] - h0[0]), h1[1] + r * (h1[1] - h0[1]), h1[2] + r * (h1[2] - h0[2])};
         shape_sum +=
-            hyleon::media::Norm3(h2[0] - hpred[0], h2[1] - hpred[1], h2[2] - hpred[2]) /
-            scale_ref;
+            hyleon::media::Norm3(h2[0] - hpred[0], h2[1] - hpred[1], h2[2] - hpred[2]) / scale_ref;
       }
       if (e > 0.15) {
         abnormal[0] += 1.0;
@@ -203,8 +201,7 @@ void FillHandRecovery(const SegmentRows& segment, const std::vector<double>& dt)
       double const r = dt[k + 1] / dt[k];
       std::array<double, 3> const pred = {p1[0] + r * (p1[0] - p0[0]), p1[1] + r * (p1[1] - p0[1]),
                                           p1[2] + r * (p1[2] - p0[2])};
-      double const e =
-          hyleon::media::Norm3(p2[0] - pred[0], p2[1] - pred[1], p2[2] - pred[2]);
+      double const e = hyleon::media::Norm3(p2[0] - pred[0], p2[1] - pred[1], p2[2] - pred[2]);
       if (e > best) {
         best = e;
         star = node;
@@ -405,8 +402,7 @@ std::vector<TrajectorySmoothnessRow> TrajectorySmoothness(const std::vector<doub
         const auto p2 = std::span(positions).subspan((i + k + 2) * 3, 3);
         std::array<double, 3> const pred = {
             p1[0] + r * (p1[0] - p0[0]), p1[1] + r * (p1[1] - p0[1]), p1[2] + r * (p1[2] - p0[2])};
-        double const e =
-            hyleon::media::Norm3(p2[0] - pred[0], p2[1] - pred[1], p2[2] - pred[2]);
+        double const e = hyleon::media::Norm3(p2[0] - pred[0], p2[1] - pred[1], p2[2] - pred[2]);
         out[i + k + 2].cv_jump = e;
         out[i + k + 2].cv_jump_accel = e / (dt[k + 1] * dt[k + 1]);
         out[i + k + 2].se3_trans = e;
@@ -419,10 +415,10 @@ std::vector<TrajectorySmoothnessRow> TrajectorySmoothness(const std::vector<doub
           const auto p_prev = std::span(positions).subspan(prev_idx * 3, 3);
           const auto p_star = std::span(positions).subspan(star_idx * 3, 3);
           const auto p_next = std::span(positions).subspan(next_idx * 3, 3);
-          double const amp = hyleon::media::Norm3(
-              p_star[0] - p_prev[0], p_star[1] - p_prev[1], p_star[2] - p_prev[2]);
-          double const back = hyleon::media::Norm3(
-              p_next[0] - p_prev[0], p_next[1] - p_prev[1], p_next[2] - p_prev[2]);
+          double const amp = hyleon::media::Norm3(p_star[0] - p_prev[0], p_star[1] - p_prev[1],
+                                                  p_star[2] - p_prev[2]);
+          double const back = hyleon::media::Norm3(p_next[0] - p_prev[0], p_next[1] - p_prev[1],
+                                                   p_next[2] - p_prev[2]);
           out[i + k + 2].recovery = back / (amp + 1e-9);
         }
       }

@@ -46,8 +46,7 @@ struct LanceColumnStatsCacheState {
   std::mutex mutex;
   std::unordered_map<std::string, LanceColumnStatsEntry> entries;
   std::list<std::string> entry_order;
-  hyleon::storage::ObjectCacheGenerationTable generations{
-      kLanceColumnStatsMaxInvalidations};
+  hyleon::storage::ObjectCacheGenerationTable generations{kLanceColumnStatsMaxInvalidations};
 };
 
 inline LanceColumnStatsCacheState& LanceColumnStatsCache() {
@@ -55,9 +54,8 @@ inline LanceColumnStatsCacheState& LanceColumnStatsCache() {
   return state;
 }
 
-inline std::string LanceColumnStatsKeyForStamp(
-    const std::string& dataset_uri, int64_t version,
-    const hyleon::storage::ObjectCacheStamp& stamp) {
+inline std::string LanceColumnStatsKeyForStamp(const std::string& dataset_uri, int64_t version,
+                                               const hyleon::storage::ObjectCacheStamp& stamp) {
   return dataset_uri + "#" + std::to_string(version) + "#" + std::to_string(stamp.generation) +
          "#" + std::to_string(stamp.epoch);
 }

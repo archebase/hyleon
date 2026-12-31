@@ -10,11 +10,11 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
 #include "hyleon/extension/scalar_function_factory.hpp"
 #include "hyleon/sql/functions/ai_provider_secrets.hpp"
 #include "hyleon/storage/sql/secrets.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/main/secret/secret_manager.hpp"
 
 using namespace hyleon::storage;
 using namespace ::duckdb;
@@ -176,8 +176,7 @@ void RunAIScalar(DataChunk& args, ExpressionState& state, Vector& result, AIResu
       continue;
     }
 
-    auto prompt =
-        RenderAIPrompt(hyleon::types::ReadString(args, prompt_column, row), arguments);
+    auto prompt = RenderAIPrompt(hyleon::types::ReadString(args, prompt_column, row), arguments);
     if (kind == AIResultKind::BOOL) {
       result.SetValue(
           row, Value::BOOLEAN(ExecuteAIPred(context, *config, prompt, images, system_prompt)));

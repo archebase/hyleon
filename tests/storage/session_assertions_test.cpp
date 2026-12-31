@@ -2,6 +2,12 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry.hpp"
 #include "duckdb/common/identifier.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/transaction/duck_transaction_manager.hpp"
+#include "hyleon/common/failure/exception_classify.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/dataset/dataset_cache.hpp"
 #include "hyleon/storage/index/column_stats.hpp"
@@ -10,12 +16,6 @@
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "hyleon/storage/transaction/insert.hpp"
-#include "duckdb/main/config.hpp"
-#include "duckdb/transaction/duck_transaction_manager.hpp"
-#include "hyleon/common/failure/exception_classify.hpp"
-#include "hyleon/common/text/ascii_case.hpp"
-#include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/testing/lance_column_stats_probe.hpp"
 #include "hyleon/testing/plan_assertions.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
@@ -106,13 +106,11 @@ std::vector<::hyleon::metadata::StatisticsInfo> StatisticsOf(duckdb::Connection&
   return statistics;
 }
 
-duckdb::shared_ptr<::hyleon::storage::LanceDatasetCacheEntry>
-OpenDatasetEntry(duckdb::Connection& connection, const std::string& path,
-                 bool* out_cache_hit = nullptr) {
+duckdb::shared_ptr<::hyleon::storage::LanceDatasetCacheEntry> OpenDatasetEntry(
+    duckdb::Connection& connection, const std::string& path, bool* out_cache_hit = nullptr) {
   duckdb::shared_ptr<::hyleon::storage::LanceDatasetCacheEntry> entry;
   connection.context->RunFunctionInTransaction([&]() {
-    entry = hyleon::storage::LanceGetOrOpenDatasetEntry(
-        *connection.context, path, out_cache_hit);
+    entry = hyleon::storage::LanceGetOrOpenDatasetEntry(*connection.context, path, out_cache_hit);
   });
   return entry;
 }
@@ -120,15 +118,13 @@ OpenDatasetEntry(duckdb::Connection& connection, const std::string& path,
 bool OpenedDatasetHasCause(duckdb::ClientContext& context, const std::string& path) {
   bool caused = false;
   context.RunFunctionInTransaction([&]() {
-    const auto options =
-        hyleon::storage::LanceResolvedStorageOptions(context, "file://" + path);
-    const ::hyleon::storage::LanceDatasetHandle dataset =
-        hyleon::storage::LanceOpenResolvedDataset(context, options.OpenPath(),
-                                                                 options.Keys(), options.Values());
+    const auto options = hyleon::storage::LanceResolvedStorageOptions(context, "file://" + path);
+    const ::hyleon::storage::LanceDatasetHandle dataset = hyleon::storage::LanceOpenResolvedDataset(
+        context, options.OpenPath(), options.Keys(), options.Values());
     if (!dataset) {
-      caused = hyleon::storage::LanceErrorText(
-                   hyleon::storage::LanceConsumeLastError())
-                   .find(path) != std::string::npos;
+      caused =
+          hyleon::storage::LanceErrorText(hyleon::storage::LanceConsumeLastError()).find(path) !=
+          std::string::npos;
     }
   });
   return caused;
@@ -492,23 +488,22 @@ TEST_CASE("finishing a Lance append separates a refused call from a missing tran
   const std::string dataset = "/tmp/never-written.lance";
 
   int refused_sentinel = 0;
-  const auto refused = hyleon::storage::FinishLanceAppend(
-      -1, &refused_sentinel, dataset, "append", "");
+  const auto refused =
+      hyleon::storage::FinishLanceAppend(-1, &refused_sentinel, dataset, "append", "");
   REQUIRE((!refused.Pending()));
   REQUIRE((refused.transaction == nullptr));
   RequireContains(refused.error, "Failed to finish Lance append transaction for");
   REQUIRE((refused.error.find("no pending transaction") == std::string::npos));
 
-  const auto missing = hyleon::storage::FinishLanceAppend(
-      0, nullptr, dataset, "MERGE", "");
+  const auto missing = hyleon::storage::FinishLanceAppend(0, nullptr, dataset, "MERGE", "");
   REQUIRE((!missing.Pending()));
   REQUIRE((missing.transaction == nullptr));
   RequireContains(missing.error, "no pending transaction");
 
   int transaction_sentinel = 0;
   void* const transaction = &transaction_sentinel;
-  const auto finished = hyleon::storage::FinishLanceAppend(
-      0, transaction, dataset, "DELETE", " (3 rows deleted)");
+  const auto finished =
+      hyleon::storage::FinishLanceAppend(0, transaction, dataset, "DELETE", " (3 rows deleted)");
   REQUIRE((finished.Pending()));
   REQUIRE((finished.transaction == transaction));
   REQUIRE((finished.error.empty()));
@@ -790,8 +785,7 @@ TEST_CASE("an unreadable dataset still names its cause after the shared open ref
 
   bool readable = true;
   db.context->RunFunctionInTransaction([&]() {
-    readable = hyleon::storage::LanceRegistryDatasetReadable(
-        *db.context, "file://" + removed);
+    readable = hyleon::storage::LanceRegistryDatasetReadable(*db.context, "file://" + removed);
   });
   REQUIRE(!readable);
   REQUIRE(OpenedDatasetHasCause(*db.context, removed));
@@ -908,8 +902,7 @@ TEST_CASE("invalidating a dataset opens it fresh instead of serving a retained h
   REQUIRE((before != nullptr));
   REQUIRE(!first_hit);
 
-  hyleon::storage::LanceInvalidateDatasetCacheForPath(*peer.context,
-                                                                              dataset);
+  hyleon::storage::LanceInvalidateDatasetCacheForPath(*peer.context, dataset);
 
   bool reopened_hit = true;
   const auto after = OpenDatasetEntry(peer, dataset, &reopened_hit);
@@ -934,8 +927,8 @@ TEST_CASE("column statistics answer only for the version and columns they were c
   REQUIRE((cached->stats.size() == 1));
   REQUIRE((cached->stats.front().distinct_count == 3));
 
-  REQUIRE((hyleon::storage::LookupLanceColumnStats(
-               hyleon::storage::LanceColumnStatsKey(uri, 8)) == nullptr));
+  REQUIRE((hyleon::storage::LookupLanceColumnStats(hyleon::storage::LanceColumnStatsKey(uri, 8)) ==
+           nullptr));
 
   hyleon::storage::LanceInvalidateColumnStatsForPath(uri);
   REQUIRE((hyleon::storage::LookupLanceColumnStats(key) == nullptr));
@@ -953,8 +946,8 @@ TEST_CASE("removing one dataset leaves the column statistics of another dataset 
   const auto stale_key = hyleon::storage::LanceColumnStatsKey(removed, 1);
   hyleon::storage::LanceInvalidateColumnStatsForPath(removed);
   REQUIRE((hyleon::storage::LookupLanceColumnStats(stale_key) == nullptr));
-  REQUIRE((hyleon::storage::LookupLanceColumnStats(
-               hyleon::storage::LanceColumnStatsKey(kept, 1)) != nullptr));
+  REQUIRE((hyleon::storage::LookupLanceColumnStats(hyleon::storage::LanceColumnStatsKey(kept, 1)) !=
+           nullptr));
 
   hyleon::storage::StoreLanceColumnStats(removed, 1, {"id"}, stats);
   REQUIRE((hyleon::storage::LanceColumnStatsKey(removed, 1) != stale_key));
@@ -981,15 +974,12 @@ TEST_CASE("the column statistics cache evicts the oldest entry only when it is f
 
   hyleon::storage::StoreLanceColumnStats(uri_at(capacity), 1, {"id"}, stats);
   REQUIRE((::hyleon::testing::ColumnStatsCacheEntryCount() == capacity));
-  REQUIRE(
-      (hyleon::storage::LookupLanceColumnStats(
-           hyleon::storage::LanceColumnStatsKey(uri_at(0), 1)) == nullptr));
-  REQUIRE(
-      (hyleon::storage::LookupLanceColumnStats(
-           hyleon::storage::LanceColumnStatsKey(uri_at(1), 1)) != nullptr));
   REQUIRE((hyleon::storage::LookupLanceColumnStats(
-               hyleon::storage::LanceColumnStatsKey(uri_at(capacity), 1)) !=
-           nullptr));
+               hyleon::storage::LanceColumnStatsKey(uri_at(0), 1)) == nullptr));
+  REQUIRE((hyleon::storage::LookupLanceColumnStats(
+               hyleon::storage::LanceColumnStatsKey(uri_at(1), 1)) != nullptr));
+  REQUIRE((hyleon::storage::LookupLanceColumnStats(
+               hyleon::storage::LanceColumnStatsKey(uri_at(capacity), 1)) != nullptr));
 
   for (std::size_t index = 1; index <= capacity; index++) {
     hyleon::storage::LanceInvalidateColumnStatsForPath(uri_at(index));
@@ -1014,8 +1004,8 @@ TEST_CASE("the column statistics cache is usable from many threads at once",
       }
       for (int round = 0; round < 32; round++) {
         hyleon::storage::StoreLanceColumnStats(uri, 1, {"id"}, stats);
-        if (hyleon::storage::LookupLanceColumnStats(
-                hyleon::storage::LanceColumnStatsKey(uri, 1)) == nullptr) {
+        if (hyleon::storage::LookupLanceColumnStats(hyleon::storage::LanceColumnStatsKey(uri, 1)) ==
+            nullptr) {
           failures.fetch_add(1);
         }
         if ((round % 8) == 7) {
@@ -1029,8 +1019,8 @@ TEST_CASE("the column statistics cache is usable from many threads at once",
   }
   REQUIRE((failures.load() == 0));
   for (int worker = 0; worker < kWorkers; worker++) {
-    hyleon::storage::LanceInvalidateColumnStatsForPath(
-        "s3://bucket/column_stats_order_" + std::to_string(worker) + ".lance");
+    hyleon::storage::LanceInvalidateColumnStatsForPath("s3://bucket/column_stats_order_" +
+                                                       std::to_string(worker) + ".lance");
   }
 }
 
@@ -1051,16 +1041,16 @@ TEST_CASE("the column statistics cache keeps a bounded number of entries", "[ses
                hyleon::storage::LanceColumnStatsKey(newest, 1)) != nullptr));
 
   for (std::size_t index = 0; index < capacity + 2; index++) {
-    hyleon::storage::LanceInvalidateColumnStatsForPath(
-        "s3://bucket/column_stats_bounded_" + std::to_string(index) + ".lance");
+    hyleon::storage::LanceInvalidateColumnStatsForPath("s3://bucket/column_stats_bounded_" +
+                                                       std::to_string(index) + ".lance");
   }
   REQUIRE((::hyleon::testing::ColumnStatsCacheEntryCount() < capacity));
 
   const auto invalidations = ::hyleon::testing::ColumnStatsInvalidationCapacity();
   REQUIRE((invalidations > 1));
   for (std::size_t index = 0; index < invalidations + 2; index++) {
-    hyleon::storage::LanceInvalidateColumnStatsForPath(
-        "s3://bucket/column_stats_invalidated_" + std::to_string(index) + ".lance");
+    hyleon::storage::LanceInvalidateColumnStatsForPath("s3://bucket/column_stats_invalidated_" +
+                                                       std::to_string(index) + ".lance");
     REQUIRE((::hyleon::testing::ColumnStatsInvalidationCount() <= invalidations));
   }
 }

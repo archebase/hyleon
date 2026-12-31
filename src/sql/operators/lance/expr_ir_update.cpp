@@ -1,9 +1,9 @@
 #include "hyleon/sql/operators/expr_ir.hpp"
 
+#include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/sql/operators/expr_ir_complex.hpp"
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/storage/ffi/probe_guard.hpp"
-#include "hyleon/common/bytes/little_endian.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/date.hpp"

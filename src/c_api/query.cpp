@@ -42,8 +42,7 @@ int hyleon_execute(hyleon_handle* handle, const char* sql, char** err) {
         }
         if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
           const char* text = duckdb_result_error(&result);
-          RecordError(state, err,
-                      ::hyleon::c_api::OperationErrorText("hyleon_execute", text));
+          RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_execute", text));
           duckdb_destroy_result(&result);
           return 1;
         }
@@ -85,8 +84,7 @@ int hyleon_query_begin(hyleon_handle* handle, const char* sql, hyleon_result** o
         }
         if (duckdb_query(handle->connection, sql, &result->result) == DuckDBError) {
           const char* text = duckdb_result_error(&result->result);
-          RecordError(state, err,
-                      ::hyleon::c_api::OperationErrorText("hyleon_query_begin", text));
+          RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_query_begin", text));
           duckdb_destroy_result(&result->result);
           delete result;
           return 1;
@@ -128,9 +126,8 @@ int hyleon_result_next_batch(hyleon_result* result, struct ArrowSchema** out_sch
           const char* text = duckdb_result_error(&result->result);
           result->finished = true;
           if (text != nullptr) {
-            RecordError(
-                state, err,
-                ::hyleon::c_api::OperationErrorText("hyleon_result_next_batch", text));
+            RecordError(state, err,
+                        ::hyleon::c_api::OperationErrorText("hyleon_result_next_batch", text));
             return -1;
           }
           RecordSuccess(state);
@@ -167,9 +164,9 @@ int hyleon_result_next_batch(hyleon_result* result, struct ArrowSchema** out_sch
           DestroyDataChunk(&chunk);
           std::free(schema);
           std::free(array);
-          RecordError(state, err,
-                      ::hyleon::c_api::OperationErrorText("hyleon_result_next_batch",
-                                                                      message.c_str()));
+          RecordError(
+              state, err,
+              ::hyleon::c_api::OperationErrorText("hyleon_result_next_batch", message.c_str()));
           return -1;
         }
 
@@ -186,9 +183,9 @@ int hyleon_result_next_batch(hyleon_result* result, struct ArrowSchema** out_sch
             array->release = nullptr;
           }
           std::free(array);
-          RecordError(state, err,
-                      ::hyleon::c_api::OperationErrorText("hyleon_result_next_batch",
-                                                                      message.c_str()));
+          RecordError(
+              state, err,
+              ::hyleon::c_api::OperationErrorText("hyleon_result_next_batch", message.c_str()));
           return -1;
         }
 

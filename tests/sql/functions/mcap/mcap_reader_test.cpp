@@ -114,8 +114,7 @@ struct SampleRecordFields {
   size_t schemas = 0;
 };
 
-void VisitSampleRecord(SampleRecordFields& fields,
-                       const hyleon::sql::McapRecord& record) {
+void VisitSampleRecord(SampleRecordFields& fields, const hyleon::sql::McapRecord& record) {
   switch (record.kind) {
     case hyleon::sql::McapRecord::Kind::Header:
       fields.profile = std::string(record.profile);
@@ -156,9 +155,7 @@ TEST_CASE("the reader walks every record of a container", "[mcap_reader]") {
   SampleRecordFields fields;
 
   hyleon::sql::VisitMcapRecords(
-      file, [&](const hyleon::sql::McapRecord& record) {
-        VisitSampleRecord(fields, record);
-      });
+      file, [&](const hyleon::sql::McapRecord& record) { VisitSampleRecord(fields, record); });
 
   RequireSampleRecords(fields);
 }
@@ -184,9 +181,8 @@ void RequireChunkOffsets(const ::hyleon::testing::ChunkedVideoContainer& contain
   REQUIRE((container.summary_chunk_offsets[1] > container.summary_chunk_offsets[2]));
 }
 
-void RequireSameFrames(
-    const std::vector<hyleon::sql::McapVideoFrame>& window_frames,
-    const std::vector<hyleon::sql::McapVideoFrame>& whole_frames) {
+void RequireSameFrames(const std::vector<hyleon::sql::McapVideoFrame>& window_frames,
+                       const std::vector<hyleon::sql::McapVideoFrame>& whole_frames) {
   REQUIRE((window_frames.size() == whole_frames.size()));
   for (size_t index = 0; index < window_frames.size(); index++) {
     REQUIRE((window_frames[index].frame_index == index));
@@ -204,8 +200,7 @@ TEST_CASE("a window read keeps every chunk when the summary lists them out of or
   REQUIRE((summary->chunks.size() == container.chunk_offsets.size()));
   RequireChunkOffsets(container);
 
-  const hyleon::sql::McapEpisode windows(
-      file.location, summary, hyleon::sql::McapFamily::Video);
+  const hyleon::sql::McapEpisode windows(file.location, summary, hyleon::sql::McapFamily::Video);
   const hyleon::sql::McapEpisode whole(path);
   REQUIRE((windows.VideoTracks().size() == 1));
   REQUIRE((whole.VideoTracks().size() == 1));
@@ -228,8 +223,7 @@ TEST_CASE("a timestamp past the BIGINT range is refused instead of wrapping nega
   const auto summary = hyleon::sql::OpenEpisodeSummary(location);
   REQUIRE((summary->chunks.size() == container.chunk_offsets.size()));
 
-  const hyleon::sql::McapEpisode episode(
-      location, summary, hyleon::sql::McapFamily::Video);
+  const hyleon::sql::McapEpisode episode(location, summary, hyleon::sql::McapFamily::Video);
   REQUIRE((episode.VideoTracks().size() == 1));
   REQUIRE((episode.VideoTracks()[0].frames.size() == container.frame_count));
   const auto beyond = episode.VideoTracks()[0].frames.back().log_time_ns;
@@ -248,8 +242,7 @@ TEST_CASE("chunks sharing a merged window read the chunk cache once", "[mcap_rea
   REQUIRE((summary->chunks.size() == container.chunk_offsets.size()));
 
   hyleon::sql::McapChunkWindowCursor cursor(
-      location, summary,
-      [](const hyleon::sql::McapChunkSummary&) { return true; },
+      location, summary, [](const hyleon::sql::McapChunkSummary&) { return true; },
       hyleon::sql::McapTimeWindow{0, 0});
   size_t chunks = 0;
   hyleon::sql::McapChunkWindowCursor::Chunk chunk;
@@ -265,18 +258,18 @@ TEST_CASE("a chunk whose end time is unknown stays inside the window", "[mcap_re
   hyleon::sql::McapChunkSummary chunk;
   chunk.message_start_time = 5000;
   chunk.message_end_time = 0;
-  REQUIRE(hyleon::sql::McapChunkWindows::ChunkInWindow(
-      chunk, hyleon::sql::McapTimeWindow{1000, 0}));
+  REQUIRE(
+      hyleon::sql::McapChunkWindows::ChunkInWindow(chunk, hyleon::sql::McapTimeWindow{1000, 0}));
   chunk.message_end_time = 999;
-  REQUIRE_FALSE(hyleon::sql::McapChunkWindows::ChunkInWindow(
-      chunk, hyleon::sql::McapTimeWindow{1000, 0}));
+  REQUIRE_FALSE(
+      hyleon::sql::McapChunkWindows::ChunkInWindow(chunk, hyleon::sql::McapTimeWindow{1000, 0}));
 }
 
 TEST_CASE("bytes that are not a container are refused", "[mcap_reader]") {
   std::string const not_a_container = "this is not an mcap file";
-  REQUIRE_THROWS_AS(hyleon::sql::VisitMcapRecords(
-                        not_a_container, [](const hyleon::sql::McapRecord&) {}),
-                    duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(
+      hyleon::sql::VisitMcapRecords(not_a_container, [](const hyleon::sql::McapRecord&) {}),
+      duckdb::InvalidInputException);
 }
 
 TEST_CASE("an AVCC access unit is rewritten as Annex-B", "[mcap_reader]") {
@@ -305,11 +298,9 @@ TEST_CASE("a four byte start code does not grow the scanned SPS", "[mcap_reader]
 
 TEST_CASE("the access unit scan refuses an empty NAL unit", "[mcap_reader]") {
   const std::string three_byte("\x00\x00\x01\x00\x00\x01\x65\x88", 8);
-  REQUIRE_THROWS_AS(hyleon::sql::ScanH264(three_byte),
-                    duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::ScanH264(three_byte), duckdb::InvalidInputException);
   const std::string four_byte("\x00\x00\x00\x01\x00\x00\x00\x01\x65\x88", 10);
-  REQUIRE_THROWS_AS(hyleon::sql::ScanH264(four_byte),
-                    duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::ScanH264(four_byte), duckdb::InvalidInputException);
 }
 
 TEST_CASE("an access unit that is already Annex-B is copied unchanged", "[mcap_reader]") {
@@ -349,10 +340,9 @@ TEST_CASE("the last parameter sets prefix a segment built from frame payloads", 
 }
 
 TEST_CASE("an SPS whose macroblock count would wrap is refused", "[mcap_reader]") {
-  REQUIRE_THROWS_AS(
-      hyleon::sql::ScanH264(SpsAnnexB(
-          {.pic_width_in_mbs_minus1 = 0x10000000U, .pic_height_in_map_units_minus1 = 67})),
-      duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::ScanH264(SpsAnnexB({.pic_width_in_mbs_minus1 = 0x10000000U,
+                                                     .pic_height_in_map_units_minus1 = 67})),
+                    duckdb::InvalidInputException);
   REQUIRE_THROWS_AS(
       hyleon::sql::ScanH264(SpsAnnexB(
           {.pic_width_in_mbs_minus1 = 119, .pic_height_in_map_units_minus1 = 0xFFFFFFFEU})),
@@ -360,12 +350,11 @@ TEST_CASE("an SPS whose macroblock count would wrap is refused", "[mcap_reader]"
 }
 
 TEST_CASE("an SPS whose crop values would wrap is refused", "[mcap_reader]") {
-  REQUIRE_THROWS_AS(
-      hyleon::sql::ScanH264(SpsAnnexB({.pic_width_in_mbs_minus1 = 119,
-                                                           .pic_height_in_map_units_minus1 = 67,
-                                                           .crop_left = 0x80000000U,
-                                                           .crop_right = 0x80000000U})),
-      duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::ScanH264(SpsAnnexB({.pic_width_in_mbs_minus1 = 119,
+                                                     .pic_height_in_map_units_minus1 = 67,
+                                                     .crop_left = 0x80000000U,
+                                                     .crop_right = 0x80000000U})),
+                    duckdb::InvalidInputException);
 }
 
 TEST_CASE("an SPS in the standard field order reports the picture size", "[mcap_reader]") {
@@ -386,31 +375,30 @@ TEST_CASE("an SPS in the standard field order reports the picture size", "[mcap_
 
 TEST_CASE("an SPS with chroma information reports the picture size", "[mcap_reader]") {
   SECTION("High profile 4:2:0 crops in luma units of two samples") {
-    const auto scan =
-        hyleon::sql::ScanH264(SpsAnnexB({.profile = {.profile_idc = 100},
-                                                             .pic_width_in_mbs_minus1 = 119,
-                                                             .pic_height_in_map_units_minus1 = 67,
-                                                             .crop_bottom = 4}));
+    const auto scan = hyleon::sql::ScanH264(SpsAnnexB({.profile = {.profile_idc = 100},
+                                                       .pic_width_in_mbs_minus1 = 119,
+                                                       .pic_height_in_map_units_minus1 = 67,
+                                                       .crop_bottom = 4}));
     REQUIRE((scan.width == 1920));
     REQUIRE((scan.height == 1080));
   }
 
   SECTION("High 4:2:2 crops the height in single sample units") {
-    const auto scan = hyleon::sql::ScanH264(
-        SpsAnnexB({.profile = {.profile_idc = 122, .chroma_format_idc = 2},
-                   .pic_width_in_mbs_minus1 = 119,
-                   .pic_height_in_map_units_minus1 = 67,
-                   .crop_bottom = 8}));
+    const auto scan =
+        hyleon::sql::ScanH264(SpsAnnexB({.profile = {.profile_idc = 122, .chroma_format_idc = 2},
+                                         .pic_width_in_mbs_minus1 = 119,
+                                         .pic_height_in_map_units_minus1 = 67,
+                                         .crop_bottom = 8}));
     REQUIRE((scan.width == 1920));
     REQUIRE((scan.height == 1080));
   }
 
   SECTION("High 4:4:4 crops both axes in single sample units") {
-    const auto scan = hyleon::sql::ScanH264(
-        SpsAnnexB({.profile = {.profile_idc = 244, .chroma_format_idc = 3},
-                   .pic_width_in_mbs_minus1 = 119,
-                   .pic_height_in_map_units_minus1 = 67,
-                   .crop_bottom = 8}));
+    const auto scan =
+        hyleon::sql::ScanH264(SpsAnnexB({.profile = {.profile_idc = 244, .chroma_format_idc = 3},
+                                         .pic_width_in_mbs_minus1 = 119,
+                                         .pic_height_in_map_units_minus1 = 67,
+                                         .crop_bottom = 8}));
     REQUIRE((scan.width == 1920));
     REQUIRE((scan.height == 1080));
   }
@@ -426,12 +414,12 @@ TEST_CASE("an SPS with chroma information reports the picture size", "[mcap_read
   }
 
   SECTION("a chroma_format_idc above three is refused") {
-    REQUIRE_THROWS_AS(hyleon::sql::ScanH264(
-                          SpsAnnexB({.profile = {.profile_idc = 100, .chroma_format_idc = 4},
-                                     .pic_width_in_mbs_minus1 = 119,
-                                     .pic_height_in_map_units_minus1 = 67,
-                                     .crop_bottom = 4})),
-                      duckdb::InvalidInputException);
+    REQUIRE_THROWS_AS(
+        hyleon::sql::ScanH264(SpsAnnexB({.profile = {.profile_idc = 100, .chroma_format_idc = 4},
+                                         .pic_width_in_mbs_minus1 = 119,
+                                         .pic_height_in_map_units_minus1 = 67,
+                                         .crop_bottom = 4})),
+        duckdb::InvalidInputException);
   }
 }
 
@@ -467,9 +455,8 @@ TEST_CASE("a container without video yields no access units", "[mcap_reader]") {
 }
 
 TEST_CASE("an episode path outside the filesystem is refused", "[mcap_reader]") {
-  REQUIRE_THROWS_AS(
-      hyleon::sql::McapEpisode("/tmp/definitely-not-an-episode.mcap"),
-      duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::McapEpisode("/tmp/definitely-not-an-episode.mcap"),
+                    duckdb::InvalidInputException);
 }
 
 namespace {
@@ -480,8 +467,7 @@ constexpr std::array<bool, 5> kSplitGopKeyframeStarts = {true, false, true, fals
 constexpr std::array<uint32_t, 3> kWideGopFirstFrames = {0, 3, 7};
 constexpr std::array<uint32_t, 3> kWideGopFrameCounts = {3, 4, 1};
 
-void VerifySingleFrameGopSegments(
-    const std::vector<hyleon::sql::McapVideoGop>& single) {
+void VerifySingleFrameGopSegments(const std::vector<hyleon::sql::McapVideoGop>& single) {
   REQUIRE((single.size() == 8));
   for (size_t index = 0; index < single.size(); index++) {
     REQUIRE((single[index].gop_index == index));
@@ -492,8 +478,7 @@ void VerifySingleFrameGopSegments(
   }
 }
 
-void VerifySingleFrameGopFrames(
-    const std::vector<hyleon::sql::McapVideoFrame>& frames) {
+void VerifySingleFrameGopFrames(const std::vector<hyleon::sql::McapVideoFrame>& frames) {
   for (size_t index = 0; index < frames.size(); index++) {
     REQUIRE((frames[index].gop_index == index));
     REQUIRE((frames[index].frame_index_in_gop == 0));
@@ -525,8 +510,7 @@ void VerifyWideGops(const hyleon::sql::McapEpisode& episode) {
   REQUIRE((frames[6].frame_index_in_gop == 3));
 }
 
-std::string FramePayloads(
-    const std::vector<hyleon::sql::McapVideoFrame>& frames) {
+std::string FramePayloads(const std::vector<hyleon::sql::McapVideoFrame>& frames) {
   std::string payloads;
   for (const auto& frame : frames) {
     payloads += frame.annexb;
@@ -534,9 +518,8 @@ std::string FramePayloads(
   return payloads;
 }
 
-std::string SplitGopPayloads(
-    const std::vector<hyleon::sql::McapVideoGop>& split,
-    std::optional<size_t> prefix) {
+std::string SplitGopPayloads(const std::vector<hyleon::sql::McapVideoGop>& split,
+                             std::optional<size_t> prefix) {
   std::string payloads;
   for (const auto& gop : split) {
     payloads += gop.segment.substr(prefix.value_or(static_cast<size_t>(gop.prefix_bytes)));
@@ -544,16 +527,14 @@ std::string SplitGopPayloads(
   return payloads;
 }
 
-std::string SplitGopPayloadsByPrefix(
-    const std::vector<hyleon::sql::McapVideoGop>& split) {
+std::string SplitGopPayloadsByPrefix(const std::vector<hyleon::sql::McapVideoGop>& split) {
   for (const auto& entry : split) {
     REQUIRE((entry.prefix_bytes <= entry.segment.size()));
   }
   return SplitGopPayloads(split, std::nullopt);
 }
 
-void VerifySplitGops(const std::vector<hyleon::sql::McapVideoGop>& split,
-                     const std::string& sps) {
+void VerifySplitGops(const std::vector<hyleon::sql::McapVideoGop>& split, const std::string& sps) {
   REQUIRE((split.size() == 5));
   for (size_t index = 0; index < split.size(); index++) {
     REQUIRE((split[index].gop_index == index));
@@ -570,8 +551,7 @@ void VerifySplitGopSegments(const std::vector<hyleon::sql::McapVideoGop>& split,
   }
 }
 
-void VerifySplitGopPrefixes(
-    const std::vector<hyleon::sql::McapVideoGop>& gops) {
+void VerifySplitGopPrefixes(const std::vector<hyleon::sql::McapVideoGop>& gops) {
   REQUIRE((gops.size() == 5));
   for (size_t index = 0; index < gops.size(); index++) {
     REQUIRE((gops[index].gop_index == index));
@@ -751,8 +731,7 @@ TEST_CASE("interleaved reads keep each identity's bytes", "[mcap_reader]") {
 }
 
 TEST_CASE("a timestamp whose nanos leave the protobuf range is refused", "[mcap_reader]") {
-  REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(
-                        CompressedVideoPayload(1, 1000000000ULL)),
+  REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(CompressedVideoPayload(1, 1000000000ULL)),
                     duckdb::InvalidInputException);
 }
 
@@ -774,8 +753,7 @@ TEST_CASE("a timestamp whose seconds varint overflows 64 bits is refused", "[mca
   payload += Varint((static_cast<uint64_t>(4) << 3U) | 2U);
   payload += Varint(4);
   payload += std::string("h264", 4);
-  REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(payload),
-                    duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(payload), duckdb::InvalidInputException);
 }
 
 TEST_CASE("a CDR payload with another representation names the bytes it carried", "[mcap_reader]") {
@@ -790,22 +768,19 @@ TEST_CASE("a CDR payload with another representation names the bytes it carried"
 }
 
 TEST_CASE("a timestamp whose seconds would wrap the nanoseconds is refused", "[mcap_reader]") {
-  REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(
-                        CompressedVideoPayload(9223372037ULL, 0)),
+  REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(CompressedVideoPayload(9223372037ULL, 0)),
                     duckdb::InvalidInputException);
-  REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(
-                        CompressedVideoPayload(18446744074ULL, 0)),
+  REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(CompressedVideoPayload(18446744074ULL, 0)),
                     duckdb::InvalidInputException);
 }
 
 TEST_CASE("a timestamp inside the protobuf range decodes without wrapping", "[mcap_reader]") {
-  const auto video = hyleon::sql::DecodeCompressedVideo(
-      CompressedVideoPayload(1, 999999999ULL));
+  const auto video = hyleon::sql::DecodeCompressedVideo(CompressedVideoPayload(1, 999999999ULL));
   REQUIRE(video.has_timestamp);
   REQUIRE((video.timestamp_ns == 1999999999LL));
 
-  const auto encoded = hyleon::sql::EncodeCompressedVideo(
-      {.format = "h264", .data = "frame"}, -1500000000LL, "");
+  const auto encoded =
+      hyleon::sql::EncodeCompressedVideo({.format = "h264", .data = "frame"}, -1500000000LL, "");
   const auto negative = hyleon::sql::DecodeCompressedVideo(encoded);
   REQUIRE(negative.has_timestamp);
   REQUIRE((negative.timestamp_ns == -1500000000LL));
@@ -834,12 +809,12 @@ TEST_CASE("a negative timestamp one nanosecond below the protobuf range is refus
   REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(
                         CompressedVideoPayload(18446744064486179579ULL, 145224191ULL)),
                     duckdb::InvalidInputException);
-  REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(
-                        CompressedVideoPayload(18446744064486179579ULL, 0ULL)),
-                    duckdb::InvalidInputException);
-  REQUIRE_THROWS_AS(hyleon::sql::DecodeCompressedVideo(
-                        CompressedVideoPayload(18446744064486179578ULL, 0ULL)),
-                    duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(
+      hyleon::sql::DecodeCompressedVideo(CompressedVideoPayload(18446744064486179579ULL, 0ULL)),
+      duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(
+      hyleon::sql::DecodeCompressedVideo(CompressedVideoPayload(18446744064486179578ULL, 0ULL)),
+      duckdb::InvalidInputException);
 }
 
 TEST_CASE("a negative frame timestamp near INT64_MIN round trips through the encoder",
@@ -847,8 +822,8 @@ TEST_CASE("a negative frame timestamp near INT64_MIN round trips through the enc
   const std::array<int64_t, 3> stamps = {-9223372036000000001LL, -9223372035000000001LL,
                                          std::numeric_limits<int64_t>::min()};
   for (const int64_t stamp : stamps) {
-    const auto encoded = hyleon::sql::EncodeCompressedVideo(
-        {.format = "h264", .data = "frame"}, stamp, "");
+    const auto encoded =
+        hyleon::sql::EncodeCompressedVideo({.format = "h264", .data = "frame"}, stamp, "");
     const auto decoded = hyleon::sql::DecodeCompressedVideo(encoded);
     REQUIRE(decoded.has_timestamp);
     REQUIRE((decoded.timestamp_ns == stamp));
@@ -880,27 +855,24 @@ std::string SummarylessVideoContainer() {
         {"/cam_0/compressed", 1000000000LL + static_cast<int64_t>(index),
          static_cast<uint32_t>(index), SummarylessAccessUnit(std::span(keyframes)[index])}));
   }
-  return WithoutSummaryPointer(
-      hyleon::sql::WriteMcap(messages, "ros2", "hyleon"));
+  return WithoutSummaryPointer(hyleon::sql::WriteMcap(messages, "ros2", "hyleon"));
 }
 
 }
 
 namespace {
 
-void RequireSameFrameIdentity(
-    const std::vector<hyleon::sql::McapVideoFrame>& frames,
-    const std::vector<hyleon::sql::McapVideoFrame>& whole_frames,
-    size_t index) {
+void RequireSameFrameIdentity(const std::vector<hyleon::sql::McapVideoFrame>& frames,
+                              const std::vector<hyleon::sql::McapVideoFrame>& whole_frames,
+                              size_t index) {
   REQUIRE((frames[index].frame_index == index));
   REQUIRE((frames[index].log_time_ns == 1000000000ULL + index));
   REQUIRE((frames[index].annexb.size() == frames[0].annexb.size()));
   REQUIRE((frames[index].annexb == whole_frames[index].annexb));
 }
 
-void RequireSameFrameIdentity(
-    const std::vector<hyleon::sql::McapVideoFrame>& frames,
-    const std::vector<hyleon::sql::McapVideoFrame>& whole_frames) {
+void RequireSameFrameIdentity(const std::vector<hyleon::sql::McapVideoFrame>& frames,
+                              const std::vector<hyleon::sql::McapVideoFrame>& whole_frames) {
   for (size_t index = 0; index < frames.size(); index++) {
     RequireSameFrameIdentity(frames, whole_frames, index);
   }
@@ -935,8 +907,7 @@ TEST_CASE("a summaryless container reads video records across window boundaries"
   REQUIRE((summary->channels.empty()));
   REQUIRE((summary->chunks.empty()));
 
-  const hyleon::sql::McapEpisode windowed(
-      location, summary, hyleon::sql::McapFamily::Video);
+  const hyleon::sql::McapEpisode windowed(location, summary, hyleon::sql::McapFamily::Video);
   const hyleon::sql::McapEpisode whole(path);
   RequireSameVideoFrames(windowed, whole);
 }
@@ -950,13 +921,12 @@ TEST_CASE("a summaryless whole-file scan skips the video messages the chunked pa
   hyleon::sql::McapMessage h265 = h264;
   h265.log_time_ns = 1000002000LL;
   h265.sequence = 2;
-  h265.data = hyleon::sql::EncodeCompressedVideo(
-      {.format = "h265", .data = SummarylessAccessUnit(false)});
+  h265.data =
+      hyleon::sql::EncodeCompressedVideo({.format = "h265", .data = SummarylessAccessUnit(false)});
   const std::vector<hyleon::sql::McapMessage> messages = {h264, empty, h265};
 
   const ScratchPath whole_path("/tmp/hyleon_mcap_reader_whole_file_video_skip.mcap");
-  WriteBytes(whole_path, WithoutSummaryPointer(hyleon::sql::WriteMcap(
-                             messages, "ros2", "hyleon")));
+  WriteBytes(whole_path, WithoutSummaryPointer(hyleon::sql::WriteMcap(messages, "ros2", "hyleon")));
   const ScratchPath chunked_path("/tmp/hyleon_mcap_reader_chunked_video_skip.mcap");
   {
     auto fs = duckdb::FileSystem::CreateLocal();

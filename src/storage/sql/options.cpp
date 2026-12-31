@@ -12,12 +12,12 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "hyleon/storage/storage_path.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/common/text/uri.hpp"
+#include "hyleon/storage/storage_path.hpp"
 
 #include <array>
 #include <cstdint>
@@ -37,8 +37,7 @@ string LanceLocationSecretType(const string& resolved_location) {
 
 string LanceNormalizeS3Scheme(const string& path) {
   const auto scheme = ::hyleon::common::UriSchemeOf(path);
-  if (!::hyleon::common::EqualFold(scheme, "s3a") &&
-      !::hyleon::common::EqualFold(scheme, "s3n")) {
+  if (!::hyleon::common::EqualFold(scheme, "s3a") && !::hyleon::common::EqualFold(scheme, "s3n")) {
     return path;
   }
   return "s3://" + path.substr(scheme.size() + ::hyleon::common::kUriSchemeSeparator.size());

@@ -7,8 +7,8 @@
 #include <vector>
 
 #include "duckdb.hpp"
-#include "hyleon/sql/operators/expr_ir.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/sql/operators/expr_ir.hpp"
 using namespace ::hyleon::common;
 
 using namespace hyleon::sql;
@@ -17,11 +17,11 @@ namespace {
 
 using duckdb::LogicalType;
 using duckdb::Value;
-using ::hyleon::sql::TryEncodeLanceExprIRLiteral;
 using ::hyleon::common::WriteF32;
 using ::hyleon::common::WriteI64;
 using ::hyleon::common::WriteLenPrefixedBytes;
 using ::hyleon::common::WriteU8;
+using ::hyleon::sql::TryEncodeLanceExprIRLiteral;
 
 constexpr uint8_t kTagLiteral = 2;
 constexpr uint8_t kTagCast = 3;

@@ -13,7 +13,6 @@ struct LanceObjectLocation;
 }
 using ::hyleon::storage::LanceObjectLocation;
 
-
 namespace hyleon::sql {
 
 struct McapRecord {

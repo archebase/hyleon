@@ -18,8 +18,19 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/operator/logical_create_index.hpp"
 
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/parsed_data/create_index_info.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/common/text/whitespace.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/sql/parser/statement_grammar.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/dataset/dataset_cache.hpp"
@@ -30,17 +41,6 @@
 #include "hyleon/storage/index/index_list.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
-#include "duckdb/parser/expression/constant_expression.hpp"
-#include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/parsed_data/create_index_info.hpp"
-#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
-#include "duckdb/parser/statement/create_statement.hpp"
-#include "duckdb/parser/tableref/basetableref.hpp"
-#include "duckdb/parser/tableref/table_function_ref.hpp"
-#include "duckdb/planner/binder.hpp"
-#include "hyleon/sql/parser/statement_grammar.hpp"
-#include "hyleon/common/text/ascii_case.hpp"
-#include "hyleon/common/text/whitespace.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -67,8 +67,7 @@ vector<string> StripMatchingColumnQualifier(const vector<string>& column_names,
     auto qualifier_offset = table_qualifier.size() - prefix_len;
     bool matches = true;
     for (idx_t i = 0; i < prefix_len; i++) {
-      if (!::hyleon::common::EqualFold(column_names[i],
-                                             table_qualifier[qualifier_offset + i])) {
+      if (!::hyleon::common::EqualFold(column_names[i], table_qualifier[qualifier_offset + i])) {
         matches = false;
         break;
       }

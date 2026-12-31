@@ -1,8 +1,8 @@
 #include "hyleon/sql/functions/ai_options.hpp"
 
-#include "hyleon/extension/session_option.hpp"
 #include "duckdb/main/config.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/extension/session_option.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace ::hyleon::common;
@@ -30,13 +30,11 @@ string GetAIRequestOptions(ClientContext& context) {
 }
 
 idx_t GetAIMaxImagesPerCall(ClientContext& context) {
-  return hyleon::extension::ReadOptionCount(context, AI_OPTIONS(),
-                                                    kAiOptionMaxImagesPerCall);
+  return hyleon::extension::ReadOptionCount(context, AI_OPTIONS(), kAiOptionMaxImagesPerCall);
 }
 
 idx_t GetAIHTTPTimeoutSeconds(ClientContext& context) {
-  return hyleon::extension::ReadOptionCount(context, AI_OPTIONS(),
-                                                    kAiOptionHttpTimeoutSeconds);
+  return hyleon::extension::ReadOptionCount(context, AI_OPTIONS(), kAiOptionHttpTimeoutSeconds);
 }
 
 idx_t GetAIMaxConcurrency(ClientContext& context) {
@@ -44,13 +42,11 @@ idx_t GetAIMaxConcurrency(ClientContext& context) {
 }
 
 idx_t GetAIConnectTimeoutSeconds(ClientContext& context) {
-  return hyleon::extension::ReadOptionCount(context, AI_OPTIONS(),
-                                                    kAiOptionConnectTimeoutSeconds);
+  return hyleon::extension::ReadOptionCount(context, AI_OPTIONS(), kAiOptionConnectTimeoutSeconds);
 }
 
 idx_t GetAITotalTimeoutSeconds(ClientContext& context) {
-  return hyleon::extension::ReadOptionCount(context, AI_OPTIONS(),
-                                                    kAiOptionTotalTimeoutSeconds);
+  return hyleon::extension::ReadOptionCount(context, AI_OPTIONS(), kAiOptionTotalTimeoutSeconds);
 }
 
 idx_t GetAIRetries(ClientContext& context) {

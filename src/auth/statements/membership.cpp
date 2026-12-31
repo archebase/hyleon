@@ -12,20 +12,20 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types.hpp"
-#include "hyleon/auth/access_control.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/lance_metadata.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "hyleon/auth/access_control.hpp"
+#include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 using namespace hyleon::storage;
 using namespace ::duckdb;
@@ -35,7 +35,6 @@ using namespace ::hyleon::pgwire;
 #include "../detail/role_statements_internal.hpp"
 
 namespace hyleon::auth {
-
 
 struct RoleListBindData final : public TableFunctionData {
   std::vector<std::string> roles;
@@ -87,8 +86,7 @@ unique_ptr<FunctionData> DropOwnedBind([[maybe_unused]] ClientContext& context,
                                        vector<LogicalType>& return_types,
                                        vector<Identifier>& names) {
   auto bind_data = make_uniq<RoleListBindData>();
-  bind_data->roles =
-      SplitPrivileges(hyleon::extension::ArgumentString(input, 0, "DropOwnedBind"));
+  bind_data->roles = SplitPrivileges(hyleon::extension::ArgumentString(input, 0, "DropOwnedBind"));
   return FinishRoleBind(std::move(bind_data), return_types, names);
 }
 
@@ -301,8 +299,6 @@ void RevokeRoleExec(ClientContext& context, TableFunctionInput& data, DataChunk&
                                            bind_data->member, ActorIdOrZero(context, store));
   output.SetChildCardinality(0);
 }
-
-
 
 TableFunction HyleonGrantRoleTableFunction() {
   vector<LogicalType> const arguments = {LogicalType::VARCHAR, LogicalType::VARCHAR};

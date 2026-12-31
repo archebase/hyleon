@@ -12,21 +12,21 @@
 #include <utility>
 #include <vector>
 #include "detail/display_internal.hpp"
-#include "hyleon/storage/catalog/display_cache.hpp"
 #include "hyleon/common/json/json_reader.hpp"
 #include "hyleon/pgwire/catalog_display.hpp"
+#include "hyleon/storage/catalog/display_cache.hpp"
 #include "yyjson.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/logging/logger.hpp"
+#include "hyleon/common/text/string_util.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/sql/dataset_name.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
-#include "duckdb/logging/logger.hpp"
-#include "hyleon/common/text/string_util.hpp"
-#include "hyleon/metadata/metadata_store.hpp"
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
@@ -54,8 +54,7 @@ DatasetMeasurement MeasureDataset(duckdb::ClientContext& context, const std::str
   if (!handle) {
     return measurement;
   }
-  const bool mem_wal_enabled =
-      hyleon::storage::LanceDatasetMemWalEnabled(handle.Handle());
+  const bool mem_wal_enabled = hyleon::storage::LanceDatasetMemWalEnabled(handle.Handle());
   measurement.row_count = mem_wal_enabled ? lance_dataset_mem_wal_count_rows(handle.Handle())
                                           : lance_dataset_count_rows(handle.Handle());
   measurement.dataset_version = MeasureDatasetVersion(handle.Handle());
@@ -89,16 +88,14 @@ DatasetMeasurement MeasureDataset(duckdb::ClientContext& context, const std::str
 int64_t LocationTotalBytes(duckdb::ClientContext& context, const std::string& catalog_location,
                            const std::string& entry) {
   return hyleon::storage::LanceLocationTotalSize(
-      context, hyleon::storage::LanceResolveRegistryLocation(
-                   catalog_location, entry));
+      context, hyleon::storage::LanceResolveRegistryLocation(catalog_location, entry));
 }
 
 int64_t LocationFileBytes(duckdb::ClientContext& context, const std::string& catalog_location,
                           const std::string& entry) {
-  const auto path = hyleon::storage::LanceResolveRegistryLocation(
-      catalog_location, entry);
-  return duckdb::NumericCast<int64_t>(hyleon::storage::LanceObjectSize(
-      hyleon::storage::ResolveLanceObjectLocation(context, path)));
+  const auto path = hyleon::storage::LanceResolveRegistryLocation(catalog_location, entry);
+  return duckdb::NumericCast<int64_t>(
+      hyleon::storage::LanceObjectSize(hyleon::storage::ResolveLanceObjectLocation(context, path)));
 }
 
 int64_t MeasureReclaimableAt(duckdb::ClientContext& context, const std::string& location) {
@@ -125,8 +122,7 @@ int64_t MeasureReclaimableAt(duckdb::ClientContext& context, const std::string& 
   if (version.has_value()) {
     active_transactions = 0;
     for (const auto& entry : hyleon::storage::ListLanceLocation(
-             context, hyleon::storage::LanceResolveRegistryLocation(
-                          location, "_transactions"))) {
+             context, hyleon::storage::LanceResolveRegistryLocation(location, "_transactions"))) {
       if (entry.is_directory) {
         continue;
       }
@@ -176,16 +172,13 @@ std::vector<ParsedColumnStatistics> ParseColumnStatistics(const std::string& jso
           return std::nullopt;
         }
         ParsedColumnStatistics row;
-        row.name = ::hyleon::common::TryReadJSONString(
-                       ::hyleon::common::JSONField(item, "name"))
+        row.name = ::hyleon::common::TryReadJSONString(::hyleon::common::JSONField(item, "name"))
                        .value_or(std::string());
-        row.null_count = ::hyleon::common::TryReadJSONInt64(
-            ::hyleon::common::JSONField(item, "null_count"));
+        row.null_count =
+            ::hyleon::common::TryReadJSONInt64(::hyleon::common::JSONField(item, "null_count"));
         row.distinct_count = JSONReal(::hyleon::common::JSONField(item, "distinct_count"));
-        row.minimum = ::hyleon::common::TryReadJSONString(
-            ::hyleon::common::JSONField(item, "min"));
-        row.maximum = ::hyleon::common::TryReadJSONString(
-            ::hyleon::common::JSONField(item, "max"));
+        row.minimum = ::hyleon::common::TryReadJSONString(::hyleon::common::JSONField(item, "min"));
+        row.maximum = ::hyleon::common::TryReadJSONString(::hyleon::common::JSONField(item, "max"));
         return row;
       });
   return rows ? *rows : std::vector<ParsedColumnStatistics>{};
@@ -195,9 +188,8 @@ std::vector<std::string> ParseColumnsJson(const std::string& json) {
   auto document = ParseJSONArray(json);
   if (document) {
     const auto columns = ::hyleon::common::TryReadJSONItems<std::string>(
-        document->Root(), [](duckdb_yyjson::yyjson_val* item) {
-          return ::hyleon::common::TryReadJSONString(item);
-        });
+        document->Root(),
+        [](duckdb_yyjson::yyjson_val* item) { return ::hyleon::common::TryReadJSONString(item); });
     return columns ? *columns : std::vector<std::string>{};
   }
   std::vector<std::string> columns;
@@ -232,15 +224,13 @@ std::vector<FragmentDisplay> ParseFragmentsJson(const std::string& json) {
         }
         FragmentDisplay row;
         ::hyleon::common::ForEachJSONObjectField(item, [&](std::string_view field,
-                                                                 duckdb_yyjson::yyjson_val* value) {
+                                                           duckdb_yyjson::yyjson_val* value) {
           if (field == "fragment_id") {
-            row.fragment_id =
-                ::hyleon::common::TryReadJSONInt64(value).value_or(row.fragment_id);
+            row.fragment_id = ::hyleon::common::TryReadJSONInt64(value).value_or(row.fragment_id);
           } else if (field == "num_rows") {
             row.num_rows = ::hyleon::common::TryReadJSONInt64(value).value_or(row.num_rows);
           } else if (field == "disk_bytes") {
-            row.disk_bytes =
-                ::hyleon::common::TryReadJSONInt64(value).value_or(row.disk_bytes);
+            row.disk_bytes = ::hyleon::common::TryReadJSONInt64(value).value_or(row.disk_bytes);
           }
         });
         return row;
@@ -256,8 +246,7 @@ std::optional<std::vector<FragmentDisplay>> LoadFragments(duckdb::ClientContext&
     return std::nullopt;
   }
   hyleon::storage::RegisterLanceLocationCredentials(context, table.location);
-  const int64_t latest =
-      hyleon::storage::LanceDatasetLatestVersion(context, table.location);
+  const int64_t latest = hyleon::storage::LanceDatasetLatestVersion(context, table.location);
   if (latest >= 0 && latest == table.fragments_version && !table.fragments_json.empty()) {
     DUCKDB_LOG_DEBUG(context, "hyleon: fragments cache hit for table %lld at manifest version %lld",
                      static_cast<long long>(table.table_id),

@@ -18,19 +18,6 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/operator/logical_create_index.hpp"
 
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
-#include "hyleon/storage/catalog/registry.hpp"
-#include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
-#include "hyleon/storage/ffi/arrow_compat.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/index/index_incremental.hpp"
-#include "hyleon/storage/index/index_list.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/lance_metadata.hpp"
-#include "hyleon/storage/lance_storage.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parsed_data/create_index_info.hpp"
@@ -43,8 +30,21 @@
 #include "hyleon/common/json/json_reader.hpp"
 #include "hyleon/common/text/sql_quote.hpp"
 #include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/storage/catalog/registry.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
+#include "hyleon/storage/dataset/dataset_cache.hpp"
+#include "hyleon/storage/ffi/arrow_compat.hpp"
+#include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/storage/index/index_incremental.hpp"
+#include "hyleon/storage/index/index_list.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -62,11 +62,10 @@ namespace hyleon::storage {
 namespace {
 string IndexDefinitionText(const string& schema, const string& table,
                            const ::hyleon::metadata::IndexInfo& index) {
-  string definition = "CREATE INDEX " + ::hyleon::common::QuoteDoubleQuoted(index.name) +
-                      " ON " + ::hyleon::common::QuoteDoubleQuoted(schema) + "." +
-                      ::hyleon::common::QuoteDoubleQuoted(table) + " USING " +
-                      index.index_type + " (" +
-                      ::hyleon::common::DecodeIndexColumnsJson(index.columns_json) + ")";
+  string definition = "CREATE INDEX " + ::hyleon::common::QuoteDoubleQuoted(index.name) + " ON " +
+                      ::hyleon::common::QuoteDoubleQuoted(schema) + "." +
+                      ::hyleon::common::QuoteDoubleQuoted(table) + " USING " + index.index_type +
+                      " (" + ::hyleon::common::DecodeIndexColumnsJson(index.columns_json) + ")";
   const auto params = ::hyleon::common::TrimSpaceCopy(index.params_json);
   if (!params.empty() && params != "{}") {
     definition += " WITH (params = " + ::hyleon::common::QuoteDoubled(params, '\'') + ")";

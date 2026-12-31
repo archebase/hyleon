@@ -6,12 +6,12 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/sql_identifier.hpp"
-#include "hyleon/extension/session_option.hpp"
-#include "hyleon/storage/storage_path.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/common/failure/errors.hpp"
+#include "hyleon/extension/session_option.hpp"
+#include "hyleon/storage/storage_path.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::sql;
@@ -57,7 +57,7 @@ std::string CanonicalLibraryPath(const std::string& candidate) {
 
 std::string DynamicLibraryPath(ClientContext& context) {
   return hyleon::extension::ReadOptionText(context, HYLEON_FUNCTION_OPTIONS(),
-                                                   kHyleonFunctionOptionDynamicLibraryPath);
+                                           kHyleonFunctionOptionDynamicLibraryPath);
 }
 
 std::string DigestOfFile(ClientContext& context, const std::string& path) {
@@ -98,10 +98,9 @@ std::string ResolveLibraryPath(ClientContext& context, const std::string& declar
     }
     return CanonicalLibraryPath(candidate);
   }
-  const std::string candidate =
-      std::filesystem::path(declared).is_absolute()
-          ? declared
-          : hyleon::storage::JoinStoragePath(search_path, declared);
+  const std::string candidate = std::filesystem::path(declared).is_absolute()
+                                    ? declared
+                                    : hyleon::storage::JoinStoragePath(search_path, declared);
   if (!HasSuffix(candidate, kExtensionSuffix)) {
     throw InvalidInputException(
         "the engine loads a function library only out of a file ending with %s, so %s is not one",

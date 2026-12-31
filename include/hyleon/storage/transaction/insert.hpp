@@ -11,12 +11,10 @@ namespace hyleon::metadata {
 class MetadataStore;
 }
 using ::hyleon::metadata::MetadataStore;
-using ::hyleon::metadata::MetadataStore;
 namespace duckdb {
 class LogicalInsert;
 class PhysicalPlanGenerator;
 }
-
 
 namespace hyleon::storage {
 

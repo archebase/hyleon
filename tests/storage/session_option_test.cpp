@@ -128,8 +128,7 @@ void RequireSignedBounded(duckdb::Connection& db, std::string_view name, int64_t
 }
 
 int64_t ReadReadahead(duckdb::ClientContext& context, std::string_view name) {
-  return hyleon::extension::ReadOptionInteger(
-      context, hyleon::storage::LANCE_OPTIONS(), name);
+  return hyleon::extension::ReadOptionInteger(context, hyleon::storage::LANCE_OPTIONS(), name);
 }
 
 std::string ReadReadaheadError(duckdb::ClientContext& context, std::string_view name) {
@@ -178,36 +177,33 @@ TEST_CASE("an option read through the table falls back to its default when it is
   auto& context = *db.context;
 
   RequireUnbounded(db, hyleon::storage::kLanceOptionDeferredMaterialization);
-  REQUIRE((hyleon::extension::ReadOptionFlag(
-      context, hyleon::storage::LANCE_OPTIONS(),
-      hyleon::storage::kLanceOptionDeferredMaterialization)));
+  REQUIRE(
+      (hyleon::extension::ReadOptionFlag(context, hyleon::storage::LANCE_OPTIONS(),
+                                         hyleon::storage::kLanceOptionDeferredMaterialization)));
   Execute(db, "SET lance_deferred_materialization = false");
-  REQUIRE_FALSE((hyleon::extension::ReadOptionFlag(
-      context, hyleon::storage::LANCE_OPTIONS(),
-      hyleon::storage::kLanceOptionDeferredMaterialization)));
+  REQUIRE_FALSE(
+      (hyleon::extension::ReadOptionFlag(context, hyleon::storage::LANCE_OPTIONS(),
+                                         hyleon::storage::kLanceOptionDeferredMaterialization)));
 
   RequireUnbounded(db, hyleon::storage::kLanceStrictUniqueSetting);
-  REQUIRE_FALSE((hyleon::extension::ReadOptionFlag(
-      context, hyleon::storage::LANCE_OPTIONS(),
-      hyleon::storage::kLanceStrictUniqueSetting)));
+  REQUIRE_FALSE((hyleon::extension::ReadOptionFlag(context, hyleon::storage::LANCE_OPTIONS(),
+                                                   hyleon::storage::kLanceStrictUniqueSetting)));
   Execute(db, "SET hyleon_strict_unique = true");
-  REQUIRE((hyleon::extension::ReadOptionFlag(
-      context, hyleon::storage::LANCE_OPTIONS(),
-      hyleon::storage::kLanceStrictUniqueSetting)));
+  REQUIRE((hyleon::extension::ReadOptionFlag(context, hyleon::storage::LANCE_OPTIONS(),
+                                             hyleon::storage::kLanceStrictUniqueSetting)));
 
   RequireUnbounded(db, hyleon::storage::kHyleonMetadataOptionBackend);
-  REQUIRE((hyleon::extension::ReadOptionText(
-               context, hyleon::storage::HYLEON_METADATA_OPTIONS(),
-               hyleon::storage::kHyleonMetadataOptionBackend) == "duckdb"));
+  REQUIRE((hyleon::extension::ReadOptionText(context, hyleon::storage::HYLEON_METADATA_OPTIONS(),
+                                             hyleon::storage::kHyleonMetadataOptionBackend) ==
+           "duckdb"));
   Execute(db, "SET hyleon_metadata_backend = 'postgres'");
-  REQUIRE((hyleon::extension::ReadOptionText(
-               context, hyleon::storage::HYLEON_METADATA_OPTIONS(),
-               hyleon::storage::kHyleonMetadataOptionBackend) == "postgres"));
+  REQUIRE((hyleon::extension::ReadOptionText(context, hyleon::storage::HYLEON_METADATA_OPTIONS(),
+                                             hyleon::storage::kHyleonMetadataOptionBackend) ==
+           "postgres"));
 
   RequireUnbounded(db, hyleon::storage::kLanceOptionMaxRowsPerFile);
-  REQUIRE((hyleon::extension::ReadOptionCount(
-               context, hyleon::storage::LANCE_OPTIONS(),
-               hyleon::storage::kLanceOptionMaxRowsPerFile) == 0));
+  REQUIRE((hyleon::extension::ReadOptionCount(context, hyleon::storage::LANCE_OPTIONS(),
+                                              hyleon::storage::kLanceOptionMaxRowsPerFile) == 0));
 
   REQUIRE((hyleon::sql::GetMcapChunkCacheBytes(context) == 0));
 
@@ -221,17 +217,15 @@ TEST_CASE("an option read through the table falls back to its default when it is
   REQUIRE((hyleon::sql::GetAIRequestOptions(context).empty()));
 
   RequireUnbounded(db, hyleon::sql::kAlgorithmOptionGatewayUrl);
-  REQUIRE((hyleon::sql::GetAlgorithmGatewayUrl(context) ==
-           "http://127.0.0.1:8090"));
+  REQUIRE((hyleon::sql::GetAlgorithmGatewayUrl(context) == "http://127.0.0.1:8090"));
   RequireUnbounded(db, hyleon::sql::kAlgorithmOptionBatchRows);
   REQUIRE((hyleon::sql::GetAlgorithmBatchRows(context) == 512));
 
   RequireUnbounded(db, hyleon::sql::kHyleonFunctionOptionDynamicLibraryPath);
   REQUIRE((hyleon::sql::DynamicLibraryPath(context).empty()));
   RequireUnbounded(db, hyleon::sql::kHyleonFunctionOptionDefaultCatalog);
-  REQUIRE((hyleon::extension::ReadOptionText(
-               context, hyleon::sql::HYLEON_FUNCTION_OPTIONS(),
-               hyleon::sql::kHyleonFunctionOptionDefaultCatalog)
+  REQUIRE((hyleon::extension::ReadOptionText(context, hyleon::sql::HYLEON_FUNCTION_OPTIONS(),
+                                             hyleon::sql::kHyleonFunctionOptionDefaultCatalog)
                .empty()));
 }
 
@@ -258,127 +252,100 @@ TEST_CASE("an option whose value is NULL reads as the default it was registered 
   REQUIRE((model.empty()));
 
   Execute(db, "SET ai_max_images_per_call = NULL");
-  REQUIRE((hyleon::sql::GetAIMaxImagesPerCall(context) ==
-           hyleon::sql::kDefaultAiMaxImagesPerCall));
+  REQUIRE((hyleon::sql::GetAIMaxImagesPerCall(context) == hyleon::sql::kDefaultAiMaxImagesPerCall));
   Execute(db, "SET ai_http_timeout_s = NULL");
-  REQUIRE((hyleon::sql::GetAIHTTPTimeoutSeconds(context) ==
-           hyleon::sql::kDefaultAiHttpTimeoutSeconds));
+  REQUIRE(
+      (hyleon::sql::GetAIHTTPTimeoutSeconds(context) == hyleon::sql::kDefaultAiHttpTimeoutSeconds));
   Execute(db, "SET ai_max_concurrency = NULL");
-  REQUIRE((hyleon::sql::GetAIMaxConcurrency(context) ==
-           hyleon::sql::kDefaultAiMaxConcurrency));
+  REQUIRE((hyleon::sql::GetAIMaxConcurrency(context) == hyleon::sql::kDefaultAiMaxConcurrency));
   Execute(db, "SET ai_retry_backoff_ms = NULL");
-  REQUIRE((hyleon::sql::GetAIRetryBackoffMs(context) ==
-           hyleon::sql::kDefaultAiRetryBackoffMs));
+  REQUIRE((hyleon::sql::GetAIRetryBackoffMs(context) == hyleon::sql::kDefaultAiRetryBackoffMs));
 
   Execute(db, "SET algorithm_timeout_ms = NULL");
-  REQUIRE((hyleon::sql::GetAlgorithmTimeoutMs(context) ==
-           hyleon::sql::kDefaultAlgorithmTimeoutMs));
+  REQUIRE((hyleon::sql::GetAlgorithmTimeoutMs(context) == hyleon::sql::kDefaultAlgorithmTimeoutMs));
   Execute(db, "SET algorithm_connect_timeout_ms = NULL");
   REQUIRE((hyleon::sql::GetAlgorithmConnectTimeoutMs(context) ==
            hyleon::sql::kDefaultAlgorithmConnectTimeoutMs));
 
   Execute(db, "SET lance_fragment_readahead = NULL");
-  REQUIRE((hyleon::extension::ReadOptionInteger(
-               context, hyleon::storage::LANCE_OPTIONS(),
-               hyleon::storage::kLanceOptionFragmentReadahead) == 2));
+  REQUIRE(
+      (hyleon::extension::ReadOptionInteger(context, hyleon::storage::LANCE_OPTIONS(),
+                                            hyleon::storage::kLanceOptionFragmentReadahead) == 2));
   Execute(db, "SET lance_batch_readahead = NULL");
-  REQUIRE((hyleon::extension::ReadOptionInteger(
-               context, hyleon::storage::LANCE_OPTIONS(),
-               hyleon::storage::kLanceOptionBatchReadahead) == 8));
+  REQUIRE((hyleon::extension::ReadOptionInteger(context, hyleon::storage::LANCE_OPTIONS(),
+                                                hyleon::storage::kLanceOptionBatchReadahead) == 8));
 }
 
 TEST_CASE("a bounded option outside the bounds of its row is refused by name", "[session_option]") {
   PlanFixture fixture("session_option_bounds");
   auto& db = fixture.Db();
 
-  RequireBounded(db, hyleon::sql::kAiOptionMaxImagesPerCall, 1,
-                 hyleon::sql::kMaxAiMaxImagesPerCall,
-                 [](duckdb::ClientContext& context) {
-                   return hyleon::sql::GetAIMaxImagesPerCall(context);
-                 });
-  RequireBounded(db, hyleon::sql::kAiOptionHttpTimeoutSeconds, 1,
-                 hyleon::sql::kMaxAiHttpTimeoutSeconds,
-                 [](duckdb::ClientContext& context) {
-                   return hyleon::sql::GetAIHTTPTimeoutSeconds(context);
-                 });
-  RequireBounded(db, hyleon::sql::kAiOptionMaxConcurrency, 0,
-                 hyleon::sql::kMaxAiMaxConcurrency,
-                 [](duckdb::ClientContext& context) {
-                   return hyleon::sql::GetAIMaxConcurrency(context);
-                 });
-  RequireBounded(db, hyleon::sql::kAiOptionRetries, 0,
-                 hyleon::sql::kMaxAiRetries, [](duckdb::ClientContext& context) {
-                   return hyleon::sql::GetAIRetries(context);
-                 });
-  RequireBounded(db, hyleon::sql::kAiOptionRetryBackoffMs, 0,
-                 hyleon::sql::kMaxAiRetryBackoffMs,
-                 [](duckdb::ClientContext& context) {
-                   return hyleon::sql::GetAIRetryBackoffMs(context);
-                 });
+  RequireBounded(
+      db, hyleon::sql::kAiOptionMaxImagesPerCall, 1, hyleon::sql::kMaxAiMaxImagesPerCall,
+      [](duckdb::ClientContext& context) { return hyleon::sql::GetAIMaxImagesPerCall(context); });
+  RequireBounded(
+      db, hyleon::sql::kAiOptionHttpTimeoutSeconds, 1, hyleon::sql::kMaxAiHttpTimeoutSeconds,
+      [](duckdb::ClientContext& context) { return hyleon::sql::GetAIHTTPTimeoutSeconds(context); });
+  RequireBounded(
+      db, hyleon::sql::kAiOptionMaxConcurrency, 0, hyleon::sql::kMaxAiMaxConcurrency,
+      [](duckdb::ClientContext& context) { return hyleon::sql::GetAIMaxConcurrency(context); });
+  RequireBounded(db, hyleon::sql::kAiOptionRetries, 0, hyleon::sql::kMaxAiRetries,
+                 [](duckdb::ClientContext& context) { return hyleon::sql::GetAIRetries(context); });
+  RequireBounded(
+      db, hyleon::sql::kAiOptionRetryBackoffMs, 0, hyleon::sql::kMaxAiRetryBackoffMs,
+      [](duckdb::ClientContext& context) { return hyleon::sql::GetAIRetryBackoffMs(context); });
 
-  RequireBounded(db, hyleon::sql::kAlgorithmOptionTimeoutMs, 1,
-                 hyleon::sql::kMaxAlgorithmTimeoutMs,
-                 [](duckdb::ClientContext& context) {
-                   return hyleon::sql::GetAlgorithmTimeoutMs(context);
+  RequireBounded(
+      db, hyleon::sql::kAlgorithmOptionTimeoutMs, 1, hyleon::sql::kMaxAlgorithmTimeoutMs,
+      [](duckdb::ClientContext& context) { return hyleon::sql::GetAlgorithmTimeoutMs(context); });
+  RequireBounded(db, hyleon::sql::kAlgorithmOptionConnectTimeoutMs, 1,
+                 hyleon::sql::kMaxAlgorithmConnectTimeoutMs, [](duckdb::ClientContext& context) {
+                   return hyleon::sql::GetAlgorithmConnectTimeoutMs(context);
                  });
   RequireBounded(
-      db, hyleon::sql::kAlgorithmOptionConnectTimeoutMs, 1,
-      hyleon::sql::kMaxAlgorithmConnectTimeoutMs,
-      [](duckdb::ClientContext& context) {
-        return hyleon::sql::GetAlgorithmConnectTimeoutMs(context);
-      });
-  RequireBounded(db, hyleon::sql::kAlgorithmOptionBatchRows, 1,
-                 hyleon::sql::kMaxAlgorithmBatchRows,
-                 [](duckdb::ClientContext& context) {
-                   return hyleon::sql::GetAlgorithmBatchRows(context);
-                 });
+      db, hyleon::sql::kAlgorithmOptionBatchRows, 1, hyleon::sql::kMaxAlgorithmBatchRows,
+      [](duckdb::ClientContext& context) { return hyleon::sql::GetAlgorithmBatchRows(context); });
 
   RequireSignedBounded(db, hyleon::storage::kLanceOptionBatchReadahead, -1,
-                       hyleon::storage::kLanceMaxReadahead,
-                       [](duckdb::ClientContext& context) {
+                       hyleon::storage::kLanceMaxReadahead, [](duckdb::ClientContext& context) {
                          return hyleon::extension::ReadOptionInteger(
                              context, hyleon::storage::LANCE_OPTIONS(),
                              hyleon::storage::kLanceOptionBatchReadahead);
                        });
   RequireSignedBounded(db, hyleon::storage::kLanceOptionFragmentReadahead, -1,
-                       hyleon::storage::kLanceMaxReadahead,
-                       [](duckdb::ClientContext& context) {
+                       hyleon::storage::kLanceMaxReadahead, [](duckdb::ClientContext& context) {
                          return hyleon::extension::ReadOptionInteger(
                              context, hyleon::storage::LANCE_OPTIONS(),
                              hyleon::storage::kLanceOptionFragmentReadahead);
                        });
   RequireSignedBounded(db, hyleon::storage::kLanceOptionSmallFragmentReadahead, -1,
-                       hyleon::storage::kLanceMaxReadahead,
-                       [](duckdb::ClientContext& context) {
+                       hyleon::storage::kLanceMaxReadahead, [](duckdb::ClientContext& context) {
                          return hyleon::extension::ReadOptionInteger(
                              context, hyleon::storage::LANCE_OPTIONS(),
                              hyleon::storage::kLanceOptionSmallFragmentReadahead);
                        });
 
-  RequireSignedBounded(
-      db, hyleon::storage::kHyleonTransactionOptionTimeoutSeconds, 1,
-      hyleon::storage::kHyleonTransactionMaxSeconds,
-      [](duckdb::ClientContext& context) {
-        return hyleon::extension::ReadOptionInteger(
-            context, hyleon::storage::HYLEON_METADATA_OPTIONS(),
-            hyleon::storage::kHyleonTransactionOptionTimeoutSeconds);
-      });
-  RequireSignedBounded(
-      db, hyleon::storage::kHyleonTransactionOptionSnapshotRetentionSeconds, 0,
-      hyleon::storage::kHyleonTransactionMaxSeconds,
-      [](duckdb::ClientContext& context) {
-        return hyleon::extension::ReadOptionInteger(
-            context, hyleon::storage::HYLEON_METADATA_OPTIONS(),
-            hyleon::storage::kHyleonTransactionOptionSnapshotRetentionSeconds);
-      });
-  RequireSignedBounded(
-      db, hyleon::storage::kHyleonTransactionOptionGcTaskClaimSeconds, 1,
-      hyleon::storage::kHyleonTransactionMaxSeconds,
-      [](duckdb::ClientContext& context) {
-        return hyleon::extension::ReadOptionInteger(
-            context, hyleon::storage::HYLEON_METADATA_OPTIONS(),
-            hyleon::storage::kHyleonTransactionOptionGcTaskClaimSeconds);
-      });
+  RequireSignedBounded(db, hyleon::storage::kHyleonTransactionOptionTimeoutSeconds, 1,
+                       hyleon::storage::kHyleonTransactionMaxSeconds,
+                       [](duckdb::ClientContext& context) {
+                         return hyleon::extension::ReadOptionInteger(
+                             context, hyleon::storage::HYLEON_METADATA_OPTIONS(),
+                             hyleon::storage::kHyleonTransactionOptionTimeoutSeconds);
+                       });
+  RequireSignedBounded(db, hyleon::storage::kHyleonTransactionOptionSnapshotRetentionSeconds, 0,
+                       hyleon::storage::kHyleonTransactionMaxSeconds,
+                       [](duckdb::ClientContext& context) {
+                         return hyleon::extension::ReadOptionInteger(
+                             context, hyleon::storage::HYLEON_METADATA_OPTIONS(),
+                             hyleon::storage::kHyleonTransactionOptionSnapshotRetentionSeconds);
+                       });
+  RequireSignedBounded(db, hyleon::storage::kHyleonTransactionOptionGcTaskClaimSeconds, 1,
+                       hyleon::storage::kHyleonTransactionMaxSeconds,
+                       [](duckdb::ClientContext& context) {
+                         return hyleon::extension::ReadOptionInteger(
+                             context, hyleon::storage::HYLEON_METADATA_OPTIONS(),
+                             hyleon::storage::kHyleonTransactionOptionGcTaskClaimSeconds);
+                       });
 }
 
 TEST_CASE("a transaction timing option above the arithmetic bound is refused on read",
@@ -386,15 +353,12 @@ TEST_CASE("a transaction timing option above the arithmetic bound is refused on 
   PlanFixture fixture("session_option_transaction_bounds");
   auto& db = fixture.Db();
 
-  const auto over =
-      std::to_string(hyleon::storage::kHyleonTransactionMaxSeconds + 1);
+  const auto over = std::to_string(hyleon::storage::kHyleonTransactionMaxSeconds + 1);
   const auto huge = std::string("9223372036854775807");
-  const auto rendered_bound =
-      std::to_string(hyleon::storage::kHyleonTransactionMaxSeconds);
-  for (const auto& name :
-       {hyleon::storage::kHyleonTransactionOptionTimeoutSeconds,
-        hyleon::storage::kHyleonTransactionOptionSnapshotRetentionSeconds,
-        hyleon::storage::kHyleonTransactionOptionGcTaskClaimSeconds}) {
+  const auto rendered_bound = std::to_string(hyleon::storage::kHyleonTransactionMaxSeconds);
+  for (const auto& name : {hyleon::storage::kHyleonTransactionOptionTimeoutSeconds,
+                           hyleon::storage::kHyleonTransactionOptionSnapshotRetentionSeconds,
+                           hyleon::storage::kHyleonTransactionOptionGcTaskClaimSeconds}) {
     INFO("option: " << name);
     for (const auto& value : {over, huge}) {
       INFO("value: " << value);
@@ -421,9 +385,9 @@ TEST_CASE("a readahead setting above the value a scan can index is refused by na
   PlanFixture fixture("session_option_readahead_upper");
   auto& db = fixture.Db();
 
-  for (const auto& name : {hyleon::storage::kLanceOptionBatchReadahead,
-                           hyleon::storage::kLanceOptionFragmentReadahead,
-                           hyleon::storage::kLanceOptionSmallFragmentReadahead}) {
+  for (const auto& name :
+       {hyleon::storage::kLanceOptionBatchReadahead, hyleon::storage::kLanceOptionFragmentReadahead,
+        hyleon::storage::kLanceOptionSmallFragmentReadahead}) {
     INFO("option: " << name);
     Execute(db, "SET " + std::string(name) + " = " +
                     std::to_string(hyleon::storage::kLanceMaxReadahead + 1));
@@ -431,8 +395,7 @@ TEST_CASE("a readahead setting above the value a scan can index is refused by na
     INFO("error: " << error);
     REQUIRE((error.find(std::string(name)) != std::string::npos));
     REQUIRE((error.find("must be between -1 and " +
-                        std::to_string(hyleon::storage::kLanceMaxReadahead)) !=
-             std::string::npos));
+                        std::to_string(hyleon::storage::kLanceMaxReadahead)) != std::string::npos));
     Execute(db, "SET " + std::string(name) + " = NULL");
   }
 }
@@ -458,11 +421,9 @@ TEST_CASE("the readahead settings accept -1 and refuse anything below it", "[ses
     Execute(db, "SET " + std::string(name) + " = NULL");
     Execute(db, "RESET " + std::string(name));
   }
-  RequireBounded(db, hyleon::sql::kMcapOptionChunkCacheBytes, 0,
-                 hyleon::sql::ChunkCache::kMaxBytes,
+  RequireBounded(db, hyleon::sql::kMcapOptionChunkCacheBytes, 0, hyleon::sql::ChunkCache::kMaxBytes,
                  [](duckdb::ClientContext& context) {
-                   return static_cast<int64_t>(
-                       hyleon::sql::GetMcapChunkCacheBytes(context));
+                   return static_cast<int64_t>(hyleon::sql::GetMcapChunkCacheBytes(context));
                  });
 }
 
@@ -482,9 +443,8 @@ TEST_CASE("the small fragment scanner refuses a readahead above the scan bound",
   RequireField(db, default_plan, "Lance Fragment Readahead", "64");
 
   const auto bound = std::to_string(hyleon::storage::kLanceMaxReadahead);
-  for (const auto& out_of_range :
-       {std::to_string(hyleon::storage::kLanceMaxReadahead + 1),
-        std::string("9223372036854775807")}) {
+  for (const auto& out_of_range : {std::to_string(hyleon::storage::kLanceMaxReadahead + 1),
+                                   std::string("9223372036854775807")}) {
     INFO("value: " << out_of_range);
     Execute(db, "SET lance_small_fragment_readahead = " + out_of_range);
     std::string refusal = hyleon::storage::kLanceOptionSmallFragmentReadahead;

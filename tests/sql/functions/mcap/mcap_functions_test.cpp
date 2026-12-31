@@ -12,6 +12,8 @@
 #include <vector>
 
 #include "duckdb.hpp"
+#include "duckdb/hyleon_extension.hpp"
+#include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/sql/functions/mcap_chunk_cache.hpp"
 #include "hyleon/sql/functions/mcap_codec.hpp"
 #include "hyleon/sql/functions/mcap_container.hpp"
@@ -20,8 +22,6 @@
 #include "hyleon/sql/functions/mcap_time.hpp"
 #include "hyleon/sql/functions/mcap_writer.hpp"
 #include "hyleon/storage/lance_common.hpp"
-#include "duckdb/hyleon_extension.hpp"
-#include "hyleon/common/bytes/little_endian.hpp"
 
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
@@ -358,9 +358,8 @@ TEST_CASE("a message index that is malformed is refused", "[mcap_functions]") {
     const ScratchPath path("/tmp/hyleon_mcap_functions_message_index_past_end.mcap");
     auto container = ::hyleon::testing::TopicIndexContainerBytes(
         ::hyleon::testing::TopicIndexFlavor::MessageIndex);
-    ::hyleon::common::WriteU64At(container.bytes.data(),
-                                        container.message_index_length_position,
-                                        ::hyleon::common::ByteSwap(1ULL << 40U));
+    ::hyleon::common::WriteU64At(container.bytes.data(), container.message_index_length_position,
+                                 ::hyleon::common::ByteSwap(1ULL << 40U));
     WriteBytes(path, container.bytes);
 
     auto result = session.Query("SELECT * FROM mcap_topics('" + path + "')");
@@ -372,9 +371,8 @@ TEST_CASE("a message index that is malformed is refused", "[mcap_functions]") {
     const ScratchPath path("/tmp/hyleon_mcap_functions_message_index_offset_past_end.mcap");
     auto container = ::hyleon::testing::TopicIndexContainerBytes(
         ::hyleon::testing::TopicIndexFlavor::MessageIndex);
-    ::hyleon::common::WriteU64At(
-        container.bytes.data(), container.message_index_offset_position,
-        ::hyleon::common::ByteSwap(container.bytes.size() + 1));
+    ::hyleon::common::WriteU64At(container.bytes.data(), container.message_index_offset_position,
+                                 ::hyleon::common::ByteSwap(container.bytes.size() + 1));
     WriteBytes(path, container.bytes);
 
     auto result = session.Query("SELECT * FROM mcap_topics('" + path + "')");
@@ -513,8 +511,8 @@ TEST_CASE("a track whose span runs backwards past a BIGINT reports no negative f
     ::hyleon::testing::PutU32(message, static_cast<uint32_t>(index));
     ::hyleon::testing::PutU64(message, log_time);
     ::hyleon::testing::PutU64(message, log_time);
-    message.append(hyleon::sql::EncodeCompressedVideo(
-        {.format = "h264", .data = H264Frame(index == 0)}));
+    message.append(
+        hyleon::sql::EncodeCompressedVideo({.format = "h264", .data = H264Frame(index == 0)}));
     ::hyleon::testing::PutRecord(records, 0x05, message);
   }
   std::string chunk;
@@ -855,8 +853,8 @@ TEST_CASE("a frame carries a compressed video header timestamp before 1970 as a 
   message.log_time_ns = 1000000000LL;
   message.sequence = 0;
   message.sequence_set = true;
-  message.data = hyleon::sql::EncodeCompressedVideo(
-      {.format = "h264", .data = H264Frame(true)}, -1500000000LL, "cam_0");
+  message.data = hyleon::sql::EncodeCompressedVideo({.format = "h264", .data = H264Frame(true)},
+                                                    -1500000000LL, "cam_0");
   WriteBytes(path, hyleon::sql::WriteMcap({message}, "ros2", "hyleon"));
 
   EngineFixture fixture;
@@ -893,8 +891,7 @@ TEST_CASE("a compressed video field key wider than 64 bits keeps no framing", "[
   REQUIRE(refused.prefix.empty());
   REQUIRE(refused.suffix.empty());
 
-  const auto payload =
-      hyleon::sql::EncodeCompressedVideo({.format = "h264", .data = "frame"});
+  const auto payload = hyleon::sql::EncodeCompressedVideo({.format = "h264", .data = "frame"});
   const auto kept = hyleon::sql::SplitCompressedVideo(payload);
   REQUIRE(kept.prefix.empty());
   REQUIRE((kept.suffix == std::string("\x22\x04h264", 6)));
@@ -926,8 +923,7 @@ TEST_CASE("a compressed video field longer than the payload keeps no framing", "
   past_the_end.append("cd");
   REQUIRE(hyleon::sql::SplitCompressedVideo(past_the_end).prefix.empty());
 
-  const auto payload =
-      hyleon::sql::EncodeCompressedVideo({.format = "h264", .data = "frame"});
+  const auto payload = hyleon::sql::EncodeCompressedVideo({.format = "h264", .data = "frame"});
   const auto kept = hyleon::sql::SplitCompressedVideo(payload);
   REQUIRE(kept.prefix.empty());
   REQUIRE((kept.suffix == std::string("\x22\x04h264", 6)));
@@ -1234,8 +1230,7 @@ void WriteSummarylessStreamEpisode(const std::string& path, size_t message_count
          .sequence = static_cast<uint32_t>(index),
          .sequence_set = true}));
   }
-  WriteBytes(path, WithoutSummaryPointer(
-                       hyleon::sql::WriteMcap(messages, "ros2", "hyleon")));
+  WriteBytes(path, WithoutSummaryPointer(hyleon::sql::WriteMcap(messages, "ros2", "hyleon")));
 }
 
 void RequireStreamedSample(duckdb::Connection& session, const std::string& path) {
@@ -1326,8 +1321,7 @@ std::string WindowedSummarylessContainer() {
   auto message = ImageMessage({.log_time_ns = 1000000000LL, .data = ImagePayload(2048, 1024)});
   message.schema_data = schema_data;
   messages.push_back(std::move(message));
-  return WithoutSummaryPointer(
-      hyleon::sql::WriteMcap(messages, "ros2", "hyleon"));
+  return WithoutSummaryPointer(hyleon::sql::WriteMcap(messages, "ros2", "hyleon"));
 }
 
 std::string SummaryWithoutSchemaContainer() {
@@ -1440,8 +1434,8 @@ TEST_CASE(
   const ScratchPath chunked_path("/tmp/hyleon_mcap_functions_summaryless_empty_video_chunked.mcap");
   WriteBytes(chunked_path, hyleon::sql::WriteMcap(messages, "ros2", "hyleon"));
   const ScratchPath summaryless_path("/tmp/hyleon_mcap_functions_summaryless_empty_video.mcap");
-  WriteBytes(summaryless_path, WithoutSummaryPointer(hyleon::sql::WriteMcap(
-                                   messages, "ros2", "hyleon")));
+  WriteBytes(summaryless_path,
+             WithoutSummaryPointer(hyleon::sql::WriteMcap(messages, "ros2", "hyleon")));
 
   EngineFixture fixture;
   auto& session = fixture.Session();
@@ -1704,20 +1698,16 @@ TEST_CASE("the shared span helper keeps a forward span and refuses one past a BI
   using hyleon::sql::McapSpanCount;
   using hyleon::sql::McapSpanEnd;
   using hyleon::sql::McapSpanStart;
-  REQUIRE((hyleon::sql::SpanFps(McapSpanCount{3}, McapSpanStart{1000},
-                                                    McapSpanEnd{2000}) == 2000000.0));
+  REQUIRE((hyleon::sql::SpanFps(McapSpanCount{3}, McapSpanStart{1000}, McapSpanEnd{2000}) ==
+           2000000.0));
   REQUIRE((hyleon::sql::SignedDeltaNs(2000, 1000) == -1000));
-  REQUIRE((hyleon::sql::SpanFps(McapSpanCount{2}, McapSpanStart{2000},
-                                                    McapSpanEnd{1000}) == 0.0));
+  REQUIRE((hyleon::sql::SpanFps(McapSpanCount{2}, McapSpanStart{2000}, McapSpanEnd{1000}) == 0.0));
   const auto beyond = (static_cast<uint64_t>(1) << 63U) + 1U;
-  REQUIRE_THROWS_AS(hyleon::sql::SpanFps(McapSpanCount{2},
-                                                             McapSpanStart{beyond}, McapSpanEnd{1}),
+  REQUIRE_THROWS_AS(hyleon::sql::SpanFps(McapSpanCount{2}, McapSpanStart{beyond}, McapSpanEnd{1}),
                     duckdb::InvalidInputException);
-  REQUIRE_THROWS_AS(hyleon::sql::SpanFps(McapSpanCount{2}, McapSpanStart{0},
-                                                             McapSpanEnd{beyond}),
+  REQUIRE_THROWS_AS(hyleon::sql::SpanFps(McapSpanCount{2}, McapSpanStart{0}, McapSpanEnd{beyond}),
                     duckdb::InvalidInputException);
-  REQUIRE((hyleon::sql::SpanFps(McapSpanCount{1}, McapSpanStart{0},
-                                                    McapSpanEnd{1000}) == 0.0));
+  REQUIRE((hyleon::sql::SpanFps(McapSpanCount{1}, McapSpanStart{0}, McapSpanEnd{1000}) == 0.0));
 }
 
 TEST_CASE("a prepared mcap table function rebinds after the episode changes", "[mcap_functions]") {
@@ -1833,8 +1823,7 @@ std::string ChunkedVideoContainerWithPublishTimes(uint64_t log_time_ns, uint64_t
   ::hyleon::testing::PutU32(message, 0);
   ::hyleon::testing::PutU64(message, log_time_ns);
   ::hyleon::testing::PutU64(message, publish_time_ns);
-  message.append(hyleon::sql::EncodeCompressedVideo(
-      {.format = "h264", .data = H264Frame(true)}));
+  message.append(hyleon::sql::EncodeCompressedVideo({.format = "h264", .data = H264Frame(true)}));
   std::string records;
   ::hyleon::testing::PutRecord(records, 0x05, message);
   const auto chunk_start_offset = static_cast<uint64_t>(out.size());
@@ -2068,8 +2057,8 @@ TEST_CASE("a pushed time window keeps the per-topic ordinals of the family table
                          .log_time_ns = 1000000000LL + index,
                          .data = ImagePayload(4, 2)}));
     }
-    WriteBytes(summaryless, WithoutSummaryPointer(hyleon::sql::WriteMcap(
-                                messages, "ros2", "hyleon")));
+    WriteBytes(summaryless,
+               WithoutSummaryPointer(hyleon::sql::WriteMcap(messages, "ros2", "hyleon")));
     const auto all =
         FamilyOrdinals(session, "mcap_images", summaryless, "image_index, sample_index", "");
     REQUIRE((all.size() == 6));

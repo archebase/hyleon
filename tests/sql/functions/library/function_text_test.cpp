@@ -4,10 +4,10 @@
 #include <string>
 
 #include "duckdb.hpp"
+#include "duckdb/parser/statement/extension_statement.hpp"
 #include "hyleon/sql/functions/function_statements.hpp"
 #include "hyleon/sql/functions/function_type_list.hpp"
 #include "hyleon/sql/functions/library_path.hpp"
-#include "duckdb/parser/statement/extension_statement.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
@@ -114,15 +114,13 @@ TEST_CASE("an unbalanced type list is refused", "[function_text]") {
   auto& db = fixture.Db();
   REQUIRE(Rejects(db, "CREATE FUNCTION f(x DECIMAL(18,4"));
   REQUIRE(Rejects(db, "CREATE FUNCTION f() RETURNS DECIMAL(18,4 AS 'lib' LANGUAGE C"));
-  REQUIRE_THROWS_AS(hyleon::sql::SplitTypeList("INTEGER,,BIGINT"),
-                    duckdb::ParserException);
-  REQUIRE_THROWS_AS(hyleon::sql::SplitTypeList("INTEGER]"),
-                    duckdb::ParserException);
+  REQUIRE_THROWS_AS(hyleon::sql::SplitTypeList("INTEGER,,BIGINT"), duckdb::ParserException);
+  REQUIRE_THROWS_AS(hyleon::sql::SplitTypeList("INTEGER]"), duckdb::ParserException);
 }
 
 TEST_CASE("the one type list splitter keeps entries whole", "[function_text]") {
-  const auto entries = hyleon::sql::SplitTypeList(
-      "DOUBLE PRECISION, DECIMAL(18,4), STRUCT(a INTEGER)");
+  const auto entries =
+      hyleon::sql::SplitTypeList("DOUBLE PRECISION, DECIMAL(18,4), STRUCT(a INTEGER)");
   REQUIRE((entries.size() == 3));
   REQUIRE((entries[0] == "DOUBLE PRECISION"));
   REQUIRE((entries[1] == "DECIMAL(18,4)"));
@@ -183,16 +181,14 @@ TEST_CASE("a bare library name needs a dynamic library search path", "[function_
   ::hyleon::testing::EngineFixture fixture;
   auto& session = fixture.Session();
   REQUIRE(hyleon::sql::DynamicLibraryPath(*session.context).empty());
-  REQUIRE_THROWS_AS(
-      hyleon::sql::ResolveLibraryPath(*session.context, "missinglib"),
-      duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::ResolveLibraryPath(*session.context, "missinglib"),
+                    duckdb::InvalidInputException);
 }
 
 TEST_CASE("a library path must carry the engine's extension suffix", "[function_text]") {
   ::hyleon::testing::EngineFixture fixture;
   auto& session = fixture.Session();
-  REQUIRE_THROWS_AS(hyleon::sql::ResolveLibraryPath(
-                        *session.context, "/opt/hyleon/libhyleon.so"),
+  REQUIRE_THROWS_AS(hyleon::sql::ResolveLibraryPath(*session.context, "/opt/hyleon/libhyleon.so"),
                     duckdb::InvalidInputException);
 }
 
@@ -203,15 +199,13 @@ TEST_CASE("a relative library path joins the dynamic library search path", "[fun
   const auto& search_path = static_cast<const std::string&>(directory);
   std::filesystem::create_directories(search_path);
   REQUIRE((!session.Query("SET hyleon_dynamic_library_path = '" + search_path + "'")->HasError()));
-  REQUIRE(
-      (hyleon::sql::DynamicLibraryPath(*session.context) == search_path));
+  REQUIRE((hyleon::sql::DynamicLibraryPath(*session.context) == search_path));
 
-  REQUIRE_THROWS_AS(
-      hyleon::sql::ResolveLibraryPath(*session.context, "missinglib"),
-      duckdb::IOException);
-  REQUIRE_THROWS_AS(hyleon::sql::ResolveLibraryPath(
-                        *session.context, "sub/missing.duckdb_extension"),
+  REQUIRE_THROWS_AS(hyleon::sql::ResolveLibraryPath(*session.context, "missinglib"),
                     duckdb::IOException);
+  REQUIRE_THROWS_AS(
+      hyleon::sql::ResolveLibraryPath(*session.context, "sub/missing.duckdb_extension"),
+      duckdb::IOException);
 }
 
 TEST_CASE("a library path outside the dynamic library search path is refused", "[function_text]") {
@@ -222,9 +216,9 @@ TEST_CASE("a library path outside the dynamic library search path is refused", "
   std::filesystem::create_directories(search_path);
   REQUIRE((!session.Query("SET hyleon_dynamic_library_path = '" + search_path + "'")->HasError()));
 
-  REQUIRE_THROWS_AS(hyleon::sql::ResolveLibraryPath(
-                        *session.context, "/opt/hyleon/outside.duckdb_extension"),
-                    duckdb::PermissionException);
+  REQUIRE_THROWS_AS(
+      hyleon::sql::ResolveLibraryPath(*session.context, "/opt/hyleon/outside.duckdb_extension"),
+      duckdb::PermissionException);
 }
 
 TEST_CASE("the same library file has one resolved path however it is written", "[function_text]") {
@@ -248,27 +242,23 @@ TEST_CASE("the same library file has one resolved path however it is written", "
   REQUIRE((hyleon::sql::ResolveLibraryPath(
                *session.context, "libraries/../libraries/hyleon_test_udf.duckdb_extension") ==
            expected));
-  REQUIRE((hyleon::sql::ResolveLibraryPath(*session.context, library_path) ==
-           expected));
-  REQUIRE((hyleon::sql::ResolveLibraryPath(
-               *session.context, base + "/libraries/./hyleon_test_udf" + ".duckdb_extension") ==
-           expected));
+  REQUIRE((hyleon::sql::ResolveLibraryPath(*session.context, library_path) == expected));
+  REQUIRE((hyleon::sql::ResolveLibraryPath(*session.context, base + "/libraries/./hyleon_test_udf" +
+                                                                 ".duckdb_extension") == expected));
   REQUIRE((!session.Query("SET hyleon_dynamic_library_path = '" + libraries + "/../libraries'")
                 ->HasError()));
-  REQUIRE((hyleon::sql::DynamicLibraryPath(*session.context) ==
-           libraries + "/../libraries"));
-  REQUIRE((
-      hyleon::sql::ResolveLibraryPath(*session.context, "hyleon_test_udf") ==
-      hyleon::sql::ResolveLibraryPath(
-          *session.context, base + "/libraries/./hyleon_test_udf" + ".duckdb_extension")));
+  REQUIRE((hyleon::sql::DynamicLibraryPath(*session.context) == libraries + "/../libraries"));
+  REQUIRE((hyleon::sql::ResolveLibraryPath(*session.context, "hyleon_test_udf") ==
+           hyleon::sql::ResolveLibraryPath(
+               *session.context, base + "/libraries/./hyleon_test_udf" + ".duckdb_extension")));
 }
 
 TEST_CASE("a digest of a missing function library is refused", "[function_text]") {
   ::hyleon::testing::EngineFixture fixture;
   auto& session = fixture.Session();
-  REQUIRE_THROWS_AS(hyleon::sql::DigestOfFile(
-                        *session.context, "/tmp/hyleon_function_text_missing_library.so"),
-                    duckdb::IOException);
+  REQUIRE_THROWS_AS(
+      hyleon::sql::DigestOfFile(*session.context, "/tmp/hyleon_function_text_missing_library.so"),
+      duckdb::IOException);
 }
 
 TEST_CASE("a digest of a present function library is its sha256", "[function_text]") {

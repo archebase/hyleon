@@ -181,8 +181,7 @@ TEST_CASE("a registered secret type is told apart from one that never registered
 
   REQUIRE(hyleon::storage::SecretTypeRegistered(manager, "lance"));
   REQUIRE(hyleon::storage::SecretTypeRegistered(manager, "ai_provider"));
-  REQUIRE_FALSE(
-      hyleon::storage::SecretTypeRegistered(manager, "no_such_secret_type"));
+  REQUIRE_FALSE(hyleon::storage::SecretTypeRegistered(manager, "no_such_secret_type"));
 }
 
 TEST_CASE("an object location identity drops every key the redaction rules call a secret",
@@ -234,8 +233,8 @@ TEST_CASE("a stored secret value is redacted exactly when the redaction rule say
     keys.emplace_back(key, false);
   }
   for (const auto& entry : keys) {
-    ::hyleon::storage::StoreSecretValue(
-        secret, duckdb::Identifier(entry.first), duckdb::Value(SecretValue(entry.first)));
+    ::hyleon::storage::StoreSecretValue(secret, duckdb::Identifier(entry.first),
+                                        duckdb::Value(SecretValue(entry.first)));
   }
   for (const auto& entry : keys) {
     INFO("key: " << entry.first);

@@ -46,8 +46,8 @@ struct OpenAIChatRequest {
 };
 
 ::hyleon::common::JSONDocument ParseJSONResponse(const string& text,
-                                                       duckdb_yyjson::yyjson_read_flag flags,
-                                                       const char* what) {
+                                                 duckdb_yyjson::yyjson_read_flag flags,
+                                                 const char* what) {
   duckdb_yyjson::yyjson_read_err error{};
   auto doc = ::hyleon::common::JSONDocument::Parse(text, flags, error);
   if (!doc) {
@@ -124,12 +124,12 @@ string MergeRequestOptions(const string& body, const ParsedAIRequestOptions& opt
 string NormalizeJSONOutput(string content) {
   content = ::hyleon::common::TrimSpaceCopy(std::move(content));
   duckdb_yyjson::yyjson_read_err error;
-  const auto doc = ::hyleon::common::JSONDocument::Parse(
-      content,
-      duckdb_yyjson::YYJSON_READ_ALLOW_INF_AND_NAN |
-          duckdb_yyjson::YYJSON_READ_ALLOW_TRAILING_COMMAS |
-          duckdb_yyjson::YYJSON_READ_BIGNUM_AS_RAW,
-      error);
+  const auto doc =
+      ::hyleon::common::JSONDocument::Parse(content,
+                                            duckdb_yyjson::YYJSON_READ_ALLOW_INF_AND_NAN |
+                                                duckdb_yyjson::YYJSON_READ_ALLOW_TRAILING_COMMAS |
+                                                duckdb_yyjson::YYJSON_READ_BIGNUM_AS_RAW,
+                                            error);
   if (!doc) {
     throw InvalidInputException("LLM response for ai_eval_json must be valid JSON; got: %s",
                                 ::hyleon::common::BoundedTextPreview(content));
@@ -205,8 +205,7 @@ vector<string> ExtractIndexedResultsArray(const string& body, bool text_output) 
 bool ParseAIPredResponse(string content) {
   content = ::hyleon::common::TrimSpaceCopy(std::move(content));
   bool result = false;
-  if (const auto parsed = ::hyleon::common::ParseBoolTextOption(content);
-      parsed.has_value()) {
+  if (const auto parsed = ::hyleon::common::ParseBoolTextOption(content); parsed.has_value()) {
     return *parsed;
   }
   auto doc = ParseJSONResponse(content, duckdb_yyjson::YYJSON_READ_ALLOW_INF_AND_NAN,
@@ -218,8 +217,7 @@ bool ParseAIPredResponse(string content) {
   if (root != nullptr) {
     string text;
     if (::hyleon::common::TryReadJSONStringField(root, "answer", text)) {
-      if (const auto parsed = ::hyleon::common::ParseBoolTextOption(text);
-          parsed.has_value()) {
+      if (const auto parsed = ::hyleon::common::ParseBoolTextOption(text); parsed.has_value()) {
         return *parsed;
       }
     }
@@ -273,8 +271,8 @@ string BuildStructuredJSONPrompt(const string& schema, const string& prompt) {
 }
 
 string BuildOpenAIResponsesBody(const AIProviderConfig& config, const OpenAIChatRequest& request) {
-  string content = R"([{"type":"input_text","text":")" +
-                   ::hyleon::common::JsonEscape(request.prompt) + "\"}";
+  string content =
+      R"([{"type":"input_text","text":")" + ::hyleon::common::JsonEscape(request.prompt) + "\"}";
   for (const auto& image : request.images) {
     content += R"(,{"type":"input_image","image_url":"data:)" +
                ::hyleon::common::JsonEscape(image.mime_type) + ";base64," +
@@ -284,8 +282,7 @@ string BuildOpenAIResponsesBody(const AIProviderConfig& config, const OpenAIChat
   const auto system = request.system_prompt.empty()
                           ? string()
                           : R"({"role":"system","content":[{"type":"input_text","text":")" +
-                                ::hyleon::common::JsonEscape(request.system_prompt) +
-                                "\"}]},";
+                                ::hyleon::common::JsonEscape(request.system_prompt) + "\"}]},";
   auto body = R"({"model":")" + ::hyleon::common::JsonEscape(config.model) +
               R"(","stream":true,"input":[)" + system + R"({"role":"user","content":)" + content +
               "}]" + BuildResponseFormat(request.schema, request.batch) + "}";
@@ -305,8 +302,8 @@ string BuildChatCompletionsBody(const AIProviderConfig& config, const OpenAIChat
                           ? string()
                           : R"({"role":"system","content":")" +
                                 ::hyleon::common::JsonEscape(request.system_prompt) + "\"},";
-  auto body = R"({"model":")" + ::hyleon::common::JsonEscape(config.model) +
-              R"(","messages":[)" + system + R"({"role":"user","content":)" + content + "}]";
+  auto body = R"({"model":")" + ::hyleon::common::JsonEscape(config.model) + R"(","messages":[)" +
+              system + R"({"role":"user","content":)" + content + "}]";
   if (request.json_response) {
     body += R"(,"response_format":{"type":"json_object"})";
   }
@@ -358,8 +355,7 @@ string ExtractResponsesOutputText(const string& body) {
   return result;
 }
 
-string ChatCompletionsPath(const AIProviderConfig& config,
-                           const ::hyleon::common::UriParts& url) {
+string ChatCompletionsPath(const AIProviderConfig& config, const ::hyleon::common::UriParts& url) {
   static constexpr const char* endpoint = "/chat/completions";
   if (!config.chat_path.empty()) {
     return url.remainder + config.chat_path;
@@ -377,8 +373,8 @@ string ExtractChatCompletionsText(const string& body) {
                      ? duckdb_yyjson::yyjson_arr_get_first(choices)
                      : nullptr;
   auto* message = ::hyleon::common::JSONField(choice, "message");
-  const auto content = ::hyleon::common::TryReadJSONString(
-      ::hyleon::common::JSONField(message, "content"));
+  const auto content =
+      ::hyleon::common::TryReadJSONString(::hyleon::common::JSONField(message, "content"));
   if (!content) {
     throw InvalidInputException(
         "OpenAI chat completions response has no choices[0].message.content: %s",
@@ -537,8 +533,7 @@ string CallResponsesProvider(const AIProviderConfig& config, const OpenAIChatReq
   auto url = DecomposeProviderURL(config.base_url);
   auto body = BuildOpenAIResponsesBody(config, request);
   return ExtractResponsesOutputText(PostProviderRequest(
-      config,
-      {::hyleon::common::UriOrigin(url), url.remainder + "/responses", std::move(body)},
+      config, {::hyleon::common::UriOrigin(url), url.remainder + "/responses", std::move(body)},
       context));
 }
 
@@ -547,8 +542,7 @@ string CallChatCompletionsProvider(const AIProviderConfig& config, const OpenAIC
   auto url = DecomposeProviderURL(config.base_url);
   auto body = BuildChatCompletionsBody(config, request);
   return ExtractChatCompletionsText(PostProviderRequest(
-      config,
-      {::hyleon::common::UriOrigin(url), ChatCompletionsPath(config, url), std::move(body)},
+      config, {::hyleon::common::UriOrigin(url), ChatCompletionsPath(config, url), std::move(body)},
       context));
 }
 

@@ -14,14 +14,14 @@ extern "C" {
 #include <string>
 #include <utility>
 
-#include "hyleon/sql/functions/depth_compression.hpp"
 #include "hyleon/media/ffmpeg_support.hpp"
+#include "hyleon/sql/functions/depth_compression.hpp"
 
 #include "duckdb/common/exception.hpp"
-#include "hyleon/media/camera_geometry.hpp"
-#include "hyleon/types/hyleon_types.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/media/camera_geometry.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 
 #include <algorithm>
 #include <cstdarg>
@@ -315,7 +315,7 @@ DepthImage DecodeGray16(const string& data, const string& extradata, DepthSize s
   image.width = static_cast<uint32_t>(frame->width);
   image.height = static_cast<uint32_t>(frame->height);
   hyleon::media::ResizeFrameBuffer(image.pixels, image.width, image.height, 2,
-                                           "decoded depth frame");
+                                   "decoded depth frame");
   size_t const row = static_cast<size_t>(image.width) * 2;
   CopyRows(image.pixels.data(), row, const_char_ptr_cast(frame->data[0]),
            static_cast<size_t>(frame->linesize[0]), row, image.height);
@@ -465,8 +465,8 @@ hyleon::types::ImageValue DecompressDepthImage(DepthCodec codec, const string& b
     throw InvalidInputException("depth image width of %s pixels overflows the row stride",
                                 std::to_string(decoded.width));
   }
-  return hyleon::media::MakeMono16Image(
-      static_cast<int32_t>(decoded.width), static_cast<int32_t>(decoded.height), decoded.pixels);
+  return hyleon::media::MakeMono16Image(static_cast<int32_t>(decoded.width),
+                                        static_cast<int32_t>(decoded.height), decoded.pixels);
 }
 
 }

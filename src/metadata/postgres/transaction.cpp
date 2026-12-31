@@ -213,8 +213,8 @@ std::string PostgresMetadataStore::PgSqlState(PGresult* result) {
   return code == nullptr ? std::string() : std::string(code);
 }
 
-::hyleon::common::FailureReport PostgresMetadataStore::PgFailure(
-    std::string_view sqlstate, const std::string& detail) {
+::hyleon::common::FailureReport PostgresMetadataStore::PgFailure(std::string_view sqlstate,
+                                                                 const std::string& detail) {
   return TransactionFailure(kRollbackStatement, sqlstate, detail);
 }
 

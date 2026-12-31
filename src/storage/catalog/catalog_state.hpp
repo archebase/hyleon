@@ -12,9 +12,9 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_set.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/transaction/transaction.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/transaction/pending_transaction_entries.hpp"
-#include "duckdb/transaction/transaction.hpp"
 
 namespace hyleon::storage {
 using namespace ::duckdb;

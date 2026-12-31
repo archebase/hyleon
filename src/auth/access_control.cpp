@@ -5,9 +5,6 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
-#include "hyleon/sql/operators/scan_bind_data.hpp"
-#include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_attach.hpp"
@@ -38,6 +35,9 @@
 #include "duckdb/planner/operator/logical_update_extensions.hpp"
 #include "duckdb/planner/operator/logical_vacuum.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/sql/operators/scan_bind_data.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -62,7 +62,6 @@ using namespace ::hyleon::pgwire;
 #include "detail/access_control_detail.hpp"
 
 namespace hyleon::auth {
-
 
 using duckdb::ClientContext;
 using duckdb::PermissionException;
@@ -199,8 +198,6 @@ bool CheckExplicitPrivilege(MetadataStore& store, const std::vector<int64_t>& ef
            EffectiveRolesContain(effective_roles, entry.role_id);
   });
 }
-
-
 
 bool IsInternalSession(ClientContext& context) {
   const auto* identity = FindSessionIdentity(context);

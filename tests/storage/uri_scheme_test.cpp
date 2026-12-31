@@ -2,11 +2,11 @@
 
 #include <string>
 
+#include "hyleon/common/text/uri.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/sql/uri_scheme.hpp"
-#include "hyleon/common/text/uri.hpp"
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 

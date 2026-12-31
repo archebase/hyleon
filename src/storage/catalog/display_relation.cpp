@@ -11,12 +11,6 @@
 #include "detail/display_helpers.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "hyleon/storage/catalog/display.hpp"
-#include "hyleon/storage/catalog/registry.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/lance_storage.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/column_definition.hpp"
@@ -26,6 +20,12 @@
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/pgwire/catalog_internal.hpp"
+#include "hyleon/storage/catalog/display.hpp"
+#include "hyleon/storage/catalog/registry.hpp"
+#include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "yyjson.hpp"
 
 using namespace ::duckdb;
@@ -88,8 +88,8 @@ void FillResolvedTable(const ::hyleon::metadata::ResolvedTableEntry& entry,
   resolved.catalog_name = entry.catalog.name;
   resolved.schema_name = entry.schema.name;
   resolved.table_name = entry.table.name;
-  resolved.location = hyleon::storage::LanceResolveRegistryLocation(
-      entry.catalog.location, entry.table.location);
+  resolved.location =
+      hyleon::storage::LanceResolveRegistryLocation(entry.catalog.location, entry.table.location);
   resolved.read_only = entry.catalog.ReadOnly();
   resolved.fragments_json = entry.table.catalog_fragments_json;
   resolved.fragments_version = entry.table.fragments_version;
@@ -176,8 +176,8 @@ public:
         row.object_id = table.id;
         row.owner_id = table.owner_id;
         row.deleted = table.deleted;
-        row.location = hyleon::storage::LanceResolveRegistryLocation(
-            catalog.location, table.location);
+        row.location =
+            hyleon::storage::LanceResolveRegistryLocation(catalog.location, table.location);
         row.dataset_version = ::hyleon::common::LanceSnapshotId(table.dataset_version);
         row.purge_started_at = table.purge_started_at;
         rows.push_back(std::move(row));
@@ -198,8 +198,8 @@ public:
         if (schema_location.empty()) {
           schema_location = ::hyleon::common::JoinUrlPath(catalog.location, schema.name);
         }
-        row.location = hyleon::storage::LanceResolveRegistryLocation(
-            catalog.location, schema_location);
+        row.location =
+            hyleon::storage::LanceResolveRegistryLocation(catalog.location, schema_location);
         row.purge_started_at = schema.purge_started_at;
         rows.push_back(std::move(row));
         add_tables(catalog, schema, store.ListTables(schema.id));
@@ -350,8 +350,8 @@ public:
       if (!table.deleted) {
         return;
       }
-      const auto location = hyleon::storage::LanceResolveRegistryLocation(
-          catalog.location, table.location);
+      const auto location =
+          hyleon::storage::LanceResolveRegistryLocation(catalog.location, table.location);
       hyleon::storage::RegisterLanceLocationCredentials(context, location);
       const ::hyleon::storage::LanceDatasetHandle handle =
           ::hyleon::storage::LanceOpenPathDataset(context, location);
@@ -360,10 +360,9 @@ public:
       }
       duckdb::ColumnList columns;
       duckdb::vector<duckdb::unique_ptr<duckdb::Constraint>> constraints;
-      hyleon::storage::LancePopulateColumnsFromDataset(
-          context, handle.Handle(), columns, &constraints, nullptr);
-      const auto nullable =
-          hyleon::storage::LanceColumnNullability(columns, constraints);
+      hyleon::storage::LancePopulateColumnsFromDataset(context, handle.Handle(), columns,
+                                                       &constraints, nullptr);
+      const auto nullable = hyleon::storage::LanceColumnNullability(columns, constraints);
       duckdb::idx_t column_index = 0;
       for (const auto& column : columns.Logical()) {
         const auto column_name = column.Name().GetIdentifierName();
@@ -384,8 +383,7 @@ public:
         const auto metadata =
             hyleon::storage::LanceReadColumnMetadata(handle.Handle(), column_name);
         row.has_default =
-            metadata.find(hyleon::storage::kLanceFieldDefaultExprMetadataKey) !=
-            metadata.end();
+            metadata.find(hyleon::storage::kLanceFieldDefaultExprMetadataKey) != metadata.end();
         rows.push_back(std::move(row));
         column_index++;
       }
@@ -577,10 +575,9 @@ public:
     }
     duckdb::ColumnList columns;
     duckdb::vector<duckdb::unique_ptr<duckdb::Constraint>> constraints;
-    hyleon::storage::LancePopulateColumnsFromDataset(context, handle.Handle(),
-                                                                    columns, &constraints, nullptr);
-    const auto nullable =
-        hyleon::storage::LanceColumnNullability(columns, constraints);
+    hyleon::storage::LancePopulateColumnsFromDataset(context, handle.Handle(), columns,
+                                                     &constraints, nullptr);
+    const auto nullable = hyleon::storage::LanceColumnNullability(columns, constraints);
     const auto qualified = QualifiedNameText(catalog_name, schema_name, table_name);
     std::vector<std::string> statements;
     std::string definition = "CREATE TABLE " + qualified + " (";
@@ -594,15 +591,12 @@ public:
       if (column_index < nullable.size() && !nullable[column_index]) {
         column_definition += " NOT NULL";
       }
-      const auto metadata =
-          hyleon::storage::LanceReadColumnMetadata(handle.Handle(), column_name);
-      const auto default_value =
-          metadata.find(hyleon::storage::kLanceFieldDefaultExprMetadataKey);
+      const auto metadata = hyleon::storage::LanceReadColumnMetadata(handle.Handle(), column_name);
+      const auto default_value = metadata.find(hyleon::storage::kLanceFieldDefaultExprMetadataKey);
       if (default_value != metadata.end() && !default_value->second.empty()) {
         column_definition += " DEFAULT " + default_value->second;
       }
-      const auto comment =
-          hyleon::storage::LanceReadColumnComment(handle.Handle(), column_name);
+      const auto comment = hyleon::storage::LanceReadColumnComment(handle.Handle(), column_name);
       if (comment && !comment->empty()) {
         comments.push_back("COMMENT ON COLUMN " + qualified + "." + QuoteDoubleQuoted(column_name) +
                            " IS " + QuoteDoubled(*comment, '\'') + ";");
@@ -614,8 +608,7 @@ public:
                                            [](const std::string& value) { return value; }) +
                   ");";
     statements.push_back(std::move(definition));
-    const auto table_comment =
-        hyleon::storage::LanceReadTableComment(handle.Handle());
+    const auto table_comment = hyleon::storage::LanceReadTableComment(handle.Handle());
     if (table_comment && !table_comment->empty()) {
       statements.push_back("COMMENT ON TABLE " + qualified + " IS " +
                            QuoteDoubled(*table_comment, '\'') + ";");
@@ -674,8 +667,8 @@ private:
   static int64_t MeasureTableTotalBytes(duckdb::ClientContext& context,
                                         const ::hyleon::metadata::CatalogInfo& catalog,
                                         const ::hyleon::metadata::TableInfo& table) {
-    const auto location = hyleon::storage::LanceResolveRegistryLocation(
-        catalog.location, table.location);
+    const auto location =
+        hyleon::storage::LanceResolveRegistryLocation(catalog.location, table.location);
     return hyleon::storage::LanceLocationTotalSize(context, location);
   }
 };

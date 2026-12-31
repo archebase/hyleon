@@ -200,8 +200,8 @@ TEST_CASE("MakeU32 keeps counts that fit and refuses the ones that do not", "[li
   REQUIRE((::hyleon::common::MakeU32(std::numeric_limits<uint32_t>::max(), "test count") ==
            std::numeric_limits<uint32_t>::max()));
   try {
-    ::hyleon::common::MakeU32(
-        static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1, "test count");
+    ::hyleon::common::MakeU32(static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1,
+                              "test count");
     FAIL("a u32 count above 4294967295 was accepted");
   } catch (const InvalidInputException& error) {
     const std::string text(error.what());
@@ -215,8 +215,8 @@ TEST_CASE("MakeU16 keeps counts that fit and refuses the ones that do not", "[li
   REQUIRE((::hyleon::common::MakeU16(std::numeric_limits<uint16_t>::max(), "test count") ==
            std::numeric_limits<uint16_t>::max()));
   try {
-    ::hyleon::common::MakeU16(
-        static_cast<uint64_t>(std::numeric_limits<uint16_t>::max()) + 1, "test count");
+    ::hyleon::common::MakeU16(static_cast<uint64_t>(std::numeric_limits<uint16_t>::max()) + 1,
+                              "test count");
     FAIL("a u16 count above 65535 was accepted");
   } catch (const InvalidInputException& error) {
     const std::string text(error.what());

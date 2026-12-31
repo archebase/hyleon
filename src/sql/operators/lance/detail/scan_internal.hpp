@@ -17,8 +17,6 @@
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "hyleon/sql/operators/scan_bind_data.hpp"
-#include "hyleon/storage/lance_common.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
@@ -26,6 +24,8 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/table_filter.hpp"
+#include "hyleon/sql/operators/scan_bind_data.hpp"
+#include "hyleon/storage/lance_common.hpp"
 
 namespace hyleon::sql {
 using namespace ::duckdb;

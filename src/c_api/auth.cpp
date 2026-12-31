@@ -87,11 +87,10 @@ bool FindRole(duckdb::Connection& connection, const std::string& name, RoleRecor
 
 int64_t CountRoles(duckdb::Connection& connection) {
   duckdb::vector<duckdb::Value> values;
-  auto result =
-      RunRoleQuery(connection,
-                   "SELECT count(*) FROM " +
-                       ::hyleon::common::HelperFunctionSql("__hyleon_role_list") + "()",
-                   values);
+  auto result = RunRoleQuery(
+      connection,
+      "SELECT count(*) FROM " + ::hyleon::common::HelperFunctionSql("__hyleon_role_list") + "()",
+      values);
   auto chunk = result->Fetch();
   if (!chunk || chunk->size() == 0) {
     throw std::runtime_error("the role count query returned no row");
@@ -101,11 +100,11 @@ int64_t CountRoles(duckdb::Connection& connection) {
 
 std::string FirstSuperuserName(duckdb::Connection& connection) {
   duckdb::vector<duckdb::Value> values;
-  auto result = RunRoleQuery(connection,
-                             "SELECT name FROM " +
-                                 ::hyleon::common::HelperFunctionSql("__hyleon_role_list") +
-                                 "() WHERE superuser ORDER BY id LIMIT 1",
-                             values);
+  auto result =
+      RunRoleQuery(connection,
+                   "SELECT name FROM " + ::hyleon::common::HelperFunctionSql("__hyleon_role_list") +
+                       "() WHERE superuser ORDER BY id LIMIT 1",
+                   values);
   auto chunk = result->Fetch();
   if (!chunk || chunk->size() == 0) {
     return {};
@@ -150,8 +149,7 @@ void BootstrapRole(duckdb::Connection& connection, const std::string& role,
   values.emplace_back(verifier);
   auto result = RunRoleQuery(
       connection,
-      "SELECT * FROM " + ::hyleon::common::HelperFunctionSql("__hyleon_bootstrap_role") +
-          "(?, ?)",
+      "SELECT * FROM " + ::hyleon::common::HelperFunctionSql("__hyleon_bootstrap_role") + "(?, ?)",
       values);
   (void)result;
 }

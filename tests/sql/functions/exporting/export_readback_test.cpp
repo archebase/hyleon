@@ -9,11 +9,11 @@
 
 #include "duckdb.hpp"
 
+#include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/common/failure/exception_classify.hpp"
 #include "hyleon/sql/functions/export_copy.hpp"
 #include "hyleon/sql/functions/export_query.hpp"
 #include "hyleon/sql/functions/export_vectors.hpp"
-#include "hyleon/common/bytes/little_endian.hpp"
-#include "hyleon/common/failure/exception_classify.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 using namespace hyleon::sql;
@@ -42,8 +42,7 @@ void RequireStateChunks(std::string_view state) {
   const std::array<double, 8> expected = {1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 4.0};
   for (size_t index = 0; index < expected.size(); index++) {
     INFO(index);
-    REQUIRE(
-        (::hyleon::common::ReadF64(state, index * sizeof(double)) == expected.at(index)));
+    REQUIRE((::hyleon::common::ReadF64(state, index * sizeof(double)) == expected.at(index)));
   }
 }
 
@@ -52,8 +51,8 @@ void RequireMissingChunks(std::string_view missing) {
   const std::array<int64_t, 4> expected = {0, 7, 0, 9};
   for (size_t index = 0; index < expected.size(); index++) {
     INFO(index);
-    REQUIRE((static_cast<int64_t>(::hyleon::common::ReadU64(
-                 missing, index * sizeof(int64_t))) == expected.at(index)));
+    REQUIRE((static_cast<int64_t>(::hyleon::common::ReadU64(missing, index * sizeof(int64_t))) ==
+             expected.at(index)));
   }
 }
 
@@ -62,13 +61,10 @@ void RequireMissingChunks(std::string_view missing) {
 TEST_CASE("the export scalar read keeps the value a boxed chunk read reported", "[export_zarr]") {
   EngineFixture fixture;
   auto& session = fixture.Session();
-  REQUIRE_THROWS_AS(
-      hyleon::sql::QueryScalar(session, "SELECT * FROM no_such_table"),
-      duckdb::InvalidInputException);
-  REQUIRE(
-      hyleon::sql::QueryScalar(session, "SELECT 1 WHERE false").IsNull());
-  REQUIRE(
-      hyleon::sql::QueryScalar(session, "SELECT NULL::DOUBLE").IsNull());
+  REQUIRE_THROWS_AS(hyleon::sql::QueryScalar(session, "SELECT * FROM no_such_table"),
+                    duckdb::InvalidInputException);
+  REQUIRE(hyleon::sql::QueryScalar(session, "SELECT 1 WHERE false").IsNull());
+  REQUIRE(hyleon::sql::QueryScalar(session, "SELECT NULL::DOUBLE").IsNull());
   const auto answer = hyleon::sql::QueryScalar(session, "SELECT 42");
   REQUIRE((duckdb::BigIntValue::Get(answer.DefaultCastAs(LogicalType::BIGINT)) == 42));
   const auto text = hyleon::sql::QueryScalar(session, "SELECT 'seven'");
@@ -79,18 +75,17 @@ TEST_CASE("an export query that fails reports what it was asked to do", "[export
   EngineFixture fixture;
   auto& session = fixture.Session();
   try {
-    hyleon::sql::QueryOrThrow(
-        session, "SELECT * FROM no_such_export_query", "the export could not inspect its rows");
+    hyleon::sql::QueryOrThrow(session, "SELECT * FROM no_such_export_query",
+                              "the export could not inspect its rows");
     FAIL("the failing export query was accepted");
   } catch (const duckdb::InvalidInputException& failure) {
-    const auto classified =
-        ::hyleon::common::HyleonClassifyExceptionMessage(failure.what());
+    const auto classified = ::hyleon::common::HyleonClassifyExceptionMessage(failure.what());
     REQUIRE((classified.message.rfind("the export could not inspect its rows: ", 0) == 0));
     REQUIRE((classified.message.find("no_such_export_query") != std::string::npos));
     REQUIRE((classified.message.find("exception_message") == std::string::npos));
   }
-  const auto result = hyleon::sql::QueryOrThrow(
-      session, "SELECT 42", "the export could not inspect its rows");
+  const auto result =
+      hyleon::sql::QueryOrThrow(session, "SELECT 42", "the export could not inspect its rows");
   const auto chunk = result->Fetch();
   REQUIRE((chunk != nullptr && chunk->size() == 1));
   REQUIRE((chunk->GetValue(0, 0).DefaultCastAs(LogicalType::BIGINT) == 42));

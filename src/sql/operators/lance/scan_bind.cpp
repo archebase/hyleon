@@ -317,7 +317,7 @@ bool IsLikelyHeavyColumnType(const LogicalType& type) {
 
 bool LanceDeferredMaterializationEnabled(ClientContext& context) {
   return hyleon::extension::ReadOptionFlag(context, LANCE_OPTIONS(),
-                                                   kLanceOptionDeferredMaterialization);
+                                           kLanceOptionDeferredMaterialization);
 }
 
 virtual_column_map_t LanceGetVirtualColumns([[maybe_unused]] ClientContext& context,
@@ -349,14 +349,13 @@ unique_ptr<LanceScanBindData> LanceOpenScanBindData(ClientContext& context, cons
 unique_ptr<FunctionData> LanceScanBind(ClientContext& context, TableFunctionBindInput& input,
                                        vector<LogicalType>& return_types,
                                        vector<Identifier>& names) {
-  if (input.inputs.empty() ||
-      hyleon::extension::Argument(input, 0, "LanceScanBind").IsNull()) {
+  if (input.inputs.empty() || hyleon::extension::Argument(input, 0, "LanceScanBind").IsNull()) {
     throw InvalidInputException("Lance scan requires a dataset root path");
   }
 
-  auto result = LanceOpenScanBindData(
-      context, hyleon::extension::ArgumentString(input, 0, "LanceScanBind"),
-      LanceReadExplainVerbose(input));
+  auto result =
+      LanceOpenScanBindData(context, hyleon::extension::ArgumentString(input, 0, "LanceScanBind"),
+                            LanceReadExplainVerbose(input));
   LanceAssignNames(names, result->names);
   return_types = result->types;
   return result;

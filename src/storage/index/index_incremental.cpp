@@ -5,12 +5,6 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "hyleon/extension/integer_value.hpp"
-#include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -24,6 +18,12 @@
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/extension/integer_value.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
+#include "hyleon/storage/dataset/dataset_cache.hpp"
+#include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -38,8 +38,7 @@ using namespace ::hyleon::common;
 namespace hyleon::storage {
 
 string NormalizeLanceIndexType(const string& index_type) {
-  string value =
-      ::hyleon::common::UnfoldAscii(::hyleon::common::TrimSpaceCopy(index_type));
+  string value = ::hyleon::common::UnfoldAscii(::hyleon::common::TrimSpaceCopy(index_type));
   value = StringUtil::Replace(value, "-", "_");
   value = StringUtil::Replace(value, " ", "_");
   return value == "ART" ? string("BTREE") : value;
@@ -330,35 +329,34 @@ void LanceBuildIndexStatementOptions(const case_insensitive_map_t<Value>& option
   string opts = "{";
   bool first_option = true;
   ::hyleon::common::JsonAppendObjectField(opts, first_option, "mode",
-                                                ::hyleon::common::JsonQuote(out.mode));
+                                          ::hyleon::common::JsonQuote(out.mode));
   if (replace_value.has_value()) {
-    ::hyleon::common::JsonAppendObjectField(
-        opts, first_option, "replace", string(::hyleon::common::BoolText(*replace_value)));
+    ::hyleon::common::JsonAppendObjectField(opts, first_option, "replace",
+                                            string(::hyleon::common::BoolText(*replace_value)));
   }
   if (train_value.has_value()) {
-    ::hyleon::common::JsonAppendObjectField(
-        opts, first_option, "train", string(::hyleon::common::BoolText(*train_value)));
+    ::hyleon::common::JsonAppendObjectField(opts, first_option, "train",
+                                            string(::hyleon::common::BoolText(*train_value)));
   }
   if (index_uuid.has_value()) {
     ::hyleon::common::JsonAppendObjectField(opts, first_option, "index_uuid",
-                                                  ::hyleon::common::JsonQuote(*index_uuid));
+                                            ::hyleon::common::JsonQuote(*index_uuid));
   }
   if (transaction_properties.has_value()) {
-    ::hyleon::common::JsonAppendObjectField(
-        opts, first_option, "transaction_properties",
-        ::hyleon::common::JsonQuote(*transaction_properties));
+    ::hyleon::common::JsonAppendObjectField(opts, first_option, "transaction_properties",
+                                            ::hyleon::common::JsonQuote(*transaction_properties));
   }
   if (max_rows_per_task.has_value()) {
     ::hyleon::common::JsonAppendObjectField(opts, first_option, "max_rows_per_task",
-                                                  *max_rows_per_task);
+                                            *max_rows_per_task);
   }
   if (max_rows_per_segment.has_value()) {
     ::hyleon::common::JsonAppendObjectField(opts, first_option, "max_rows_per_segment",
-                                                  *max_rows_per_segment);
+                                            *max_rows_per_segment);
   }
   if (num_indices_to_merge.has_value()) {
     ::hyleon::common::JsonAppendObjectField(opts, first_option, "num_indices_to_merge",
-                                                  *num_indices_to_merge);
+                                            *num_indices_to_merge);
   }
   if (enable_partition_rebalancing_value.has_value()) {
     ::hyleon::common::JsonAppendObjectField(
@@ -367,11 +365,11 @@ void LanceBuildIndexStatementOptions(const case_insensitive_map_t<Value>& option
   }
   if (max_rows_to_consolidate.has_value()) {
     ::hyleon::common::JsonAppendObjectField(opts, first_option, "max_rows_to_consolidate",
-                                                  *max_rows_to_consolidate);
+                                            *max_rows_to_consolidate);
   }
   if (segments_json.has_value()) {
     ::hyleon::common::JsonAppendObjectField(opts, first_option, "segments_to_consolidate",
-                                                  *segments_json);
+                                            *segments_json);
   }
   opts.push_back('}');
   out.options_json = opts;

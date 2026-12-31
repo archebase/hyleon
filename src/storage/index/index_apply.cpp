@@ -5,14 +5,6 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "hyleon/extension/integer_value.hpp"
-#include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/lance_metadata.hpp"
-#include "hyleon/storage/lance_storage.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -26,8 +18,16 @@
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/extension/integer_value.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
+#include "hyleon/storage/dataset/dataset_cache.hpp"
+#include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -250,8 +250,7 @@ unique_ptr<LanceIndexApplyBindData> BindLanceIndexApply(ClientContext& context,
   bool no_op = false;
   bool is_replace = false;
   if (has_existing) {
-    const auto existing_columns =
-        ::hyleon::common::DecodeIndexColumnsJson(existing.columns_json);
+    const auto existing_columns = ::hyleon::common::DecodeIndexColumnsJson(existing.columns_json);
     if (mode == "create") {
       if (replace) {
         is_replace = true;

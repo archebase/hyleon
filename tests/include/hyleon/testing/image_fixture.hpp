@@ -1,7 +1,7 @@
 #pragma once
 
-#include "hyleon/types/hyleon_types.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 
 #include <cstdint>
 #include <span>
@@ -13,8 +13,8 @@ using namespace ::hyleon::common;
 namespace hyleon::testing {
 
 inline hyleon::types::ImageValue Mono16Frame(int32_t width, int32_t height, int32_t step,
-                                                     std::span<const uint16_t> samples = {},
-                                                     char row_fill = '\0') {
+                                             std::span<const uint16_t> samples = {},
+                                             char row_fill = '\0') {
   hyleon::types::ImageValue image;
   image.width = width;
   image.height = height;
@@ -40,7 +40,7 @@ inline hyleon::types::ImageValue Mono16Frame(int32_t width, int32_t height, int3
 }
 
 inline hyleon::types::ImageValue ImageFrame(int32_t width, int32_t height, int32_t step,
-                                                    std::string encoding, std::string data) {
+                                            std::string encoding, std::string data) {
   hyleon::types::ImageValue image;
   image.width = width;
   image.height = height;

@@ -1,10 +1,10 @@
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 #include "duckdb/common/exception.hpp"
-#include "hyleon/extension/session_option.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/extension/session_option.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/metadata/metadata_write_policy.hpp"
@@ -187,11 +187,11 @@ void SetMetadataDsn(ClientContext& context, [[maybe_unused]] SetScope scope, Val
 
 bool TryReadMetadataConfig(ClientContext& context, ::hyleon::metadata::MetadataConfig& config) {
   const auto backend = hyleon::extension::ReadOptionText(context, HYLEON_METADATA_OPTIONS(),
-                                                                 kHyleonMetadataOptionBackend);
+                                                         kHyleonMetadataOptionBackend);
   config.path = hyleon::extension::ReadOptionText(context, HYLEON_METADATA_OPTIONS(),
-                                                          kHyleonMetadataOptionPath);
+                                                  kHyleonMetadataOptionPath);
   config.dsn = hyleon::extension::ReadOptionText(context, HYLEON_METADATA_OPTIONS(),
-                                                         kHyleonMetadataOptionDsn);
+                                                 kHyleonMetadataOptionDsn);
   if (config.path.empty() && config.dsn.empty()) {
     return false;
   }
@@ -199,8 +199,8 @@ bool TryReadMetadataConfig(ClientContext& context, ::hyleon::metadata::MetadataC
   if (config.backend == ::hyleon::metadata::MetadataBackend::Postgres && config.dsn.empty()) {
     throw InvalidInputException("The postgres metadata backend needs hyleon_metadata_dsn");
   }
-  config.pool_size = hyleon::extension::ReadOptionInteger(
-      context, HYLEON_METADATA_OPTIONS(), kHyleonMetadataOptionPoolSize);
+  config.pool_size = hyleon::extension::ReadOptionInteger(context, HYLEON_METADATA_OPTIONS(),
+                                                          kHyleonMetadataOptionPoolSize);
   if (config.pool_size < 1 || config.pool_size > 255) {
     throw InvalidInputException("hyleon_metadata_pool_size must be between 1 and 255");
   }
@@ -300,23 +300,23 @@ bool MetadataStoreConfigured(ClientContext& context) {
 
 string GetDefaultStorageLocation(ClientContext& context) {
   return hyleon::extension::ReadOptionText(context, HYLEON_METADATA_OPTIONS(),
-                                                   kHyleonDefaultStorageLocation);
+                                           kHyleonDefaultStorageLocation);
 }
 
 bool SnapshotOverrideConfigured(ClientContext& context) {
   const auto tsn = hyleon::extension::ReadOptionInteger(context, HYLEON_METADATA_OPTIONS(),
-                                                                kHyleonSnapshotOptionTsn);
+                                                        kHyleonSnapshotOptionTsn);
   const auto time = hyleon::extension::ReadOptionText(context, HYLEON_METADATA_OPTIONS(),
-                                                              kHyleonSnapshotOptionTime);
+                                                      kHyleonSnapshotOptionTime);
   return tsn >= 0 || !time.empty();
 }
 
 std::optional<int64_t> ResolveSnapshotOverride(ClientContext& context,
                                                ::hyleon::metadata::MetadataStore& store) {
   const auto tsn = hyleon::extension::ReadOptionInteger(context, HYLEON_METADATA_OPTIONS(),
-                                                                kHyleonSnapshotOptionTsn);
+                                                        kHyleonSnapshotOptionTsn);
   const auto time = hyleon::extension::ReadOptionText(context, HYLEON_METADATA_OPTIONS(),
-                                                              kHyleonSnapshotOptionTime);
+                                                      kHyleonSnapshotOptionTime);
   const int selected = (tsn >= 0 ? 1 : 0) + (!time.empty() ? 1 : 0);
   if (selected == 0) {
     return std::nullopt;

@@ -12,9 +12,9 @@
 namespace hyleon::common {
 using namespace ::duckdb;
 
-inline bool HyleonIsFatalException(const std::exception& error,
-                                   ::hyleon::common::FailureGranularity scope =
-                                       ::hyleon::common::FailureGranularity::Row) {
+inline bool HyleonIsFatalException(
+    const std::exception& error,
+    ::hyleon::common::FailureGranularity scope = ::hyleon::common::FailureGranularity::Row) {
   return ::hyleon::common::IsFatalException(error, scope);
 }
 
@@ -28,9 +28,9 @@ inline std::string HyleonDescribeCaughtException(std::string_view fallback_messa
   }
 }
 
-inline void HyleonRethrowIfFatal(const std::exception& error,
-                                 ::hyleon::common::FailureGranularity scope =
-                                     ::hyleon::common::FailureGranularity::Row) {
+inline void HyleonRethrowIfFatal(
+    const std::exception& error,
+    ::hyleon::common::FailureGranularity scope = ::hyleon::common::FailureGranularity::Row) {
   if (!HyleonIsFatalException(error, scope)) {
     return;
   }

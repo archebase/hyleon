@@ -49,12 +49,10 @@ bool AllTargetsDecoded(const unordered_map<int64_t, string>& decoded,
 
 string EncodeFrame(const AVFrame* frame, const string& encoding,
                    hyleon::media::ResizeOptions options) {
-  const auto target =
-      hyleon::media::FitWithin({frame->width, frame->height}, options.max_dim);
+  const auto target = hyleon::media::FitWithin({frame->width, frame->height}, options.max_dim);
   hyleon::media::CheckDecodedPixelBudget(target, "failed to encode video frame");
   if (encoding == "jpeg") {
-    return EncodeFrameToMjpeg(frame, target,
-                              hyleon::media::MjpegQScaleFor(options.quality));
+    return EncodeFrameToMjpeg(frame, target, hyleon::media::MjpegQScaleFor(options.quality));
   }
   const auto plane_format = PlaneFormat(encoding);
   if (plane_format == AV_PIX_FMT_NONE) {

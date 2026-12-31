@@ -13,8 +13,7 @@ using namespace ::duckdb;
 constexpr const char* kHyleonFunctionOptionDynamicLibraryPath = "hyleon_dynamic_library_path";
 constexpr const char* kHyleonFunctionOptionDefaultCatalog = "hyleon_default_catalog";
 
-inline const std::array<hyleon::extension::SessionOptionSpec, 2>&
-HYLEON_FUNCTION_OPTIONS() {
+inline const std::array<hyleon::extension::SessionOptionSpec, 2>& HYLEON_FUNCTION_OPTIONS() {
   static const std::array<hyleon::extension::SessionOptionSpec, 2> spec = {{
       {kHyleonFunctionOptionDynamicLibraryPath, LogicalTypeId::VARCHAR,
        "Where a bare shared library name is searched for", Value(""), 0,

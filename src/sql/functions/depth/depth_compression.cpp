@@ -1,8 +1,8 @@
 #include "hyleon/sql/functions/depth_compression.hpp"
 
 #include "duckdb/common/exception.hpp"
-#include "hyleon/media/ffmpeg_support.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/media/ffmpeg_support.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -34,8 +34,7 @@ void CheckDepthDimensions(DepthSize size, const char* what) {
 }
 
 void RequireDepthPixelBytes(DepthSize size, size_t bytes) {
-  const uint64_t expected =
-      hyleon::media::CheckedDepthBytes(size.width, size.height, "depth");
+  const uint64_t expected = hyleon::media::CheckedDepthBytes(size.width, size.height, "depth");
   if (bytes != expected) {
     throw InvalidInputException("depth must hold width * height uint16 pixels");
   }
@@ -192,8 +191,7 @@ DepthImage DecompressDepth(const string& data) {
   CheckDepthDimensions({image.width, image.height}, "depth image");
   uint64_t const declared = static_cast<uint64_t>(image.width) * image.height;
   auto const count = static_cast<size_t>(declared);
-  hyleon::media::ResizeFrameBuffer(image.pixels, image.width, image.height, 2,
-                                           "depth image");
+  hyleon::media::ResizeFrameBuffer(image.pixels, image.width, image.height, 2, "depth image");
   char* const bytes = image.pixels.data();
 
   const std::string_view payload = std::string_view(data).substr(8);

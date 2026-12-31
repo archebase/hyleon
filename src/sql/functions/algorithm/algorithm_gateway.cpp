@@ -44,8 +44,7 @@ string AlgorithmEndpoint(const string& job) {
     throw InvalidInputException("execute_job needs a job name");
   }
   for (char const character : job) {
-    if (!::hyleon::common::IsIdentifierChar(character) && character != '-' &&
-        character != '.') {
+    if (!::hyleon::common::IsIdentifierChar(character) && character != '-' && character != '.') {
       throw InvalidInputException(
           "algorithm job name '%s' may only carry letters, digits, '_', '-' "
           "and '.'",

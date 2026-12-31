@@ -24,6 +24,8 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 
+#include "hyleon/common/text/string_util.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/sql/operators/scan_function.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
@@ -35,8 +37,6 @@
 #include "hyleon/storage/ffi/probe_guard.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
-#include "hyleon/common/text/string_util.hpp"
-#include "hyleon/metadata/metadata_store.hpp"
 
 using namespace ::duckdb;
 using namespace hyleon::storage;

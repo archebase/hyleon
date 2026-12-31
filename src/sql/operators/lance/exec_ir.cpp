@@ -1,11 +1,11 @@
 #include "hyleon/sql/operators/exec_ir.hpp"
 
+#include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/sql/operators/expr_ir.hpp"
 #include "hyleon/sql/operators/filter_ir.hpp"
 #include "hyleon/sql/operators/pushdown_guard.hpp"
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/storage/ffi/probe_guard.hpp"
-#include "hyleon/common/bytes/little_endian.hpp"
 
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/enums/order_type.hpp"

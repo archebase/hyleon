@@ -25,12 +25,10 @@ hyleon::storage::LanceObjectLocation MissingLocation() {
 
 TEST_CASE("an object the store cannot read reports the error it raised", "[mcap_source_failure]") {
   const auto location = MissingLocation();
-  REQUIRE_THROWS_AS(hyleon::sql::ReadMcapObject(location),
-                    duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::ReadMcapObject(location), duckdb::InvalidInputException);
   REQUIRE_THROWS_AS(hyleon::sql::ReadMcapObjectRange(location, 0, 8),
                     duckdb::InvalidInputException);
-  REQUIRE_THROWS_AS(hyleon::sql::McapObjectSize(location),
-                    duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::McapObjectSize(location), duckdb::InvalidInputException);
 }
 
 TEST_CASE("the whole object is cached beside the ranged reads", "[mcap_source_failure]") {

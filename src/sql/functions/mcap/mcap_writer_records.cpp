@@ -11,17 +11,16 @@
 #include <vector>
 
 #include "duckdb/common/exception.hpp"
+#include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/common/failure/exception_classify.hpp"
 #include "hyleon/sql/functions/mcap_format.hpp"
 #include "hyleon/sql/functions/mcap_payload_reader.hpp"
 #include "hyleon/storage/io_transfer.hpp"
-#include "hyleon/common/bytes/little_endian.hpp"
-#include "hyleon/common/failure/exception_classify.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 
 namespace hyleon::sql {
-
 
 void RequireMetadataLengths(const std::map<std::string, std::string>& metadata) {
   for (const auto& entry : metadata) {
@@ -276,8 +275,6 @@ void CheckMcapMagic(FileHandle& source, size_t size, const std::string& path) {
     throw InvalidInputException("the file at %s is not an MCAP container", path);
   }
 }
-
-
 
 std::string WriteMcap(const std::vector<McapMessage>& messages, const std::string& profile,
                       const std::string& library) {

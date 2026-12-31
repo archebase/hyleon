@@ -1,10 +1,10 @@
 #pragma once
 
 #include "duckdb.hpp"
-#include "hyleon/sql/functions/video_decode.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/sql/functions/video_decode.hpp"
 
 #include <unistd.h>
 
@@ -157,10 +157,8 @@ inline FrameSize JpegDimensions(const std::string& jpeg) {
     const bool is_start_of_frame =
         marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
     if (is_start_of_frame) {
-      const auto height =
-          static_cast<int32_t>(::hyleon::common::ReadBigEndianU16(jpeg, pos + 5));
-      const auto width =
-          static_cast<int32_t>(::hyleon::common::ReadBigEndianU16(jpeg, pos + 7));
+      const auto height = static_cast<int32_t>(::hyleon::common::ReadBigEndianU16(jpeg, pos + 5));
+      const auto width = static_cast<int32_t>(::hyleon::common::ReadBigEndianU16(jpeg, pos + 7));
       return FrameSize{width, height};
     }
     pos += 2 + segment;

@@ -1,6 +1,6 @@
 #include "duckdb.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "duckdb/main/connection.hpp"
+#include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 #include "lance_test_support.hpp"

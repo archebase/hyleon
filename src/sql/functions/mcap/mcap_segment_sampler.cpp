@@ -12,9 +12,9 @@
 #include <cstdint>
 #include <span>
 
+#include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-#include "hyleon/common/text/ascii_case.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::types;
@@ -93,7 +93,7 @@ void BindInputColumns(const TableFunctionBindInput& input, SegmentFramesBindData
   for (idx_t required = 0; required < kRequiredColumnCount; required++) {
     for (idx_t column = 0; column < input.input_table_names.size(); column++) {
       if (::hyleon::common::EqualFold(input.input_table_names[column].GetIdentifierName(),
-                                            required_columns[required].name)) {
+                                      required_columns[required].name)) {
         bind_data.columns[required] = column;
         break;
       }
@@ -171,11 +171,9 @@ OperatorResultType SegmentFramesInOut([[maybe_unused]] ExecutionContext& context
 
   const hyleon::types::StringColumnReader episode_reader(input.data[episode_column]);
   const hyleon::types::IntegerColumnReader channel_reader(input.data[channel_column]);
-  const hyleon::types::BigIntColumnReader frame_index_reader(
-      input.data[frame_index_column]);
+  const hyleon::types::BigIntColumnReader frame_index_reader(input.data[frame_index_column]);
   const hyleon::types::IntegerColumnReader gop_index_reader(input.data[gop_index_column]);
-  const hyleon::types::IntegerColumnReader frame_in_gop_reader(
-      input.data[frame_in_gop_column]);
+  const hyleon::types::IntegerColumnReader frame_in_gop_reader(input.data[frame_in_gop_column]);
   const hyleon::types::BigIntColumnReader log_time_reader(input.data[log_time_column]);
   const hyleon::types::DoubleColumnReader fps_reader(input.data[fps_column]);
 

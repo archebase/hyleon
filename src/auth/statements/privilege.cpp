@@ -10,19 +10,19 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types.hpp"
-#include "hyleon/auth/access_control.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
-#include "hyleon/extension/positional_arguments.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "hyleon/auth/access_control.hpp"
+#include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 using namespace hyleon::storage;
 using namespace ::duckdb;
@@ -32,7 +32,6 @@ using namespace ::hyleon::pgwire;
 #include "../detail/role_statements_internal.hpp"
 
 namespace hyleon::auth {
-
 
 struct ResolvedObject {
   std::string object_type;
@@ -113,8 +112,7 @@ void GrantPrivilegeExec(ClientContext& context, TableFunctionInput& data, DataCh
   auto& store = hyleon::auth::RequireMetadataStore(context);
   const auto object = ResolveObject(context, store, bind_data->object_type, bind_data->catalog,
                                     bind_data->schema, bind_data->table);
-  hyleon::auth::RequireObjectOwner(context, object.object_type, object.id,
-                                           "grant privileges");
+  hyleon::auth::RequireObjectOwner(context, object.object_type, object.id, "grant privileges");
   RoleInfo role;
   if (!store.GetRole(bind_data->role, role)) {
     ThrowRoleNotFound(bind_data->role);
@@ -144,8 +142,7 @@ void RevokePrivilegeExec(ClientContext& context, TableFunctionInput& data, DataC
   auto& store = hyleon::auth::RequireMetadataStore(context);
   const auto object = ResolveObject(context, store, bind_data->object_type, bind_data->catalog,
                                     bind_data->schema, bind_data->table);
-  hyleon::auth::RequireObjectOwner(context, object.object_type, object.id,
-                                           "revoke privileges");
+  hyleon::auth::RequireObjectOwner(context, object.object_type, object.id, "revoke privileges");
   RoleInfo role;
   if (!store.GetRole(bind_data->role, role)) {
     ThrowRoleNotFound(bind_data->role);
@@ -201,8 +198,6 @@ void AlterOwnerExec(ClientContext& context, TableFunctionInput& data, DataChunk&
                                      bind_data->role);
   output.SetChildCardinality(0);
 }
-
-
 
 TableFunction HyleonGrantPrivilegeTableFunction() {
   vector<LogicalType> const arguments(6, LogicalType::VARCHAR);

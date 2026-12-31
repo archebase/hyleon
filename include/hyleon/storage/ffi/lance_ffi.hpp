@@ -430,4 +430,3 @@ int32_t lance_dataset_apply_index_change(void* dataset, const char* index_name, 
 void lance_free_batch(void* batch);
 int32_t lance_batch_to_arrow(void* batch, ArrowArray* out_array, ArrowSchema* out_schema);
 }
-

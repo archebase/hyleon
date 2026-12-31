@@ -171,8 +171,8 @@ AvCodecContextPtr OpenEncoder(const AVCodec* codec, const vector<EncodeImage>& i
   double fps = settings.fps;
   if (fps <= 0) {
     fps = hyleon::media::FrameRateFromSpan(
-        static_cast<int64_t>(images.size()), hyleon::media::TimeSpan::FromMicroseconds(
-                                                 images.back().pts_us - images.front().pts_us));
+        static_cast<int64_t>(images.size()),
+        hyleon::media::TimeSpan::FromMicroseconds(images.back().pts_us - images.front().pts_us));
   }
   if (fps > 0) {
     context->framerate = hyleon::media::ToAvRational(fps);
@@ -263,8 +263,8 @@ Fmp4Segment EncodeImagesAsFmp4(const vector<EncodeImage>& images,
 
   string out;
   out.reserve(static_cast<size_t>(kIoBytes) * 4);
-  auto io = hyleon::media::CreateAvIOContext(static_cast<size_t>(kIoBytes), 1, &out,
-                                                     nullptr, WriteToMemory, nullptr);
+  auto io = hyleon::media::CreateAvIOContext(static_cast<size_t>(kIoBytes), 1, &out, nullptr,
+                                             WriteToMemory, nullptr);
 
   AVFormatContext* raw_format = nullptr;
   CheckAv(avformat_alloc_output_context2(&raw_format, nullptr, "mp4", nullptr),

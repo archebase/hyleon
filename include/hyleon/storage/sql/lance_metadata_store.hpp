@@ -32,8 +32,7 @@ constexpr const char* kHyleonTransactionOptionGcTaskClaimSeconds =
 
 inline constexpr int64_t kHyleonTransactionMaxSeconds = 3153600000;
 
-inline const std::array<hyleon::extension::SessionOptionSpec, 10>&
-HYLEON_METADATA_OPTIONS() {
+inline const std::array<hyleon::extension::SessionOptionSpec, 10>& HYLEON_METADATA_OPTIONS() {
   static const std::array<hyleon::extension::SessionOptionSpec, 10> spec = {{
       {kHyleonMetadataOptionBackend, LogicalTypeId::VARCHAR,
        "Metadata backend for the metadata store: duckdb or postgres", Value("duckdb"), 0,

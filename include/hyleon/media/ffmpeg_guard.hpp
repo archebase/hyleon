@@ -3,9 +3,9 @@
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "hyleon/common/failure/exception_classify.hpp"
 #include "hyleon/media/resize_options.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-#include "hyleon/common/failure/exception_classify.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>

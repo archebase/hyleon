@@ -13,9 +13,9 @@ extern "C" {
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
-#include "hyleon/sql/functions/image_format.hpp"
-#include "hyleon/media/ffmpeg_support.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/media/ffmpeg_support.hpp"
+#include "hyleon/sql/functions/image_format.hpp"
 
 #include <cerrno>
 #include <cstdint>

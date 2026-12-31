@@ -13,10 +13,10 @@
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
-#include "hyleon/sql/functions/fmp4_encode.hpp"
-#include "hyleon/sql/functions/video_decode.hpp"
 #include "duckdb/hyleon_extension.hpp"
 #include "duckdb/main/connection.hpp"
+#include "hyleon/sql/functions/fmp4_encode.hpp"
+#include "hyleon/sql/functions/video_decode.hpp"
 
 #include "catch.hpp"
 #include "hyleon/testing/test_helpers.hpp"

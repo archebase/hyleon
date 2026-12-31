@@ -11,6 +11,9 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/table_filter.hpp"
 
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/failure/exception_classify.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/extension/named_arguments.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/sql/operators/filter_ir.hpp"
@@ -24,9 +27,6 @@
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
 #include "hyleon/storage/sql/resolver.hpp"
-#include "hyleon/common/failure/errors.hpp"
-#include "hyleon/common/failure/exception_classify.hpp"
-#include "hyleon/common/text/ascii_case.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -214,14 +214,11 @@ LanceSearchOptions ParseLanceSearchOptions(const TableFunctionBindInput& input,
   ReadPositiveSearchCount(input, function_name, "nprobes", options.nprobes);
   ReadPositiveSearchCount(input, function_name, "refine_factor", options.refine_factor);
 
-  options.prefilter =
-      hyleon::extension::BooleanArgument(input, "prefilter", options.prefilter);
-  options.use_index =
-      hyleon::extension::BooleanArgument(input, "use_index", options.use_index);
+  options.prefilter = hyleon::extension::BooleanArgument(input, "prefilter", options.prefilter);
+  options.use_index = hyleon::extension::BooleanArgument(input, "use_index", options.use_index);
 
   if (hyleon::extension::NamedArgument(input, "alpha") != nullptr) {
-    const auto alpha =
-        static_cast<float>(hyleon::extension::DoubleArgument(input, "alpha", 0));
+    const auto alpha = static_cast<float>(hyleon::extension::DoubleArgument(input, "alpha", 0));
     if (!std::isfinite(alpha) || alpha < 0.0F || alpha > 1.0F) {
       throw InvalidInputException(function_name + " requires alpha to be finite and within [0, 1]");
     }
@@ -229,8 +226,7 @@ LanceSearchOptions ParseLanceSearchOptions(const TableFunctionBindInput& input,
   }
 
   if (hyleon::extension::NamedArgument(input, "oversample_factor") != nullptr) {
-    const auto oversample =
-        hyleon::extension::IntegerArgument(input, "oversample_factor", 0);
+    const auto oversample = hyleon::extension::IntegerArgument(input, "oversample_factor", 0);
     if (oversample < 1) {
       throw InvalidInputException(function_name + " requires oversample_factor >= 1");
     }

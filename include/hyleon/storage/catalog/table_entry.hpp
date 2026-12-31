@@ -3,10 +3,10 @@
 #include <cstdint>
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
-#include "hyleon/storage/lance_storage.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/storage/dataset/dataset_cache.hpp"
+#include "hyleon/storage/lance_storage.hpp"
 namespace duckdb {
 class CatalogEntry;
 class ClientContext;

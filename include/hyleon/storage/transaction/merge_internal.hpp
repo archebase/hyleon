@@ -158,15 +158,13 @@ public:
 
 class PhysicalLanceMergeInto final : public PhysicalOperator {
 public:
-  PhysicalLanceMergeInto(PhysicalPlan& physical_plan, vector<LogicalType> types_p,
-                         hyleon::storage::LanceTableEntry& table_p, vector<string> table_column_names_p,
-                         vector<LogicalType> table_column_types_p,
-                         vector<unique_ptr<LanceMergeAction>> actions_p,
-                         vector<string> required_privileges_p,
-                         vector<LanceMergeActionRange> action_ranges_p, idx_t row_id_index_p,
-                         optional_idx source_marker_p, bool return_chunk_p,
-                         idx_t estimated_cardinality,
-                         shared_ptr<LanceMergeMemWalCompactionState> compaction_state_p)
+  PhysicalLanceMergeInto(
+      PhysicalPlan& physical_plan, vector<LogicalType> types_p,
+      hyleon::storage::LanceTableEntry& table_p, vector<string> table_column_names_p,
+      vector<LogicalType> table_column_types_p, vector<unique_ptr<LanceMergeAction>> actions_p,
+      vector<string> required_privileges_p, vector<LanceMergeActionRange> action_ranges_p,
+      idx_t row_id_index_p, optional_idx source_marker_p, bool return_chunk_p,
+      idx_t estimated_cardinality, shared_ptr<LanceMergeMemWalCompactionState> compaction_state_p)
       : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types_p),
                          estimated_cardinality),
         table(table_p),

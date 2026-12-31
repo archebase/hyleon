@@ -9,13 +9,13 @@
 #include <utility>
 #include <vector>
 
-#include "hyleon/sql/functions/function_statements.hpp"
 #include "duckdb/main/database.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/scram.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
+#include "hyleon/sql/functions/function_statements.hpp"
 using namespace hyleon::sql;
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
@@ -59,8 +59,7 @@ CatalogRegistry ReadCatalogRegistry(const CatalogReader& read) {
     }
     registry.ok = false;
     registry.error =
-        ::hyleon::common::DescribeCaughtException("metadata tables could not be read")
-            .message;
+        ::hyleon::common::DescribeCaughtException("metadata tables could not be read").message;
   }
   return registry;
 }
@@ -156,9 +155,9 @@ FunctionRestore RestoreFunctionLibrary(duckdb::Connection& connection) {
       std::rethrow_exception(thrown);
     }
     restore.ok = false;
-    restore.error = ::hyleon::common::DescribeCaughtException(
-                        "the function library could not be restored")
-                        .message;
+    restore.error =
+        ::hyleon::common::DescribeCaughtException("the function library could not be restored")
+            .message;
   }
   return restore;
 }

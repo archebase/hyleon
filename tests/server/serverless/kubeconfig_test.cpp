@@ -36,8 +36,7 @@ users:
   user:
     token: test-token
 )");
-  const ::hyleon::server::KubernetesAccess access =
-      ::hyleon::server::LoadKubernetesAccess(config);
+  const ::hyleon::server::KubernetesAccess access = ::hyleon::server::LoadKubernetesAccess(config);
   REQUIRE((access.server == "https://127.0.0.1:6443"));
   REQUIRE((access.token == "test-token"));
   REQUIRE((access.ca_cert == "ca"));

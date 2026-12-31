@@ -7,14 +7,14 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 
+#include "hyleon/common/text/string_util.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
-#include "hyleon/common/text/string_util.hpp"
-#include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
 
 #include <cstdint>
 #include <span>

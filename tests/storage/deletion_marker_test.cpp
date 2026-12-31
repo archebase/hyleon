@@ -1,8 +1,8 @@
 #include "duckdb.hpp"
+#include "duckdb/main/connection.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
-#include "duckdb/main/connection.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -37,9 +37,8 @@ bool Marked(Connection& connection, const std::filesystem::path& dataset) {
 }
 
 void Remove(Connection& connection, const std::filesystem::path& dataset) {
-  connection.context->RunFunctionInTransaction([&]() {
-    hyleon::storage::RemoveLanceDatasetAt(*connection.context, dataset.string());
-  });
+  connection.context->RunFunctionInTransaction(
+      [&]() { hyleon::storage::RemoveLanceDatasetAt(*connection.context, dataset.string()); });
 }
 
 }

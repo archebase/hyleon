@@ -12,15 +12,15 @@
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/error_data.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/lance_metadata.hpp"
-#include "hyleon/storage/lance_storage.hpp"
-#include "hyleon/storage/transaction/insert.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/storage/transaction/insert.hpp"
 
 namespace hyleon::storage {
 using namespace ::duckdb;

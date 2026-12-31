@@ -106,8 +106,7 @@ TEST_CASE("COPY FROM text rejects a logical row that gains a column after an esc
   CopyInSession session(CopyInto("t", CopyOptions::Format::Text));
   REQUIRE(session.TryWrite("1\ta\\\nb\tc\n"));
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kBadCopyFileFormat)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "extra data after last expected column"));
   auto result = session.Connection().Query("SELECT count(*) FROM t");
   REQUIRE((!result->HasError()));
@@ -136,8 +135,8 @@ TEST_CASE("COPY FROM text rejects a bytea escape that is not three octal digits"
                           "CREATE TABLE t (a INTEGER, b BLOB)");
     session.Write("1\t" + value + "\n");
     REQUIRE(!session.TryLoad());
-    REQUIRE((session.Error().sqlstate ==
-             std::string(::hyleon::common::kInvalidTextRepresentation)));
+    REQUIRE(
+        (session.Error().sqlstate == std::string(::hyleon::common::kInvalidTextRepresentation)));
     REQUIRE((session.Error().message == "invalid input syntax for type bytea"));
     auto result = session.Connection().Query("SELECT count(*) FROM t");
     REQUIRE((!result->HasError()));
@@ -171,8 +170,8 @@ TEST_CASE("COPY FROM text rejects a bytea hex escape that is not hexadecimal",
                           "CREATE TABLE t (a INTEGER, b BLOB)");
     session.Write("1\t" + value + "\n");
     REQUIRE(!session.TryLoad());
-    REQUIRE((session.Error().sqlstate ==
-             std::string(::hyleon::common::kInvalidTextRepresentation)));
+    REQUIRE(
+        (session.Error().sqlstate == std::string(::hyleon::common::kInvalidTextRepresentation)));
     REQUIRE((session.Error().message == expected));
     auto result = session.Connection().Query("SELECT count(*) FROM t");
     REQUIRE((!result->HasError()));
@@ -184,8 +183,7 @@ TEST_CASE("COPY FROM text names the column a short record stops at", "[pgwire_co
   CopyInSession session(CopyInto("t", CopyOptions::Format::Text));
   session.Write("1\ta\n2\n");
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kBadCopyFileFormat)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "missing data for column \"b\""));
   auto result = session.Connection().Query("SELECT count(*) FROM t");
   REQUIRE(!result->HasError());
@@ -205,8 +203,7 @@ TEST_CASE("COPY FROM csv keeps no rows when a later row fails to load", "[pgwire
   CopyInSession session(CopyInto("t", CopyOptions::Format::Csv));
   session.Write("1,ok\n2,\"abc\"def\n3,last\n");
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kBadCopyFileFormat)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((!session.Connection().context->HasActiveTransaction()));
   auto result = session.Query("SELECT count(*) FROM t");
   REQUIRE((result->Collection().GetValue(0, 0).GetValue<int64_t>() == 0));
@@ -217,8 +214,7 @@ TEST_CASE("COPY FROM csv keeps no rows when a later row has an unparsable value"
   CopyInSession session(CopyInto("t", CopyOptions::Format::Csv));
   session.Write("1,ok\nnot_an_integer,bad\n3,last\n");
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kInvalidTextRepresentation)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kInvalidTextRepresentation)));
   REQUIRE((!session.Connection().context->HasActiveTransaction()));
   auto result = session.Query("SELECT count(*) FROM t");
   REQUIRE((result->Collection().GetValue(0, 0).GetValue<int64_t>() == 0));
@@ -241,8 +237,7 @@ TEST_CASE("COPY FROM text keeps no rows when a later row has an unparsable value
   CopyInSession session(CopyInto("t", CopyOptions::Format::Text));
   session.Write("1\tone\n2\ttwo\nnot_an_integer\tthree\n");
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kInvalidTextRepresentation)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kInvalidTextRepresentation)));
   REQUIRE((!session.Connection().context->HasActiveTransaction()));
   auto result = session.Query("SELECT count(*) FROM t");
   REQUIRE((result->Collection().GetValue(0, 0).GetValue<int64_t>() == 0));
@@ -307,8 +302,7 @@ TEST_CASE("COPY FROM csv rejects extra data after a quoted field without keeping
   CopyInSession session(CopyInto("t", CopyOptions::Format::Csv));
   session.Write("1,ok\n2,\"abc\"def\n3,last\n");
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kBadCopyFileFormat)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "extra data after quoted field"));
   auto result = session.Connection().Query("SELECT count(*) FROM t");
   REQUIRE((!result->HasError()));
@@ -457,8 +451,7 @@ TEST_CASE("COPY reports a temporary file it cannot create during a session", "[p
   REQUIRE(
       (session.TryStartCopyIn("COPY hyleon.main.copy_unwritable_temp FROM STDIN", false,
                               stdin_started) == ::hyleon::pgwire::Session::CopyOutcome::Failed));
-  REQUIRE((stdin_started.ErrorSqlState() ==
-           std::string(::hyleon::common::kIoError)));
+  REQUIRE((stdin_started.ErrorSqlState() == std::string(::hyleon::common::kIoError)));
   REQUIRE((stdin_started.ErrorMessage().find(
                "could not create a file for the COPY data in /proc:") == 0));
 
@@ -473,8 +466,7 @@ TEST_CASE("COPY reports a temporary file it cannot create during a session", "[p
   session.SimpleQuery(
       "COPY hyleon.main.copy_unwritable_temp FROM '" + source.string() + "' (FORMAT binary)",
       file_sink);
-  REQUIRE(
-      (file_sink.ErrorSqlState() == std::string(::hyleon::common::kIoError)));
+  REQUIRE((file_sink.ErrorSqlState() == std::string(::hyleon::common::kIoError)));
   REQUIRE(
       (file_sink.ErrorMessage().find("could not create a file for the COPY data in /proc:") == 0));
   std::filesystem::remove(source);
@@ -564,8 +556,7 @@ TEST_CASE("COPY FROM text rejects a record larger than the maximum size", "[pgwi
   }
   session.Write("x");
   REQUIRE(!session.TryLoad());
-  REQUIRE((session.Error().sqlstate ==
-           std::string(::hyleon::common::kBadCopyFileFormat)));
+  REQUIRE((session.Error().sqlstate == std::string(::hyleon::common::kBadCopyFileFormat)));
   REQUIRE((session.Error().message == "COPY record exceeds the maximum size of 1073741824 bytes"));
   auto result = session.Connection().Query("SELECT count(*) FROM t");
   REQUIRE((!result->HasError()));

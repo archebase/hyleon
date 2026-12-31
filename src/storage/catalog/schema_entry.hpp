@@ -15,14 +15,14 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
 #include "duckdb/catalog/default/default_generator.hpp"
-#include "hyleon/storage/catalog/registry.hpp"
-#include "hyleon/storage/catalog/table_entry.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "hyleon/storage/catalog/registry.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
 
 namespace hyleon::storage {
 using namespace ::duckdb;

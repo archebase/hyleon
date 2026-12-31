@@ -165,8 +165,7 @@ void SendBatch(ClientContext& context, const AlgorithmBindData& bind, AlgorithmL
 }
 
 bool EmitRows(AlgorithmLocalState& state, DataChunk& output) {
-  hyleon::extension::EmitValueRows(output, state.pending, state.pending_offset,
-                                           "execute_job");
+  hyleon::extension::EmitValueRows(output, state.pending, state.pending_offset, "execute_job");
   return state.pending_offset < state.pending.size();
 }
 

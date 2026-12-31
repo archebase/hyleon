@@ -54,8 +54,7 @@ TEST_CASE("Task state names round-trip", "[coordinator]") {
        {::hyleon::server::TaskState::Queued, ::hyleon::server::TaskState::Running,
         ::hyleon::server::TaskState::Succeeded, ::hyleon::server::TaskState::Failed,
         ::hyleon::server::TaskState::Cancelled}) {
-    const auto parsed =
-        ::hyleon::server::ParseTaskState(::hyleon::server::TaskStateName(state));
+    const auto parsed = ::hyleon::server::ParseTaskState(::hyleon::server::TaskStateName(state));
     REQUIRE(parsed.has_value());
     if (!parsed.has_value()) {
       continue;

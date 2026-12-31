@@ -1,7 +1,7 @@
 #include "catch.hpp"
 
-#include "hyleon/storage/lance_common.hpp"
 #include "duckdb/parser/qualified_name.hpp"
+#include "hyleon/storage/lance_common.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 

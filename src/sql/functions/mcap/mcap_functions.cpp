@@ -16,6 +16,12 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "hyleon/extension/named_arguments.hpp"
 #include "hyleon/extension/scalar_function_factory.hpp"
 #include "hyleon/sql/functions/mcap_blob.hpp"
@@ -35,12 +41,6 @@
 #include "hyleon/sql/functions/mcap_source.hpp"
 #include "hyleon/sql/functions/mcap_time.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_comparison_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "duckdb/planner/operator/logical_get.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::types;

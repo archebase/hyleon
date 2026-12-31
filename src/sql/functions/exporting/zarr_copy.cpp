@@ -2,12 +2,12 @@
 #include "hyleon/sql/functions/export_copy.hpp"
 #include "hyleon/sql/functions/export_query.hpp"
 
-#include "hyleon/sql/functions/export_vectors.hpp"
-#include "hyleon/storage/storage_path.hpp"
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/identifier_char.hpp"
 #include "hyleon/common/text/utf8.hpp"
+#include "hyleon/sql/functions/export_vectors.hpp"
+#include "hyleon/storage/storage_path.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -26,11 +26,11 @@
 #include "duckdb/common/operator/multiply.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/copy_function.hpp"
-#include "hyleon/sql/functions/export_registration.hpp"
-#include "hyleon/media/zstd_codec.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/media/zstd_codec.hpp"
+#include "hyleon/sql/functions/export_registration.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::media;

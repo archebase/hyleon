@@ -8,11 +8,11 @@
 
 #include "duckdb.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "hyleon/storage/catalog/registry.hpp"
-#include "hyleon/storage/lance_common.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/storage/catalog/registry.hpp"
+#include "hyleon/storage/lance_common.hpp"
 
 namespace hyleon::storage {
 using namespace ::duckdb;

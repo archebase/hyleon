@@ -101,7 +101,8 @@ public:
   bool ReadName(std::string& out, CopyError& error) {
     SkipTrivia();
     if (pos_ >= sql_.size()) {
-      return RejectCopy(error, hyleon::common::kSyntaxError, "unexpected end of the COPY statement");
+      return RejectCopy(error, hyleon::common::kSyntaxError,
+                        "unexpected end of the COPY statement");
     }
     if (sql_[pos_] == '"') {
       const size_t start = pos_;
@@ -125,7 +126,8 @@ public:
       return true;
     }
     if (!IsIdentifierStart(sql_[pos_])) {
-      return RejectCopy(error, hyleon::common::kSyntaxError, "expected a name in the COPY statement");
+      return RejectCopy(error, hyleon::common::kSyntaxError,
+                        "expected a name in the COPY statement");
     }
     const size_t start = pos_;
     while (pos_ < sql_.size() && IsIdentifierChar(sql_[pos_])) {
@@ -161,7 +163,8 @@ public:
     }
     const size_t close = FindMatchingParen(sql_, pos_);
     if (close == std::string_view::npos) {
-      return RejectCopy(error, hyleon::common::kSyntaxError, "unterminated query in the COPY statement");
+      return RejectCopy(error, hyleon::common::kSyntaxError,
+                        "unterminated query in the COPY statement");
     }
     out.assign(sql_.substr(pos_, close + 1 - pos_));
     pos_ = close + 1;
@@ -265,7 +268,8 @@ bool ReadParenthesizedOptions(Cursor& cursor, std::vector<ParsedOption>& options
     if (cursor.Accept(')')) {
       return true;
     }
-    return RejectCopy(error, hyleon::common::kSyntaxError, "expected \",\" or \")\" in the COPY options");
+    return RejectCopy(error, hyleon::common::kSyntaxError,
+                      "expected \",\" or \")\" in the COPY options");
   }
 }
 
@@ -356,7 +360,8 @@ bool ApplyDelimiterOption(const ParsedOption& option, CopyOptions& parsed, Optio
 bool ApplyQuoteOrEscapeOption(const ParsedOption& option, CopyOptions& parsed, OptionState& state,
                               CopyError& error) {
   if (!option.has_value) {
-    return RejectCopy(error, hyleon::common::kSyntaxError, "COPY " + option.name + " requires a value");
+    return RejectCopy(error, hyleon::common::kSyntaxError,
+                      "COPY " + option.name + " requires a value");
   }
   if (option.value.size() != 1) {
     return RejectCopy(error, hyleon::common::kFeatureNotSupported,

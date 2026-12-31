@@ -11,12 +11,12 @@
 #include <vector>
 
 #include "duckdb.hpp"
+#include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/sql/functions/mcap_chunk_windows.hpp"
 #include "hyleon/sql/functions/mcap_container.hpp"
 #include "hyleon/sql/functions/mcap_format.hpp"
 #include "hyleon/sql/functions/mcap_payload_reader.hpp"
 #include "hyleon/sql/functions/mcap_writer.hpp"
-#include "hyleon/common/bytes/little_endian.hpp"
 
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
@@ -137,17 +137,15 @@ std::string ZstdFrame(const std::string& input) {
 }
 
 struct VisitedChunkRecord {
-  hyleon::sql::McapRecord::Kind kind =
-      hyleon::sql::McapRecord::Kind::Header;
+  hyleon::sql::McapRecord::Kind kind = hyleon::sql::McapRecord::Kind::Header;
   uint16_t channel_id = 0;
 };
 
 std::vector<VisitedChunkRecord> CollectChunkRecords(const std::string& record) {
   std::vector<VisitedChunkRecord> records;
-  hyleon::sql::VisitMcapChunkRecord(
-      record, 0, [&](const hyleon::sql::McapRecord& visited) {
-        records.push_back(VisitedChunkRecord{visited.kind, visited.channel_id});
-      });
+  hyleon::sql::VisitMcapChunkRecord(record, 0, [&](const hyleon::sql::McapRecord& visited) {
+    records.push_back(VisitedChunkRecord{visited.kind, visited.channel_id});
+  });
   return records;
 }
 
@@ -296,8 +294,7 @@ duckdb::unique_ptr<duckdb::QueryResult> Query(const std::string& sql, duckdb::Du
   return session.Query(sql);
 }
 
-bool SummaryRefusalNames(const hyleon::sql::McapSummary& summary,
-                         const std::string& needle) {
+bool SummaryRefusalNames(const hyleon::sql::McapSummary& summary, const std::string& needle) {
   try {
     hyleon::sql::RequireWritableContainer(summary, "mcap_messages");
   } catch (const std::exception& error) {
@@ -329,8 +326,7 @@ TEST_CASE("a container that carries records we cannot write back is refused",
   SECTION("a plain summary passes the guard") {
     hyleon::sql::McapSummary summary;
     summary.has_summary = true;
-    REQUIRE_NOTHROW(
-        hyleon::sql::RequireWritableContainer(summary, "mcap_messages"));
+    REQUIRE_NOTHROW(hyleon::sql::RequireWritableContainer(summary, "mcap_messages"));
   }
 
   SECTION("a container whose summary carries attachments refuses the copy") {
@@ -547,8 +543,7 @@ TEST_CASE("a container whose chunk index leaves the object is refused before the
 
 namespace {
 
-bool AcceptEveryChunk(
-    [[maybe_unused]] const hyleon::sql::McapChunkSummary& chunk) {
+bool AcceptEveryChunk([[maybe_unused]] const hyleon::sql::McapChunkSummary& chunk) {
   return true;
 }
 
@@ -558,9 +553,8 @@ void VerifyChunkWindowOffsetWrapRefused() {
   chunk.chunk_start_offset = UINT64_MAX - 8;
   chunk.chunk_length = 64;
   summary.chunks.push_back(chunk);
-  REQUIRE_THROWS_AS(
-      hyleon::sql::McapChunkWindows::Build(summary.chunks, AcceptEveryChunk),
-      duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::McapChunkWindows::Build(summary.chunks, AcceptEveryChunk),
+                    duckdb::InvalidInputException);
 }
 
 void VerifyChunkWindowLengthOverflowRefused() {
@@ -569,13 +563,11 @@ void VerifyChunkWindowLengthOverflowRefused() {
   chunk.chunk_length = 1ULL << 63U;
   summary.chunks.push_back(chunk);
   summary.chunks.push_back(chunk);
-  REQUIRE_THROWS_AS(
-      hyleon::sql::McapChunkWindows::Build(summary.chunks, AcceptEveryChunk),
-      duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::McapChunkWindows::Build(summary.chunks, AcceptEveryChunk),
+                    duckdb::InvalidInputException);
 }
 
-void VerifyChunksOutsideWindowRejected(
-    const hyleon::sql::McapChunkWindows& windows) {
+void VerifyChunksOutsideWindowRejected(const hyleon::sql::McapChunkWindows& windows) {
   hyleon::sql::McapChunkWindows::Slice slice;
   hyleon::sql::McapChunkSummary far;
   far.chunk_start_offset = 8192;
@@ -593,8 +585,7 @@ void VerifyChunksOutsideWindowRejected(
   REQUIRE(!windows.Locate(tail, slice));
 }
 
-void VerifyChunkInsideWindowLocated(
-    const hyleon::sql::McapChunkWindows& windows) {
+void VerifyChunkInsideWindowLocated(const hyleon::sql::McapChunkWindows& windows) {
   hyleon::sql::McapChunkWindows::Slice slice;
   hyleon::sql::McapChunkSummary inside;
   inside.chunk_start_offset = 4106;
@@ -623,8 +614,7 @@ TEST_CASE("chunk windows refuse bounds that wrap 64 bits", "[mcap_container_guar
     chunk.chunk_start_offset = 4096;
     chunk.chunk_length = 100;
     summary.chunks.push_back(chunk);
-    const auto windows =
-        hyleon::sql::McapChunkWindows::Build(summary.chunks, AcceptEveryChunk);
+    const auto windows = hyleon::sql::McapChunkWindows::Build(summary.chunks, AcceptEveryChunk);
 
     VerifyChunksOutsideWindowRejected(windows);
     VerifyChunkInsideWindowLocated(windows);
@@ -760,8 +750,7 @@ TEST_CASE("an lz4 frame is decoded block by block", "[mcap_container_guard]") {
 }
 
 struct WindowRecord {
-  hyleon::sql::McapRecord::Kind kind =
-      hyleon::sql::McapRecord::Kind::Header;
+  hyleon::sql::McapRecord::Kind kind = hyleon::sql::McapRecord::Kind::Header;
   uint64_t byte_offset = 0;
   uint64_t chunk_offset = 0;
   uint16_t channel_id = 0;
@@ -802,12 +791,11 @@ WindowWalk WalkInWindows(const std::string& file, uint64_t window_bytes) {
       length = remaining;
     }
     const auto window = file.substr(offset, length);
-    progress = hyleon::sql::VisitMcapRecordWindow(
-        window, offset, file.size(),
-        [&](const hyleon::sql::McapRecord& record) {
-          walk.records.push_back(Summarise(record));
-          return true;
-        });
+    progress = hyleon::sql::VisitMcapRecordWindow(window, offset, file.size(),
+                                                  [&](const hyleon::sql::McapRecord& record) {
+                                                    walk.records.push_back(Summarise(record));
+                                                    return true;
+                                                  });
     walk.windows++;
     if (progress.required_bytes > 0) {
       walk.saw_required = true;
@@ -842,10 +830,9 @@ TEST_CASE("a chunkless container yields the same records window by window",
   const auto container = WithoutSummaryPointer(PlainContainer());
 
   std::vector<WindowRecord> whole;
-  hyleon::sql::VisitMcapRecords(
-      container, [&](const hyleon::sql::McapRecord& record) {
-        whole.push_back(Summarise(record));
-      });
+  hyleon::sql::VisitMcapRecords(container, [&](const hyleon::sql::McapRecord& record) {
+    whole.push_back(Summarise(record));
+  });
   REQUIRE(!whole.empty());
 
   for (const uint64_t window_bytes : {7ULL, 37ULL}) {

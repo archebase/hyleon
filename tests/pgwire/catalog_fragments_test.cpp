@@ -1,7 +1,7 @@
-#include "hyleon/storage/catalog/display_cache.hpp"
 #include "hyleon/common/detail/internal_names.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/catalog_internal.hpp"
+#include "hyleon/storage/catalog/display_cache.hpp"
 
 #include "hyleon/pgwire/catalog_display.hpp"
 #include "pg_compat_fixture.hpp"
@@ -16,16 +16,14 @@
 #include "catch.hpp"
 
 #include "duckdb.hpp"
-#include "hyleon/storage/catalog/display.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/storage/catalog/display.hpp"
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 using namespace ::hyleon::pgwire;
 
 namespace {
 
-using ::hyleon::storage::FragmentCacheWriteOutcome;
-using ::hyleon::storage::WriteFragmentCacheWithCas;
 using ::hyleon::metadata::CatalogInfo;
 using ::hyleon::metadata::CatalogOwnership;
 using ::hyleon::metadata::CatalogStorage;
@@ -37,6 +35,8 @@ using ::hyleon::metadata::TableInfo;
 using ::hyleon::metadata::WriteResult;
 using ::hyleon::pgwire::CatalogDisplaySource;
 using ::hyleon::pgwire::FragmentDisplay;
+using ::hyleon::storage::FragmentCacheWriteOutcome;
+using ::hyleon::storage::WriteFragmentCacheWithCas;
 
 duckdb::unique_ptr<duckdb::QueryResult> RunSql(duckdb::Connection& connection,
                                                const std::string& sql) {
@@ -112,9 +112,9 @@ struct FragmentsFixture {
                               ownership, "", catalog) == WriteResult::Changed));
     SchemaInfo schema;
     REQUIRE((store->CreateSchema(catalog.id, "main", "main", schema) == WriteResult::Changed));
-    const std::string dataset = (std::filesystem::path(HYLEON_TEST_SOURCE_DIR) /
-                                 "tests/storage/data/test_data.lance")
-                                    .string();
+    const std::string dataset =
+        (std::filesystem::path(HYLEON_TEST_SOURCE_DIR) / "tests/storage/data/test_data.lance")
+            .string();
     REQUIRE(
         (store->CreateTable(schema.id, "events", dataset, "s1", table) == WriteResult::Changed));
   }

@@ -10,10 +10,10 @@ using namespace ::hyleon::metadata;
 
 namespace {
 
-using ::hyleon::storage::LanceCapabilitiesOf;
-using ::hyleon::storage::LanceRegistryCatalog;
 using ::hyleon::metadata::CatalogOwnership;
 using ::hyleon::metadata::CatalogStorage;
+using ::hyleon::storage::LanceCapabilitiesOf;
+using ::hyleon::storage::LanceRegistryCatalog;
 
 ::hyleon::metadata::MetadataStore* MarkerStore(int* marker) {
   return std::bit_cast<::hyleon::metadata::MetadataStore*>(marker);

@@ -13,8 +13,8 @@
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/sql_identifier.hpp"
-#include "hyleon/sql/functions/export_copy.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/sql/functions/export_copy.hpp"
 
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
@@ -322,8 +322,7 @@ TEST_CASE("the export text writer refuses to overwrite an existing file", "[expo
   const ScratchPath path("/tmp/hyleon_export_zarr_text_file.txt");
   ::hyleon::testing::WriteFile(path, "existing");
 
-  REQUIRE_THROWS_AS(hyleon::sql::WriteTextFile(fs, path, "replacement"),
-                    duckdb::IOException);
+  REQUIRE_THROWS_AS(hyleon::sql::WriteTextFile(fs, path, "replacement"), duckdb::IOException);
   REQUIRE((ReadFile(std::filesystem::path(static_cast<const std::string&>(path))) == "existing"));
 }
 
@@ -336,8 +335,7 @@ TEST_CASE("the export text writer refuses a staging file another writer left in 
   const std::string staged = std::string(path) + ".tmp";
   WriteFile(staged, "someone else's staging file");
 
-  REQUIRE_THROWS_AS(hyleon::sql::WriteTextFile(fs, path, "replacement"),
-                    duckdb::IOException);
+  REQUIRE_THROWS_AS(hyleon::sql::WriteTextFile(fs, path, "replacement"), duckdb::IOException);
   REQUIRE((ReadFile(std::filesystem::path(staged)) == "someone else's staging file"));
 }
 
@@ -355,11 +353,9 @@ TEST_CASE("the export scalar query reports a failed inspection and an empty resu
   EngineFixture fixture;
   auto& session = fixture.Session();
 
-  REQUIRE_THROWS_AS(hyleon::sql::QueryScalar(
-                        session, "SELECT * FROM no_such_export_table"),
+  REQUIRE_THROWS_AS(hyleon::sql::QueryScalar(session, "SELECT * FROM no_such_export_table"),
                     duckdb::InvalidInputException);
-  const auto nothing =
-      hyleon::sql::QueryScalar(session, "SELECT 1 WHERE false");
+  const auto nothing = hyleon::sql::QueryScalar(session, "SELECT 1 WHERE false");
   REQUIRE(nothing.IsNull());
   const auto answer = hyleon::sql::QueryScalar(session, "SELECT 42");
   REQUIRE((duckdb::BigIntValue::Get(answer.DefaultCastAs(LogicalType::BIGINT)) == 42));
@@ -382,9 +378,8 @@ TEST_CASE("a column whose rows are all NULL lists cannot be described", "[export
 
   const auto profile = hyleon::sql::ProfileExport(rows, types);
   REQUIRE((profile[0].value.count == 0));
-  REQUIRE_THROWS_AS(
-      hyleon::sql::ListLengthOf(profile[0], "values", "zarr"),
-      duckdb::InvalidInputException);
+  REQUIRE_THROWS_AS(hyleon::sql::ListLengthOf(profile[0], "values", "zarr"),
+                    duckdb::InvalidInputException);
 }
 
 TEST_CASE("the export JSON double renders a non-finite value as null", "[export_zarr]") {

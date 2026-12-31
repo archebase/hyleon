@@ -34,8 +34,8 @@ TEST_CASE("the column statistics cache initializes under concurrent first use",
       stats.emplace_back();
       stats.front().distinct_count = worker;
       hyleon::storage::StoreLanceColumnStats(uri, 1, {"id"}, stats);
-      const auto cached = hyleon::storage::LookupLanceColumnStats(
-          hyleon::storage::LanceColumnStatsKey(uri, 1));
+      const auto cached =
+          hyleon::storage::LookupLanceColumnStats(hyleon::storage::LanceColumnStatsKey(uri, 1));
       if (cached == nullptr || cached->stats.size() != 1 ||
           cached->stats.front().distinct_count != worker) {
         failures.fetch_add(1);
@@ -55,8 +55,8 @@ TEST_CASE("the column statistics cache initializes under concurrent first use",
                  hyleon::storage::LanceColumnStatsKey(uri, 1)) != nullptr));
   }
   for (int worker = 0; worker < kWorkers; worker++) {
-    hyleon::storage::LanceInvalidateColumnStatsForPath(
-        "s3://bucket/column_stats_concurrent_" + std::to_string(worker) + ".lance");
+    hyleon::storage::LanceInvalidateColumnStatsForPath("s3://bucket/column_stats_concurrent_" +
+                                                       std::to_string(worker) + ".lance");
   }
   ::hyleon::testing::DrainColumnStatsCache();
 }
@@ -77,14 +77,11 @@ TEST_CASE("the column statistics cache evicts the oldest entry at its capacity",
   }
   REQUIRE((::hyleon::testing::ColumnStatsCacheEntryCount() == capacity));
   REQUIRE((hyleon::storage::LookupLanceColumnStats(
-               hyleon::storage::LanceColumnStatsKey(uri_at(overflow - 1),
-                                                                          1)) == nullptr));
+               hyleon::storage::LanceColumnStatsKey(uri_at(overflow - 1), 1)) == nullptr));
   REQUIRE((hyleon::storage::LookupLanceColumnStats(
-               hyleon::storage::LanceColumnStatsKey(uri_at(overflow), 1)) !=
-           nullptr));
+               hyleon::storage::LanceColumnStatsKey(uri_at(overflow), 1)) != nullptr));
   REQUIRE((hyleon::storage::LookupLanceColumnStats(
-               hyleon::storage::LanceColumnStatsKey(uri_at(total - 1), 1)) !=
-           nullptr));
+               hyleon::storage::LanceColumnStatsKey(uri_at(total - 1), 1)) != nullptr));
   for (std::size_t index = overflow; index < total; index++) {
     hyleon::storage::LanceInvalidateColumnStatsForPath(uri_at(index));
   }
@@ -146,29 +143,25 @@ TEST_CASE("Lance path dataset cache keys fingerprint the storage options they we
   const duckdb::vector<duckdb::string> values{"us-east-1", "https://storage.example"};
 
   const duckdb::vector<duckdb::string> no_options;
-  const auto plain = hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(
-      path, no_options, no_options);
+  const auto plain =
+      hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(path, no_options, no_options);
   REQUIRE((plain.rfind("path|", 0) == 0));
-  REQUIRE((plain == hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(
-                        path, no_options, no_options)));
+  REQUIRE((plain ==
+           hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(path, no_options, no_options)));
   REQUIRE((plain != hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(
                         "other.lance", no_options, no_options)));
 
-  const auto optioned =
-      hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(path, keys,
-                                                                                     values);
+  const auto optioned = hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(path, keys, values);
   REQUIRE((optioned != plain));
-  REQUIRE(
-      (optioned == hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(
-                       path, keys, values)));
+  REQUIRE((optioned == hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(path, keys, values)));
 
   const duckdb::vector<duckdb::string> reordered_values{"https://storage.example", "us-east-1"};
-  REQUIRE((hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(
-               path, keys, reordered_values) != optioned));
+  REQUIRE((hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(path, keys, reordered_values) !=
+           optioned));
   const duckdb::vector<duckdb::string> first_value{values[0]};
   const duckdb::vector<duckdb::string> first_key{keys[0]};
-  REQUIRE((hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(
-               path, first_key, first_value) != optioned));
+  REQUIRE((hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(path, first_key, first_value) !=
+           optioned));
 }
 
 TEST_CASE("a Lance path dataset cache key rejects mismatched storage option lists",
@@ -176,11 +169,11 @@ TEST_CASE("a Lance path dataset cache key rejects mismatched storage option list
   const duckdb::vector<duckdb::string> keys{"region"};
   const duckdb::vector<duckdb::string> values{"us-east-1"};
   const duckdb::vector<duckdb::string> no_options;
-  REQUIRE_THROWS_AS(hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(
-                        "s3://bucket/x.lance", keys, no_options),
+  REQUIRE_THROWS_AS(hyleon::storage::LanceBuildResolvedPathDatasetCacheKey("s3://bucket/x.lance",
+                                                                           keys, no_options),
                     duckdb::InternalException);
-  REQUIRE_THROWS_AS(hyleon::storage::LanceBuildResolvedPathDatasetCacheKey(
-                        "s3://bucket/x.lance", no_options, values),
+  REQUIRE_THROWS_AS(hyleon::storage::LanceBuildResolvedPathDatasetCacheKey("s3://bucket/x.lance",
+                                                                           no_options, values),
                     duckdb::InternalException);
 }
 
@@ -194,11 +187,9 @@ TEST_CASE("Lance namespace dataset cache keys bind credentials by fingerprint",
   input.delimiter = "~";
   input.headers_tsv = "x-api-key\tsecret-header";
 
-  const auto key =
-      hyleon::storage::LanceBuildNamespaceDatasetCacheKey(input);
+  const auto key = hyleon::storage::LanceBuildNamespaceDatasetCacheKey(input);
   REQUIRE((key.rfind("namespace|", 0) == 0));
-  REQUIRE(
-      (key == hyleon::storage::LanceBuildNamespaceDatasetCacheKey(input)));
+  REQUIRE((key == hyleon::storage::LanceBuildNamespaceDatasetCacheKey(input)));
   REQUIRE((key.find("catalog.example") != std::string::npos));
   REQUIRE((key.find("analytics/events") != std::string::npos));
   REQUIRE((key.find("bearer-secret") == std::string::npos));
@@ -207,28 +198,23 @@ TEST_CASE("Lance namespace dataset cache keys bind credentials by fingerprint",
 
   auto other_token = input;
   other_token.bearer_token = "other-bearer";
-  REQUIRE((hyleon::storage::LanceBuildNamespaceDatasetCacheKey(
-               other_token) != key));
+  REQUIRE((hyleon::storage::LanceBuildNamespaceDatasetCacheKey(other_token) != key));
 
   auto other_key = input;
   other_key.api_key = "other-api";
-  REQUIRE((hyleon::storage::LanceBuildNamespaceDatasetCacheKey(other_key) !=
-           key));
+  REQUIRE((hyleon::storage::LanceBuildNamespaceDatasetCacheKey(other_key) != key));
 
   auto empty_headers = input;
   empty_headers.headers_tsv.clear();
-  REQUIRE((hyleon::storage::LanceBuildNamespaceDatasetCacheKey(
-               empty_headers) != key));
+  REQUIRE((hyleon::storage::LanceBuildNamespaceDatasetCacheKey(empty_headers) != key));
 
   auto other_delimiter = input;
   other_delimiter.delimiter = "|";
-  REQUIRE((hyleon::storage::LanceBuildNamespaceDatasetCacheKey(
-               other_delimiter) != key));
+  REQUIRE((hyleon::storage::LanceBuildNamespaceDatasetCacheKey(other_delimiter) != key));
 
   auto other_table = input;
   other_table.table_id = "analytics/other";
-  REQUIRE((hyleon::storage::LanceBuildNamespaceDatasetCacheKey(
-               other_table) != key));
+  REQUIRE((hyleon::storage::LanceBuildNamespaceDatasetCacheKey(other_table) != key));
 }
 
 TEST_CASE("column statistics round trip through the value types the cache stores",
@@ -247,8 +233,8 @@ TEST_CASE("column statistics round trip through the value types the cache stores
   REQUIRE((moved.size() == 1));
   const std::string uri = "s3://bucket/column_stats_round_trip.lance";
   hyleon::storage::StoreLanceColumnStats(uri, 5, {"id", "label"}, moved);
-  const auto cached = hyleon::storage::LookupLanceColumnStats(
-      hyleon::storage::LanceColumnStatsKey(uri, 5));
+  const auto cached =
+      hyleon::storage::LookupLanceColumnStats(hyleon::storage::LanceColumnStatsKey(uri, 5));
   REQUIRE((cached != nullptr));
   REQUIRE((cached->stats.front().max_value == "z"));
   hyleon::storage::LanceInvalidateColumnStatsForPath(uri);

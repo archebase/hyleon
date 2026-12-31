@@ -1,8 +1,8 @@
 #include <cstdint>
 #include "duckdb.hpp"
 
-#include "hyleon/storage/dataset/partition_scan.hpp"
 #include "hyleon/common/text/bool_text.hpp"
+#include "hyleon/storage/dataset/partition_scan.hpp"
 
 #include <chrono>
 
@@ -476,13 +476,11 @@ InsertionOrderPreservingMap<string> LanceScanToString(TableFunctionToStringInput
     result["Lance Pushdown Verdicts"] = StringUtil::Join(bind_data.pushdown_verdicts, ",");
   }
   result["Lance Dataset Cache Hit"] = ::hyleon::common::BoolText(bind_data.dataset_cache_hit);
-  result["Lance Sampling Pushdown"] =
-      ::hyleon::common::BoolText(bind_data.sampling_pushed_down);
+  result["Lance Sampling Pushdown"] = ::hyleon::common::BoolText(bind_data.sampling_pushed_down);
   if (bind_data.sampling_pushed_down) {
     result["Lance Sample Percentage"] = to_string(bind_data.sample_percentage);
     result["Lance Sample Seed"] = to_string(bind_data.sample_seed);
-    result["Lance Sample Repeatable"] =
-        ::hyleon::common::BoolText(bind_data.sample_repeatable);
+    result["Lance Sample Repeatable"] = ::hyleon::common::BoolText(bind_data.sample_repeatable);
   }
   result["Lance Limit Offset Pushdown"] =
       ::hyleon::common::BoolText(bind_data.limit_offset_pushed_down);
@@ -576,15 +574,13 @@ void LanceScanGetMetrics(TableFunctionGetMetricsInput& input) {
     metrics.AddExtraInfo("Lance Deferred Columns",
                          StringUtil::Join(global_state.deferred_column_names, ", "));
   }
-  metrics.AddExtraInfo(
-      "Lance Sampling Pushdown",
-      std::string(::hyleon::common::BoolText(global_state.sampling_pushed_down)));
+  metrics.AddExtraInfo("Lance Sampling Pushdown",
+                       std::string(::hyleon::common::BoolText(global_state.sampling_pushed_down)));
   if (global_state.sampling_pushed_down) {
     metrics.AddExtraInfo("Lance Sample Percentage", to_string(global_state.sample_percentage));
     metrics.AddExtraInfo("Lance Sample Seed", to_string(global_state.sample_seed));
-    metrics.AddExtraInfo(
-        "Lance Sample Repeatable",
-        std::string(::hyleon::common::BoolText(global_state.sample_repeatable)));
+    metrics.AddExtraInfo("Lance Sample Repeatable",
+                         std::string(::hyleon::common::BoolText(global_state.sample_repeatable)));
   }
   metrics.AddExtraInfo(
       "Lance Limit Offset Pushdown",

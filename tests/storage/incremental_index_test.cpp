@@ -200,8 +200,7 @@ TEST_CASE("NormalizeLanceIndexType folds every spelling to one canonical name",
   REQUIRE((hyleon::storage::NormalizeLanceIndexType(" art ") == "BTREE"));
   REQUIRE((hyleon::storage::NormalizeLanceIndexType("ART") == "BTREE"));
   REQUIRE((hyleon::storage::NormalizeLanceIndexType("b-tree") == "B_TREE"));
-  REQUIRE((hyleon::storage::NormalizeLanceIndexType("inverted index") ==
-           "INVERTED_INDEX"));
+  REQUIRE((hyleon::storage::NormalizeLanceIndexType("inverted index") == "INVERTED_INDEX"));
   REQUIRE((hyleon::storage::NormalizeLanceIndexType("ivf-pq") == "IVF_PQ"));
   REQUIRE(hyleon::storage::NormalizeLanceIndexType("").empty());
 }

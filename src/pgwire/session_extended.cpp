@@ -46,7 +46,8 @@ std::optional<std::string> CapacityError(size_t count, std::string_view objects,
 Session::StatementPtr Session::FindStatement(std::string_view name, MessageSink& sink) {
   const auto entry = statements_.find(name);
   if (entry == statements_.end()) {
-    ReportError(hyleon::common::kInvalidSqlStatementName, "prepared statement does not exist", sink);
+    ReportError(hyleon::common::kInvalidSqlStatementName, "prepared statement does not exist",
+                sink);
     extended_failed_ = true;
     return nullptr;
   }
@@ -201,8 +202,8 @@ void Session::Bind(const BindMessage& message, MessageSink& sink) {
   const bool replaces_unnamed_portal =
       message.portal.empty() && portals_.find(message.portal) != portals_.end();
   if (!message.portal.empty() && portals_.find(message.portal) != portals_.end()) {
-    FailExtended(hyleon::common::kDuplicateCursor, "cursor \"" + message.portal + "\" already exists",
-                 sink);
+    FailExtended(hyleon::common::kDuplicateCursor,
+                 "cursor \"" + message.portal + "\" already exists", sink);
     return;
   }
   if (!ValidateBind(*statement, message, sink)) {

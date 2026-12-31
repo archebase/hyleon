@@ -88,8 +88,7 @@ void EndMessage(Buffer& out, size_t message_start) {
   const size_t length_offset = message_start + 1;
   const size_t length = out.Size() - length_offset;
   std::string& data = out.Data();
-  ::hyleon::common::WriteBigEndianU32At(data.data(), length_offset,
-                                               static_cast<uint32_t>(length));
+  ::hyleon::common::WriteBigEndianU32At(data.data(), length_offset, static_cast<uint32_t>(length));
   std::string error;
   if (!CheckWireLength(length, "message length", error)) {
     out.Data().resize(message_start);

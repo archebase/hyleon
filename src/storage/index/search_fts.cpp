@@ -11,6 +11,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/table_filter.hpp"
 
+#include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/extension/named_arguments.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/sql/operators/filter_ir.hpp"
@@ -22,7 +23,6 @@
 #include "hyleon/storage/index/search_common.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/sql/resolver.hpp"
-#include "hyleon/common/text/bool_text.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -232,13 +232,13 @@ unique_ptr<FunctionData> LanceHybridBind(ClientContext& context, TableFunctionBi
   auto result = make_uniq<LanceSearchBindData>();
   result->mode = LanceSearchMode::Hybrid;
   result->file_path.clear();
-  result->dataset_entry = OpenSearchDatasetEntry(
-      context, hyleon::extension::Argument(input, 0, "LanceHybridBind"),
-      "lance_hybrid_search", result->file_path, &result->dataset_cache_hit);
+  result->dataset_entry =
+      OpenSearchDatasetEntry(context, hyleon::extension::Argument(input, 0, "LanceHybridBind"),
+                             "lance_hybrid_search", result->file_path, &result->dataset_cache_hit);
   result->dataset = result->dataset_entry ? result->dataset_entry->Handle() : nullptr;
   result->vector_column = hyleon::extension::ArgumentString(input, 1, "LanceHybridBind");
-  result->vector_query = ParseQueryVector(
-      hyleon::extension::Argument(input, 2, "LanceHybridBind"), "lance_hybrid_search");
+  result->vector_query = ParseQueryVector(hyleon::extension::Argument(input, 2, "LanceHybridBind"),
+                                          "lance_hybrid_search");
   result->text_column = hyleon::extension::ArgumentString(input, 3, "LanceHybridBind");
   result->text_query = hyleon::extension::ArgumentString(input, 4, "LanceHybridBind");
 

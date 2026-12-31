@@ -6,10 +6,10 @@
 
 #include "../../src/storage/catalog/detail/namespace_create_seam.hpp"
 #include "duckdb/common/exception.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/lance_common.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
 
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
@@ -113,20 +113,19 @@ TEST_CASE("a namespace CREATE TABLE failure carries the namespace reason or the 
 TEST_CASE("a namespace CREATE TABLE retries a rejected prefixed id with the leaf id",
           "[catalog_message]") {
   std::vector<string> attempted;
-  auto created =
-      ::hyleon::storage::LanceCreateRestNamespaceTableSeam(
-          {"ns1", "/", "events", "ns1/events"},
-          [&](const string& table_id, LanceNamespaceTableDescription& out) {
-            attempted.push_back(table_id);
-            if (table_id == "ns1/events") {
-              out.error = "table id must not carry the namespace prefix";
-              return false;
-            }
-            out.location = "s3://bucket/ns1/events";
-            out.option_keys.push_back("k");
-            out.option_values.push_back("v");
-            return true;
-          });
+  auto created = ::hyleon::storage::LanceCreateRestNamespaceTableSeam(
+      {"ns1", "/", "events", "ns1/events"},
+      [&](const string& table_id, LanceNamespaceTableDescription& out) {
+        attempted.push_back(table_id);
+        if (table_id == "ns1/events") {
+          out.error = "table id must not carry the namespace prefix";
+          return false;
+        }
+        out.location = "s3://bucket/ns1/events";
+        out.option_keys.push_back("k");
+        out.option_values.push_back("v");
+        return true;
+      });
   REQUIRE((attempted.size() == 2));
   REQUIRE((attempted[0] == "ns1/events"));
   REQUIRE((attempted[1] == "events"));
@@ -139,14 +138,13 @@ TEST_CASE("a namespace CREATE TABLE retries a rejected prefixed id with the leaf
 TEST_CASE("a namespace CREATE TABLE keeps the first attempt when the server accepts the id",
           "[catalog_message]") {
   std::vector<string> attempted;
-  auto created =
-      ::hyleon::storage::LanceCreateRestNamespaceTableSeam(
-          {"ns1", "/", "events", "ns1/events"},
-          [&](const string& table_id, LanceNamespaceTableDescription& out) {
-            attempted.push_back(table_id);
-            out.location = "s3://bucket/ns1/events";
-            return true;
-          });
+  auto created = ::hyleon::storage::LanceCreateRestNamespaceTableSeam(
+      {"ns1", "/", "events", "ns1/events"},
+      [&](const string& table_id, LanceNamespaceTableDescription& out) {
+        attempted.push_back(table_id);
+        out.location = "s3://bucket/ns1/events";
+        return true;
+      });
   REQUIRE((attempted.size() == 1));
   REQUIRE((attempted[0] == "ns1/events"));
   REQUIRE((created.table_id == "ns1/events"));
@@ -157,14 +155,13 @@ TEST_CASE("a namespace CREATE TABLE with no prefixed fallback reports the server
   std::vector<string> attempted;
   RequireIOExceptionContains(
       [&] {
-        static_cast<void>(
-            ::hyleon::storage::LanceCreateRestNamespaceTableSeam(
-                {"ns1", "/", "events", "events"},
-                [&](const string& table_id, LanceNamespaceTableDescription& out) {
-                  attempted.push_back(table_id);
-                  out.error = "namespace is read only";
-                  return false;
-                }));
+        static_cast<void>(::hyleon::storage::LanceCreateRestNamespaceTableSeam(
+            {"ns1", "/", "events", "events"},
+            [&](const string& table_id, LanceNamespaceTableDescription& out) {
+              attempted.push_back(table_id);
+              out.error = "namespace is read only";
+              return false;
+            }));
       },
       "Failed to create Lance table via namespace: namespace is read only");
   REQUIRE((attempted.size() == 1));
@@ -175,14 +172,13 @@ TEST_CASE("a namespace CREATE TABLE reports the fallback failure when the leaf i
   std::vector<string> attempted;
   RequireIOExceptionContains(
       [&] {
-        static_cast<void>(
-            ::hyleon::storage::LanceCreateRestNamespaceTableSeam(
-                {"ns1", "/", "events", "ns1/events"},
-                [&](const string& table_id, LanceNamespaceTableDescription& out) {
-                  attempted.push_back(table_id);
-                  out.error = table_id == "ns1/events" ? "missing prefix" : "already exists";
-                  return false;
-                }));
+        static_cast<void>(::hyleon::storage::LanceCreateRestNamespaceTableSeam(
+            {"ns1", "/", "events", "ns1/events"},
+            [&](const string& table_id, LanceNamespaceTableDescription& out) {
+              attempted.push_back(table_id);
+              out.error = table_id == "ns1/events" ? "missing prefix" : "already exists";
+              return false;
+            }));
       },
       "Failed to create Lance table via namespace: already exists");
   REQUIRE((attempted.size() == 2));
@@ -192,10 +188,9 @@ TEST_CASE("a namespace CREATE TABLE refuses a successful answer with an empty lo
           "[catalog_message]") {
   RequireIOExceptionContains(
       [] {
-        static_cast<void>(
-            ::hyleon::storage::LanceCreateRestNamespaceTableSeam(
-                {"ns1", "/", "events", "ns1/events"},
-                [](const string&, LanceNamespaceTableDescription&) { return true; }));
+        static_cast<void>(::hyleon::storage::LanceCreateRestNamespaceTableSeam(
+            {"ns1", "/", "events", "ns1/events"},
+            [](const string&, LanceNamespaceTableDescription&) { return true; }));
       },
       "Failed to create Lance table via namespace: empty location");
 }

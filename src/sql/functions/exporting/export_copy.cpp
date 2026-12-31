@@ -21,10 +21,6 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/function/copy_function.hpp"
-#include "hyleon/extension/copy_options.hpp"
-#include "hyleon/sql/functions/export_query.hpp"
-#include "hyleon/sql/functions/export_vectors.hpp"
-#include "hyleon/storage/io_transfer.hpp"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
@@ -32,6 +28,10 @@
 #include "hyleon/common/failure/exception_classify.hpp"
 #include "hyleon/common/text/numeric_text.hpp"
 #include "hyleon/common/text/string_util.hpp"
+#include "hyleon/extension/copy_options.hpp"
+#include "hyleon/sql/functions/export_query.hpp"
+#include "hyleon/sql/functions/export_vectors.hpp"
+#include "hyleon/storage/io_transfer.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::storage;

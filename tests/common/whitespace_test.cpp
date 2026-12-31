@@ -1,7 +1,7 @@
 #include "catch.hpp"
 
-#include "hyleon/sql/functions/function_type_list.hpp"
 #include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/sql/functions/function_type_list.hpp"
 
 #include <string>
 #include <string_view>

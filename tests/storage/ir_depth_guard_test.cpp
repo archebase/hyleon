@@ -31,8 +31,7 @@ std::string NestedCast(duckdb::idx_t casts) {
 
 TEST_CASE("Lance IR depth guard accepts the limit and rejects the level above it",
           "[lance_ir_depth_guard]") {
-  REQUIRE_NOTHROW(hyleon::sql::LanceCheckExprIRNestingDepth(
-      kLanceExprIrMaxNestingDepth, "SET"));
+  REQUIRE_NOTHROW(hyleon::sql::LanceCheckExprIRNestingDepth(kLanceExprIrMaxNestingDepth, "SET"));
   const int64_t above_limit = static_cast<int64_t>(kLanceExprIrMaxNestingDepth) + 1;
   bool rejected = false;
   try {

@@ -13,10 +13,10 @@
 #include "catch.hpp"
 #include "duckdb.hpp"
 #include "hyleon/sql/functions/image_decode.hpp"
-#include "hyleon/types/hyleon_types.hpp"
 #include "hyleon/testing/engine_fixture.hpp"
 #include "hyleon/testing/image_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 using namespace hyleon::sql;
 using namespace hyleon::types;
 using namespace ::hyleon::testing;
@@ -45,8 +45,7 @@ TEST_CASE("stereo rectify gives horizontal epipolar lines", "[stereo_rectify]") 
   double const ang = 0.035;
   std::array<double, 9> R = {cos(ang), 0, sin(ang), 0, 1, 0, -sin(ang), 0, cos(ang)};
   std::array<double, 3> T = {-0.06, 0.002, -0.001};
-  auto r = hyleon::sql::StereoRectifyPinhole(
-      K1, K2, R, T, hyleon::sql::MakeStereoSize(640, 480));
+  auto r = hyleon::sql::StereoRectifyPinhole(K1, K2, R, T, hyleon::sql::MakeStereoSize(640, 480));
 
   REQUIRE((std::abs(r.focal - 417.5) < 1e-9));
   double const baseline = hyleon::sql::Norm3(T[0], T[1], T[2]);
@@ -73,8 +72,7 @@ TEST_CASE("undistort rectify map keeps the principal point fixed", "[stereo_rect
   std::array<double, 9> R = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   std::array<double, 12> P = {420, 0, 320, 0, 0, 420, 240, 0, 0, 0, 1, 0};
   hyleon::sql::RectificationMaps maps;
-  hyleon::sql::InitUndistortRectifyMap(
-      {K, D, R, P}, hyleon::sql::MakeStereoSize(640, 480), maps);
+  hyleon::sql::InitUndistortRectifyMap({K, D, R, P}, hyleon::sql::MakeStereoSize(640, 480), maps);
   REQUIRE((std::abs(maps.x[240 * 640 + 320] - 320.0F) < 1e-3F));
   REQUIRE((std::abs(maps.y[240 * 640 + 320] - 240.0F) < 1e-3F));
 }
@@ -97,14 +95,12 @@ TEST_CASE("fisheye and radtan maps differ under nonzero distortion", "[stereo_re
   hyleon::sql::RectificationMaps default_maps;
   hyleon::sql::RectificationMaps radtan_maps;
   hyleon::sql::RectificationMaps fisheye_maps;
-  hyleon::sql::InitUndistortRectifyMap(
-      {K, D, R, P}, hyleon::sql::MakeStereoSize(640, 480), default_maps);
-  hyleon::sql::InitUndistortRectifyMap(
-      {K, D, R, P}, hyleon::sql::MakeStereoSize(640, 480), radtan_maps,
-      hyleon::sql::DistortionModel::RADTAN);
-  hyleon::sql::InitUndistortRectifyMap(
-      {K, D, R, P}, hyleon::sql::MakeStereoSize(640, 480), fisheye_maps,
-      hyleon::sql::DistortionModel::FISHEYE);
+  hyleon::sql::InitUndistortRectifyMap({K, D, R, P}, hyleon::sql::MakeStereoSize(640, 480),
+                                       default_maps);
+  hyleon::sql::InitUndistortRectifyMap({K, D, R, P}, hyleon::sql::MakeStereoSize(640, 480),
+                                       radtan_maps, hyleon::sql::DistortionModel::RADTAN);
+  hyleon::sql::InitUndistortRectifyMap({K, D, R, P}, hyleon::sql::MakeStereoSize(640, 480),
+                                       fisheye_maps, hyleon::sql::DistortionModel::FISHEYE);
 
   const int pixel = 300 * 640 + 200;
   REQUIRE((std::abs(default_maps.x[pixel] - radtan_maps.x[pixel]) < 1e-6F));
@@ -120,16 +116,14 @@ TEST_CASE("fisheye map matches the equidistant reference", "[stereo_rectify]") {
   std::array<double, 9> R = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   std::array<double, 12> P = {420, 0, 320, 0, 0, 420, 240, 0, 0, 0, 1, 0};
   hyleon::sql::RectificationMaps maps;
-  hyleon::sql::InitUndistortRectifyMap(
-      {K, D, R, P}, hyleon::sql::MakeStereoSize(640, 480), maps,
-      hyleon::sql::DistortionModel::FISHEYE);
+  hyleon::sql::InitUndistortRectifyMap({K, D, R, P}, hyleon::sql::MakeStereoSize(640, 480), maps,
+                                       hyleon::sql::DistortionModel::FISHEYE);
 
   for (int v = 60; v < 480; v += 120) {
     for (int u = 80; u < 640; u += 160) {
       double ref_u = NAN;
       double ref_v = NAN;
-      hyleon::sql::DistortFisheye((u - P[2]) / P[0], (v - P[6]) / P[5], K, D4,
-                                                        ref_u, ref_v);
+      hyleon::sql::DistortFisheye((u - P[2]) / P[0], (v - P[6]) / P[5], K, D4, ref_u, ref_v);
       REQUIRE((std::abs(maps.x[v * 640 + u] - ref_u) < 1e-3));
       REQUIRE((std::abs(maps.y[v * 640 + u] - ref_v) < 1e-3));
     }
@@ -225,11 +219,10 @@ TEST_CASE("stereo_rectify checks a compressed frame against its declared size",
       "FROM (SELECT stereo_rectify($1, $2, $3, $4, 'pinhole') AS pair) AS t");
   REQUIRE((!statement->HasError()));
 
-  const auto rectified =
-      statement->Execute(hyleon::types::MakeImage(JpegImage(32, 32, jpeg)),
-                         hyleon::types::MakeImage(JpegImage(32, 32, jpeg)),
-                         hyleon::types::MakeCameraInfo(Camera(0)),
-                         hyleon::types::MakeCameraInfo(Camera(-24)));
+  const auto rectified = statement->Execute(hyleon::types::MakeImage(JpegImage(32, 32, jpeg)),
+                                            hyleon::types::MakeImage(JpegImage(32, 32, jpeg)),
+                                            hyleon::types::MakeCameraInfo(Camera(0)),
+                                            hyleon::types::MakeCameraInfo(Camera(-24)));
   if (rectified->HasError()) {
     FAIL(rectified->GetError());
   }
@@ -383,58 +376,53 @@ TEST_CASE("the rectification helpers reject degenerate geometry", "[stereo_recti
 
   SECTION("zero baseline") {
     const std::array<double, 3> T = {0, 0, 0};
-    REQUIRE_THROWS_AS(hyleon::sql::StereoRectifyPinhole(
-                          K, K, R, T, hyleon::sql::MakeStereoSize(640, 480)),
-                      std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        hyleon::sql::StereoRectifyPinhole(K, K, R, T, hyleon::sql::MakeStereoSize(640, 480)),
+        std::invalid_argument);
   }
 
   SECTION("baseline along the optical axis") {
     const std::array<double, 3> T = {0, 0, 0.1};
-    REQUIRE_THROWS_AS(hyleon::sql::StereoRectifyPinhole(
-                          K, K, R, T, hyleon::sql::MakeStereoSize(640, 480)),
-                      std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        hyleon::sql::StereoRectifyPinhole(K, K, R, T, hyleon::sql::MakeStereoSize(640, 480)),
+        std::invalid_argument);
   }
 
   SECTION("zero focal length") {
     const std::array<double, 9> zero_focal = {0, 0, 320, 0, 0, 240, 0, 0, 1};
     const std::array<double, 3> T = {-0.06, 0, 0};
-    REQUIRE_THROWS_AS(hyleon::sql::StereoRectifyPinhole(
-                          zero_focal, zero_focal, R, T,
-                          hyleon::sql::MakeStereoSize(640, 480)),
+    REQUIRE_THROWS_AS(hyleon::sql::StereoRectifyPinhole(zero_focal, zero_focal, R, T,
+                                                        hyleon::sql::MakeStereoSize(640, 480)),
                       std::invalid_argument);
   }
 
   SECTION("non-finite intrinsics") {
     const std::array<double, 9> nan_focal = {420, 0, NAN, 0, 420, 240, 0, 0, 1};
     const std::array<double, 3> T = {-0.06, 0, 0};
-    REQUIRE_THROWS_AS(
-        hyleon::sql::StereoRectifyPinhole(
-            nan_focal, K, R, T, hyleon::sql::MakeStereoSize(640, 480)),
-        std::invalid_argument);
+    REQUIRE_THROWS_AS(hyleon::sql::StereoRectifyPinhole(nan_focal, K, R, T,
+                                                        hyleon::sql::MakeStereoSize(640, 480)),
+                      std::invalid_argument);
   }
 
   SECTION("singular matrix to invert") {
     const std::array<double, 9> singular = {1, 2, 3, 2, 4, 6, 0, 0, 1};
     std::array<double, 9> inverse{};
-    REQUIRE_THROWS_AS(hyleon::sql::Inv3(singular, inverse),
-                      std::invalid_argument);
+    REQUIRE_THROWS_AS(hyleon::sql::Inv3(singular, inverse), std::invalid_argument);
   }
 
   SECTION("singular rectified projection") {
     const std::array<double, 12> singular_p = {1, 2, 3, 0, 2, 4, 6, 0, 0, 0, 1, 0};
     hyleon::sql::RectificationMaps maps;
-    REQUIRE_THROWS_AS(
-        hyleon::sql::InitUndistortRectifyMap(
-            {K, D, R, singular_p}, hyleon::sql::MakeStereoSize(8, 8), maps),
-        std::invalid_argument);
+    REQUIRE_THROWS_AS(hyleon::sql::InitUndistortRectifyMap({K, D, R, singular_p},
+                                                           hyleon::sql::MakeStereoSize(8, 8), maps),
+                      std::invalid_argument);
   }
 
   SECTION("non-finite map coordinates") {
     const std::array<double, 5> huge_distortion = {1e308, 0, 0, 0, 0};
     hyleon::sql::RectificationMaps maps;
-    REQUIRE_THROWS_AS(hyleon::sql::InitUndistortRectifyMap(
-                          {K, huge_distortion, R, P},
-                          hyleon::sql::MakeStereoSize(8, 8), maps),
+    REQUIRE_THROWS_AS(hyleon::sql::InitUndistortRectifyMap({K, huge_distortion, R, P},
+                                                           hyleon::sql::MakeStereoSize(8, 8), maps),
                       std::invalid_argument);
   }
 }

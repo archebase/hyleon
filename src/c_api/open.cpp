@@ -113,9 +113,8 @@ int hyleon_execute_setup(hyleon_handle* handle, const char* sql, char** err) {
         duckdb_result result = {};
         if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
           const char* text = duckdb_result_error(&result);
-          RecordError(
-              state, err,
-              ::hyleon::c_api::OperationErrorText("hyleon_execute_setup", text));
+          RecordError(state, err,
+                      ::hyleon::c_api::OperationErrorText("hyleon_execute_setup", text));
           duckdb_destroy_result(&result);
           return 1;
         }
@@ -154,9 +153,8 @@ int hyleon_query_begin_setup(hyleon_handle* handle, const char* sql, hyleon_resu
         AdminGuard guard(*context);
         if (duckdb_query(handle->connection, sql, &result->result) == DuckDBError) {
           const char* text = duckdb_result_error(&result->result);
-          RecordError(
-              state, err,
-              ::hyleon::c_api::OperationErrorText("hyleon_query_begin_setup", text));
+          RecordError(state, err,
+                      ::hyleon::c_api::OperationErrorText("hyleon_query_begin_setup", text));
           duckdb_destroy_result(&result->result);
           delete result;
           return 1;

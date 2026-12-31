@@ -227,8 +227,7 @@ void PhysicalAIProjection::ExecuteAIOutput(ClientContext& context, DataChunk& in
     }
     items.push_back(
         {row, schema,
-         RenderAIPrompt(hyleon::types::ReadString(input, call.prompt_column, row),
-                        arguments),
+         RenderAIPrompt(hyleon::types::ReadString(input, call.prompt_column, row), arguments),
          std::move(images), system_prompt});
   }
 

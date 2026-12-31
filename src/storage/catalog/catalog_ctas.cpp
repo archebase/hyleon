@@ -22,30 +22,6 @@
 #include "duckdb/execution/operator/scan/physical_empty_result.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/table/arrow.hpp"
-#include "hyleon/auth/access_control.hpp"
-#include "hyleon/extension/session_option.hpp"
-#include "hyleon/storage/catalog/registry.hpp"
-#include "hyleon/storage/catalog/table_entry.hpp"
-#include "hyleon/storage/dataset/dataset_cache.hpp"
-#include "hyleon/storage/ffi/exception_runner.hpp"
-#include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/index/column_stats.hpp"
-#include "hyleon/storage/index/index_incremental.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/lance_metadata.hpp"
-#include "hyleon/storage/lance_storage.hpp"
-#include "hyleon/storage/sql/dataset_name.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
-#include "hyleon/storage/sql/location_relative.hpp"
-#include "hyleon/storage/sql/session_state.hpp"
-#include "hyleon/storage/transaction/delete.hpp"
-#include "hyleon/storage/transaction/insert.hpp"
-#include "hyleon/storage/transaction/merge.hpp"
-#include "hyleon/storage/transaction/pending_transaction_entries.hpp"
-#include "hyleon/storage/transaction/update.hpp"
-#include "hyleon/storage/transaction/write.hpp"
-#include "hyleon/storage/transaction/writer_sink.hpp"
-#include "hyleon/storage/storage_path.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
@@ -69,7 +45,31 @@
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/transaction/transaction.hpp"
+#include "hyleon/auth/access_control.hpp"
+#include "hyleon/extension/session_option.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/storage/catalog/registry.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
+#include "hyleon/storage/dataset/dataset_cache.hpp"
+#include "hyleon/storage/ffi/exception_runner.hpp"
+#include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/storage/index/column_stats.hpp"
+#include "hyleon/storage/index/index_incremental.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/storage/sql/dataset_name.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
+#include "hyleon/storage/sql/location_relative.hpp"
+#include "hyleon/storage/sql/session_state.hpp"
+#include "hyleon/storage/storage_path.hpp"
+#include "hyleon/storage/transaction/delete.hpp"
+#include "hyleon/storage/transaction/insert.hpp"
+#include "hyleon/storage/transaction/merge.hpp"
+#include "hyleon/storage/transaction/pending_transaction_entries.hpp"
+#include "hyleon/storage/transaction/update.hpp"
+#include "hyleon/storage/transaction/write.hpp"
+#include "hyleon/storage/transaction/writer_sink.hpp"
 #include "lance_catalog.hpp"
 #include "schema_entry.hpp"
 
@@ -349,8 +349,8 @@ LanceCreateTableAsOutcome ResolveDirectoryTarget(
     ClientContext& context, LogicalCreateTable& op, CreateTableInfo& create_info,
     LanceCreateTableAsTarget& target, const LanceDirectoryNamespaceConfig& namespace_root,
     const string& table_name) {
-  target.dataset_path = hyleon::storage::JoinStoragePath(
-      namespace_root.root, LanceDatasetDirectoryName(table_name));
+  target.dataset_path =
+      hyleon::storage::JoinStoragePath(namespace_root.root, LanceDatasetDirectoryName(table_name));
   const bool name_taken = DirectoryNamespaceTableExists(namespace_root, table_name);
   string presence_error;
   auto presence = LanceDatasetPresence::MISSING;

@@ -41,7 +41,8 @@ std::unique_ptr<CopyInWriter> StartCopyInWriter(duckdb::Connection& connection,
   }
   auto writer = std::make_unique<CopyInWriter>(statement, columns, std::move(files));
   if (!writer->Valid()) {
-    failure = {.message = writer->CreationError(), .sqlstate = std::string(hyleon::common::kIoError)};
+    failure = {.message = writer->CreationError(),
+               .sqlstate = std::string(hyleon::common::kIoError)};
     return nullptr;
   }
   if (!writer->SupportsFormat(error)) {
@@ -275,7 +276,8 @@ void Session::FailCopyIn(std::string_view message, MessageSink& sink) {
   NoteStatement(duckdb::StatementType::COPY_STATEMENT, StatementText(copy->statement.source),
                 false);
   if (!copy->error_reported) {
-    ReportError(hyleon::common::kQueryCanceled, "COPY from stdin failed: " + std::string(message), sink);
+    ReportError(hyleon::common::kQueryCanceled, "COPY from stdin failed: " + std::string(message),
+                sink);
   }
   EndCopy(sink, copy->extended, false);
 }

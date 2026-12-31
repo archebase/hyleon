@@ -4862,8 +4862,7 @@ TEST_CASE("a statement that fails to prepare keeps the engine's sqlstate", "[met
   duckdb::Connection connection(database);
   auto prepared = connection.Prepare("SELECT no_such_column FROM no_such_table");
   REQUIRE(::hyleon::common::Failed(prepared.get()));
-  const ::hyleon::common::FailureReport report =
-      ::hyleon::common::DescribeFailure(prepared.get());
+  const ::hyleon::common::FailureReport report = ::hyleon::common::DescribeFailure(prepared.get());
   REQUIRE(!report.message.empty());
   REQUIRE((report.message != "unknown error"));
   REQUIRE(!report.sqlstate.empty());

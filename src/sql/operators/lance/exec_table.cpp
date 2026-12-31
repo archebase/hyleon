@@ -1,8 +1,8 @@
 #include <cstdint>
 #include "duckdb.hpp"
 
-#include "hyleon/storage/dataset/partition_scan.hpp"
 #include "hyleon/common/text/bool_text.hpp"
+#include "hyleon/storage/dataset/partition_scan.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
@@ -137,8 +137,7 @@ void* LanceOpenExecStreamRaw(const LanceExecBindData& bind_data, bool with_filte
 unique_ptr<FunctionData> LanceExecBind(ClientContext& context, TableFunctionBindInput& input,
                                        vector<LogicalType>& return_types,
                                        vector<Identifier>& names) {
-  if (input.inputs.size() != 2 ||
-      hyleon::extension::Argument(input, 0, "LanceExecBind").IsNull() ||
+  if (input.inputs.size() != 2 || hyleon::extension::Argument(input, 0, "LanceExecBind").IsNull() ||
       hyleon::extension::Argument(input, 1, "LanceExecBind").IsNull()) {
     throw InvalidInputException("__lance_exec requires (path, exec_ir)");
   }

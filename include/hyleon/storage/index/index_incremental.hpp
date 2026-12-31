@@ -2,9 +2,9 @@
 
 #include "duckdb.hpp"
 #include "duckdb/function/table_function.hpp"
-#include "hyleon/storage/catalog/table_entry.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
 
 #include <string>
 using namespace hyleon::storage;

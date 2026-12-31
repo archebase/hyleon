@@ -39,10 +39,9 @@ LogicalType DepthValidStatsType() {
 void DepthFromDisparityScalar(DataChunk& args, [[maybe_unused]] ExpressionState& state,
                               Vector& result) {
   hyleon::extension::ForEachNonNullScalarRow(args, 3, result, [&](idx_t row) {
-    auto depth = hyleon::sql::DepthFromDisparity(
-        hyleon::types::ReadImage(args, 0, row),
-        hyleon::types::ReadDouble(args, 1, row),
-        hyleon::types::ReadDouble(args, 2, row));
+    auto depth = hyleon::sql::DepthFromDisparity(hyleon::types::ReadImage(args, 0, row),
+                                                 hyleon::types::ReadDouble(args, 1, row),
+                                                 hyleon::types::ReadDouble(args, 2, row));
     hyleon::types::WriteImage(result, row, depth);
   });
 }
@@ -55,10 +54,9 @@ void DepthValidStatsScalar(DataChunk& args, [[maybe_unused]] ExpressionState& st
   const std::span<double> edge_density(FlatVector::GetDataMutable<double>(children[2]),
                                        args.size());
   hyleon::extension::ForEachNonNullScalarRow(args, 3, result, [&](idx_t row) {
-    const auto stats = hyleon::sql::DepthValidStats(
-        hyleon::types::ReadImage(args, 0, row),
-        hyleon::types::ReadBigInt(args, 1, row),
-        hyleon::types::ReadBigInt(args, 2, row));
+    const auto stats = hyleon::sql::DepthValidStats(hyleon::types::ReadImage(args, 0, row),
+                                                    hyleon::types::ReadBigInt(args, 1, row),
+                                                    hyleon::types::ReadBigInt(args, 2, row));
     valid_ratio[row] = stats.valid_ratio;
     zero_ratio[row] = stats.zero_ratio;
     edge_density[row] = stats.edge_density;
@@ -78,9 +76,8 @@ void CameraReprojectionErrorScalar(DataChunk& args, [[maybe_unused]] ExpressionS
 
 void ZstdCompressScalar(DataChunk& args, [[maybe_unused]] ExpressionState& state, Vector& result) {
   hyleon::extension::ForEachNonNullScalarRow(args, 2, result, [&](idx_t row) {
-    auto compressed = hyleon::sql::ZstdCompress(
-        hyleon::types::ReadBlob(args, 0, row, "data"),
-        hyleon::types::ReadInteger(args, 1, row));
+    auto compressed = hyleon::sql::ZstdCompress(hyleon::types::ReadBlob(args, 0, row, "data"),
+                                                hyleon::types::ReadInteger(args, 1, row));
     hyleon::types::WriteBlob(result, row, compressed.data(), compressed.size());
   });
 }
@@ -88,8 +85,7 @@ void ZstdCompressScalar(DataChunk& args, [[maybe_unused]] ExpressionState& state
 void ZstdDecompressScalar(DataChunk& args, [[maybe_unused]] ExpressionState& state,
                           Vector& result) {
   hyleon::extension::ForEachNonNullScalarRow(args, 1, result, [&](idx_t row) {
-    auto decompressed = hyleon::sql::ZstdDecompress(
-        hyleon::types::ReadBlob(args, 0, row, "data"));
+    auto decompressed = hyleon::sql::ZstdDecompress(hyleon::types::ReadBlob(args, 0, row, "data"));
     hyleon::types::WriteBlob(result, row, decompressed.data(), decompressed.size());
   });
 }
@@ -135,10 +131,9 @@ LogicalType DepthPointType() {
 void ReprojectImageTo3DScalar(DataChunk& args, [[maybe_unused]] ExpressionState& state,
                               Vector& result) {
   hyleon::extension::ForEachNonNullScalarRow(args, 3, result, [&](idx_t row) {
-    const auto points = hyleon::sql::ReprojectImageTo3D(
-        hyleon::types::ReadImage(args, 0, row),
-        hyleon::types::ReadCameraInfo(args, 1, row),
-        hyleon::types::ReadPose(args, 2, row));
+    const auto points = hyleon::sql::ReprojectImageTo3D(hyleon::types::ReadImage(args, 0, row),
+                                                        hyleon::types::ReadCameraInfo(args, 1, row),
+                                                        hyleon::types::ReadPose(args, 2, row));
     const auto offset = ListVector::GetListSize(result);
     const auto count = offset + points.size();
     ListVector::Reserve(result, count);
@@ -168,8 +163,7 @@ void RegisterPerception(ExtensionLoader& loader) {
       {hyleon::types::ImageType(), LogicalType::DOUBLE, LogicalType::DOUBLE},
       hyleon::types::ImageType(), DepthFromDisparityScalar));
   loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
-      "depth_valid_stats",
-      {hyleon::types::ImageType(), LogicalType::BIGINT, LogicalType::BIGINT},
+      "depth_valid_stats", {hyleon::types::ImageType(), LogicalType::BIGINT, LogicalType::BIGINT},
       DepthValidStatsType(), DepthValidStatsScalar));
   loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
       "camera_reproject_error",
@@ -178,8 +172,7 @@ void RegisterPerception(ExtensionLoader& loader) {
       LogicalType::DOUBLE, CameraReprojectionErrorScalar));
   loader.RegisterFunction(hyleon::extension::MakeScalarFunction(
       "reproject_image_to_3d",
-      {hyleon::types::ImageType(), hyleon::types::CameraInfoType(),
-       hyleon::types::PoseType()},
+      {hyleon::types::ImageType(), hyleon::types::CameraInfoType(), hyleon::types::PoseType()},
       LogicalType::LIST(DepthPointType()), ReprojectImageTo3DScalar));
   ScalarFunctionSet stamp_sync("stamp_sync");
   stamp_sync.AddFunction(hyleon::extension::MakeScalarFunction(

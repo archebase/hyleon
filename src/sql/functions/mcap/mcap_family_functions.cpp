@@ -9,6 +9,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "hyleon/sql/functions/mcap_channel_plan.hpp"
 #include "hyleon/sql/functions/mcap_chunk_windows.hpp"
 #include "hyleon/sql/functions/mcap_container.hpp"
@@ -17,7 +18,6 @@
 #include "hyleon/sql/functions/mcap_function_common.hpp"
 #include "hyleon/sql/functions/mcap_row_writer.hpp"
 #include "hyleon/storage/lance_common.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
 using namespace ::duckdb;
 using namespace hyleon::storage;
 

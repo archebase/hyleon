@@ -12,16 +12,16 @@
 
 #include "hyleon/sql/functions/mcap_writer.hpp"
 
+#include "hyleon/common/failure/errors.hpp"
+#include "hyleon/common/text/whitespace.hpp"
 #include "hyleon/extension/copy_options.hpp"
+#include "hyleon/pgwire/server_diagnostics.hpp"
 #include "hyleon/sql/functions/mcap_chunk_cache.hpp"
 #include "hyleon/sql/functions/mcap_container.hpp"
 #include "hyleon/sql/functions/mcap_function_common.hpp"
 #include "hyleon/sql/functions/mcap_options.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/types/hyleon_types.hpp"
-#include "hyleon/common/failure/errors.hpp"
-#include "hyleon/common/text/whitespace.hpp"
-#include "hyleon/pgwire/server_diagnostics.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
@@ -30,9 +30,9 @@
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/map_vector.hpp"
 #include "duckdb/function/copy_function.hpp"
-#include "hyleon/storage/io_transfer.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "hyleon/storage/io_transfer.hpp"
 using namespace ::duckdb;
 using namespace hyleon::extension;
 using namespace hyleon::storage;
@@ -422,8 +422,8 @@ unique_ptr<FunctionData> McapCopyBind(ClientContext& context, CopyFunctionBindIn
   const auto source = StringOption(input.info, "source", "");
   if (!source.empty()) {
     const auto location = ResolveLanceObjectLocation(context, source);
-    hyleon::sql::RequireWritableContainer(
-        *hyleon::sql::OpenEpisodeSummary(location), "COPY FORMAT mcap");
+    hyleon::sql::RequireWritableContainer(*hyleon::sql::OpenEpisodeSummary(location),
+                                          "COPY FORMAT mcap");
   }
   bind->target_path = input.info.file_path;
   bind->append = BoolOption(input.info, "mcap_append");
@@ -482,9 +482,8 @@ void McapCopySink([[maybe_unused]] ExecutionContext& context, FunctionData& data
   const auto time_reader = bigint_reader(bind.time_column);
   const auto publish_time_reader = bigint_reader(bind.publish_time_column);
   const auto sequence_reader = bigint_reader(bind.sequence_column);
-  const auto optional_bigint =
-      [&input](const unique_ptr<hyleon::types::BigIntColumnReader>& reader, idx_t column,
-               idx_t row, int64_t& out) -> bool {
+  const auto optional_bigint = [&input](const unique_ptr<hyleon::types::BigIntColumnReader>& reader,
+                                        idx_t column, idx_t row, int64_t& out) -> bool {
     if (column == DConstants::INVALID_INDEX) {
       return false;
     }
@@ -517,8 +516,7 @@ void McapCopySink([[maybe_unused]] ExecutionContext& context, FunctionData& data
       message.schema_name = hyleon::types::ReadString(input, bind.schema_name_column, row);
     }
     if (bind.schema_encoding_column != DConstants::INVALID_INDEX) {
-      message.schema_encoding =
-          hyleon::types::ReadString(input, bind.schema_encoding_column, row);
+      message.schema_encoding = hyleon::types::ReadString(input, bind.schema_encoding_column, row);
     }
     if (bind.schema_data_column != DConstants::INVALID_INDEX) {
       message.schema_data = BytesOf(input, bind.schema_data_column, row);
@@ -573,8 +571,7 @@ void McapCopyFinalize(ClientContext& context, FunctionData& data, GlobalFunction
   state.writer.Finish();
   auto& bind = data.Cast<McapCopyBindData>();
   if (!bind.target_path.empty()) {
-    hyleon::sql::InvalidateMcapObjectCaches(
-        ResolveLanceObjectLocation(context, bind.target_path));
+    hyleon::sql::InvalidateMcapObjectCaches(ResolveLanceObjectLocation(context, bind.target_path));
   }
 }
 

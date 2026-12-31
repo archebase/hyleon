@@ -10,10 +10,10 @@ extern "C" {
 
 #include "hyleon/media/ffmpeg_support.hpp"
 
-#include "hyleon/sql/functions/image_format.hpp"
-#include "hyleon/media/resize_options.hpp"
-#include "hyleon/types/hyleon_types.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/media/resize_options.hpp"
+#include "hyleon/sql/functions/image_format.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 
 #include "duckdb/common/exception.hpp"
 using namespace hyleon::media;

@@ -12,11 +12,11 @@
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/enums/on_create_conflict.hpp"
-#include "hyleon/storage/catalog/table_entry.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/storage/catalog/table_entry.hpp"
 
 namespace hyleon::storage {
 using namespace ::duckdb;

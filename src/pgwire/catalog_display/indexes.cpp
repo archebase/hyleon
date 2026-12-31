@@ -97,9 +97,8 @@ const char* const kHyleonTableViewSelect =
     "FROM range(0, __hyleon_table_count()) AS indexes(index)";
 
 std::string IndexSourceSelect(duckdb::Connection& connection) {
-  if (Probe(
-          connection,
-          "SELECT " + ::hyleon::common::HelperFunctionSql("__hyleon_index_count") + "()")) {
+  if (Probe(connection,
+            "SELECT " + ::hyleon::common::HelperFunctionSql("__hyleon_index_count") + "()")) {
     return kIndexListSelect;
   }
   return kEmptyIndexSelect;

@@ -550,7 +550,8 @@ bool Session::DecodeBindParameters(const Statement& statement,
       continue;
     }
     if (param.format != kFormatBinary) {
-      ReportError(hyleon::common::kInvalidParameterValue, UnsupportedFormatCode(param.format), sink);
+      ReportError(hyleon::common::kInvalidParameterValue, UnsupportedFormatCode(param.format),
+                  sink);
       return false;
     }
     const uint32_t type_oid =

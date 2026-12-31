@@ -85,11 +85,9 @@ struct LanceNamespaceSearchConfigState {
 bool TryLanceExplainKnn(void* dataset, const LanceKnnExplainRequest& request,
                         LanceKnnExplainOutput& out);
 
-shared_ptr<hyleon::storage::LanceDatasetCacheEntry> OpenSearchDatasetEntry(ClientContext& context,
-                                                                   const Value& input,
-                                                                   const string& function_name,
-                                                                   string& out_display_uri,
-                                                                   bool* out_cache_hit);
+shared_ptr<hyleon::storage::LanceDatasetCacheEntry> OpenSearchDatasetEntry(
+    ClientContext& context, const Value& input, const string& function_name,
+    string& out_display_uri, bool* out_cache_hit);
 
 vector<float> ParseQueryVector(const Value& value, const string& function_name);
 
@@ -99,15 +97,17 @@ LanceSearchOptions ParseLanceSearchOptions(const TableFunctionBindInput& input,
                                            const string& function_name);
 
 hyleon::storage::LanceTableEntry* TryResolveNamespaceBackedSearchTable(ClientContext& context,
-                                                               const Value& input);
+                                                                       const Value& input);
 
-string RequireNamespaceSearchColumn(const hyleon::storage::LanceTableEntry& table, const string& column,
-                                    const string& function_name, const string& argument_name);
+string RequireNamespaceSearchColumn(const hyleon::storage::LanceTableEntry& table,
+                                    const string& column, const string& function_name,
+                                    const string& argument_name);
 
 void RequireFixedSizeVectorSearchColumn(const hyleon::storage::LanceTableEntry& table,
                                         const string& column);
 
-void PopulateNamespaceSearchSchema(ClientContext& context, const hyleon::storage::LanceTableEntry& table,
+void PopulateNamespaceSearchSchema(ClientContext& context,
+                                   const hyleon::storage::LanceTableEntry& table,
                                    const string& metric_name, ArrowSchemaWrapper& schema_root,
                                    ArrowTableSchema& arrow_table,
                                    LanceNamespaceSearchSchemaOutput output);

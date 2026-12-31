@@ -72,14 +72,11 @@ inline RectifyResult StereoRectifyPinhole(std::span<const double, 9> K1,
   const int width = size.width;
   const int height = size.height;
   RectifyResult r{};
-  hyleon::media::RequireFiniteValues(std::span<const double>(K1.data(), 9),
-                                             "the left intrinsics");
-  hyleon::media::RequireFiniteValues(std::span<const double>(K2.data(), 9),
-                                             "the right intrinsics");
-  hyleon::media::RequireFiniteValues(std::span<const double>(R.data(), 9),
-                                             "the relative rotation");
+  hyleon::media::RequireFiniteValues(std::span<const double>(K1.data(), 9), "the left intrinsics");
+  hyleon::media::RequireFiniteValues(std::span<const double>(K2.data(), 9), "the right intrinsics");
+  hyleon::media::RequireFiniteValues(std::span<const double>(R.data(), 9), "the relative rotation");
   hyleon::media::RequireFiniteValues(std::span<const double>(T.data(), 3),
-                                             "the relative translation");
+                                     "the relative translation");
 
   std::array<double, 3> RtT{};
   AtB3(R, T, RtT);
@@ -218,14 +215,13 @@ inline void InitUndistortRectifyMap(const RectifyCalibration& calibration, Stere
   const int height = size.height;
   auto& map_x = maps.x;
   auto& map_y = maps.y;
-  hyleon::media::RequireFiniteValues(std::span<const double>(K.data(), 9),
-                                             "the camera intrinsics");
+  hyleon::media::RequireFiniteValues(std::span<const double>(K.data(), 9), "the camera intrinsics");
   hyleon::media::RequireFiniteValues(std::span<const double>(D.data(), 5),
-                                             "the distortion coefficients");
+                                     "the distortion coefficients");
   hyleon::media::RequireFiniteValues(std::span<const double>(R.data(), 9),
-                                             "the rectification rotation");
+                                     "the rectification rotation");
   hyleon::media::RequireFiniteValues(std::span<const double>(P.data(), 12),
-                                             "the rectified projection");
+                                     "the rectified projection");
   const auto pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
   if (map_x.size() != pixel_count) {
     map_x.resize(pixel_count);

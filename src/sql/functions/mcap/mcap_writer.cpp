@@ -14,17 +14,16 @@
 
 #include "detail/mcap_writer_records.hpp"
 #include "duckdb/common/exception.hpp"
+#include "hyleon/common/bytes/little_endian.hpp"
 #include "hyleon/sql/functions/mcap_format.hpp"
 #include "hyleon/sql/functions/mcap_payload_reader.hpp"
 #include "hyleon/storage/io_transfer.hpp"
-#include "hyleon/common/bytes/little_endian.hpp"
 
 using namespace hyleon::storage;
 using namespace ::hyleon::common;
 
 using namespace ::duckdb;
 namespace hyleon::sql {
-
 
 namespace {
 

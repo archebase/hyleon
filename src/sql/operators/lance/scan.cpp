@@ -1,10 +1,10 @@
 #include "duckdb.hpp"
 
 #include "detail/internal_function.hpp"
-#include "hyleon/storage/dataset/partition_scan.hpp"
 #include "hyleon/common/detail/internal_catalog.hpp"
 #include "hyleon/common/detail/internal_names.hpp"
 #include "hyleon/common/failure/exception_classify.hpp"
+#include "hyleon/storage/dataset/partition_scan.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
@@ -167,8 +167,7 @@ namespace hyleon::testing {
 
 void LanceScanNonStandardExecAbandon(std::string& abandon_reason) {
   abandon_reason = "the exec plan failed with a non-standard exception";
-  ::hyleon::common::HyleonRethrowFatalAsFatal(::duckdb::ExceptionType::INTERNAL,
-                                                       abandon_reason);
+  ::hyleon::common::HyleonRethrowFatalAsFatal(::duckdb::ExceptionType::INTERNAL, abandon_reason);
 }
 
 }

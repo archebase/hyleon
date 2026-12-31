@@ -1,16 +1,16 @@
 #include "../catalog/catalog_helpers.hpp"
 #include "../catalog/catalog_state.hpp"
 #include "hyleon/auth/access_control.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/storage/dataset/dataset_cache.hpp"
 #include "hyleon/storage/ffi/exception_runner.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
-#include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
 #include "transaction_manager.hpp"
 
-#include "hyleon/storage/transaction/pending_transaction_entries.hpp"
 #include "hyleon/common/json/json_support.hpp"
+#include "hyleon/storage/transaction/pending_transaction_entries.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -614,14 +614,14 @@ int64_t LanceTransactionManager::RecordDdlCreateSchema(ClientContext& context, C
                                                        const string& location) {
   auto write = BeginDdlOperation(context, catalog, store);
   const auto schema_id = store.AllocateSchemaId();
-  AppendDdlOperation(
-      *write.state, "CREATE_SCHEMA", [&](::hyleon::metadata::DdlOperation& operation) {
-        operation.schema_id = schema_id;
-        operation.catalog_id = catalog_id;
-        operation.name = name;
-        operation.location = location;
-        operation.owner_id = hyleon::auth::CurrentRoleId(context).value_or(0);
-      });
+  AppendDdlOperation(*write.state, "CREATE_SCHEMA",
+                     [&](::hyleon::metadata::DdlOperation& operation) {
+                       operation.schema_id = schema_id;
+                       operation.catalog_id = catalog_id;
+                       operation.name = name;
+                       operation.location = location;
+                       operation.owner_id = hyleon::auth::CurrentRoleId(context).value_or(0);
+                     });
   return schema_id;
 }
 

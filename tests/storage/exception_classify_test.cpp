@@ -196,8 +196,7 @@ TEST_CASE("the encoded message key decodes without the JSON envelope", "[excepti
 
 TEST_CASE("a plain message has no encoded message key to decode", "[exception_classify]") {
   REQUIRE(::hyleon::common::HyleonDecodedExceptionMessage("the dataset is gone").empty());
-  REQUIRE(::hyleon::common::HyleonDecodedExceptionMessage(R"({"exception_message":""})")
-              .empty());
+  REQUIRE(::hyleon::common::HyleonDecodedExceptionMessage(R"({"exception_message":""})").empty());
 }
 
 TEST_CASE("a failed operation keeps a storage failure and names the operation",

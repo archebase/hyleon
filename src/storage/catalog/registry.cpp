@@ -1,13 +1,5 @@
 #include "hyleon/storage/catalog/registry.hpp"
 
-#include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/lance_common.hpp"
-#include "hyleon/storage/lance_metadata.hpp"
-#include "hyleon/storage/lance_storage.hpp"
-#include "hyleon/storage/sql/dataset_name.hpp"
-#include "hyleon/storage/sql/lance_metadata_store.hpp"
-#include "hyleon/storage/sql/location_relative.hpp"
-#include "hyleon/storage/storage_path.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/failure/exception_classify.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
@@ -16,6 +8,14 @@
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/metadata/metadata_write_policy.hpp"
+#include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/lance_metadata.hpp"
+#include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/storage/sql/dataset_name.hpp"
+#include "hyleon/storage/sql/lance_metadata_store.hpp"
+#include "hyleon/storage/sql/location_relative.hpp"
+#include "hyleon/storage/storage_path.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
@@ -93,8 +93,7 @@ string LanceResolveRegistryLocation(const string& catalog_location, const string
   if (::hyleon::common::UriHasScheme(catalog_location)) {
     return ::hyleon::common::JoinUrlPath(LanceNormalizeS3Scheme(catalog_location), location);
   }
-  return LanceNormalizeS3Scheme(
-      hyleon::storage::JoinStoragePath(catalog_location, location));
+  return LanceNormalizeS3Scheme(hyleon::storage::JoinStoragePath(catalog_location, location));
 }
 
 string LanceRelativizeRegistryLocation(const string& catalog_location, const string& path) {
@@ -374,8 +373,7 @@ void AdoptLanceRegistryDataset(ClientContext& context, const LanceRegistryCatalo
   if (LanceRegistryLookupTable(catalog, schema.id, name, existing)) {
     return;
   }
-  const auto path =
-      hyleon::storage::JoinStoragePath(directory, LanceDatasetDirectoryName(name));
+  const auto path = hyleon::storage::JoinStoragePath(directory, LanceDatasetDirectoryName(name));
   const auto version = AdoptLanceRegistryDatasetVersion(context, path);
   if (!version.has_value()) {
     return;
@@ -410,8 +408,7 @@ void LanceRegistryRewriteCatalogOwner(ClientContext& context, const string& loca
     return;
   }
   const auto normalized = NormalizeLanceStorageLocation(location);
-  const auto record_path =
-      hyleon::storage::JoinStoragePath(normalized, kLanceCatalogOwnerFile);
+  const auto record_path = hyleon::storage::JoinStoragePath(normalized, kLanceCatalogOwnerFile);
   LanceResolvedStorageOptions const options(context, record_path);
   LanceStorageOptionPointers pointers(options.Keys(), options.Values());
   const auto written =

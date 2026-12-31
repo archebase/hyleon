@@ -24,8 +24,12 @@
 #include "duckdb/planner/planner_extension.hpp"
 
 #include "hyleon/auth/access_control.hpp"
-#include "hyleon/sql/parser/parser_extension_plan.hpp"
+#include "hyleon/common/json/json_reader.hpp"
+#include "hyleon/common/text/string_util.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
+#include "hyleon/metadata/metadata_types.hpp"
+#include "hyleon/pgwire/catalog_display.hpp"
+#include "hyleon/sql/parser/parser_extension_plan.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/dataset/dataset_cache.hpp"
@@ -40,10 +44,6 @@
 #include "hyleon/storage/sql/dataset_name.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 #include "hyleon/storage/sql/resolver.hpp"
-#include "hyleon/common/json/json_reader.hpp"
-#include "hyleon/common/text/string_util.hpp"
-#include "hyleon/metadata/metadata_types.hpp"
-#include "hyleon/pgwire/catalog_display.hpp"
 
 #include <algorithm>
 #include <array>
@@ -283,8 +283,7 @@ string ResolveLanceMaintenanceOptionsJson(ClientContext& context,
     return bind_data.options_json;
   }
   yy::yyjson_read_err error{};
-  const auto options =
-      ::hyleon::common::JSONDocument::Parse(bind_data.options_json, 0, error);
+  const auto options = ::hyleon::common::JSONDocument::Parse(bind_data.options_json, 0, error);
   if (!options) {
     return bind_data.options_json;
   }
@@ -332,8 +331,7 @@ bool MaintenanceMemWalCompactionEnabled(const LanceMaintenanceBindData& bind_dat
     return true;
   }
   yy::yyjson_read_err error{};
-  const auto document =
-      ::hyleon::common::JSONDocument::Parse(bind_data.options_json, 0, error);
+  const auto document = ::hyleon::common::JSONDocument::Parse(bind_data.options_json, 0, error);
   if (!document) {
     return true;
   }
@@ -352,16 +350,15 @@ bool MaintenanceMemWalCompactionExhaustive(const LanceMaintenanceBindData& bind_
     return true;
   }
   yy::yyjson_read_err error{};
-  const auto document =
-      ::hyleon::common::JSONDocument::Parse(bind_data.options_json, 0, error);
+  const auto document = ::hyleon::common::JSONDocument::Parse(bind_data.options_json, 0, error);
   if (!document) {
     return true;
   }
   const std::array<const char*, 3> keys = {"max_mem_wal_generations", "max_mem_wal_rows",
                                            "max_mem_wal_bytes"};
   return std::ranges::all_of(keys, [&](const char* key) {
-    const auto limit = ::hyleon::common::TryReadJSONInt64(
-        ::hyleon::common::JSONField(document.Root(), key));
+    const auto limit =
+        ::hyleon::common::TryReadJSONInt64(::hyleon::common::JSONField(document.Root(), key));
     return !limit.has_value() || *limit <= 0;
   });
 }
@@ -467,9 +464,8 @@ unique_ptr<FunctionData> LanceMaintenanceBind(ClientContext& context, TableFunct
   string dataset_uri;
   string input_str;
   if (!all_tables) {
-    dataset_uri =
-        ResolveLanceDatasetUri(context, hyleon::extension::Argument(input, 0, "bind"),
-                               LanceMaintenanceStatementName(op));
+    dataset_uri = ResolveLanceDatasetUri(context, hyleon::extension::Argument(input, 0, "bind"),
+                                         LanceMaintenanceStatementName(op));
     input_str = hyleon::extension::ArgumentString(input, 0, "bind");
     CheckLanceTableWritable(context, input_str, LanceMaintenanceStatementName(op));
     CheckLanceDatasetPathWritable(context, dataset_uri, LanceMaintenanceStatementName(op));

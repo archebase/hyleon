@@ -8,8 +8,8 @@
 #include "duckdb/common/exception.hpp"
 #include "hyleon/media/camera_geometry.hpp"
 
-#include "hyleon/types/hyleon_types.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
+#include "hyleon/types/hyleon_types.hpp"
 using namespace ::duckdb;
 using namespace hyleon::media;
 using namespace hyleon::types;
@@ -41,8 +41,7 @@ ImageValue DepthFromDisparity(const ImageValue& disparity, double focal, double 
         millimetres = static_cast<uint16_t>(rounded);
       }
     }
-    ::hyleon::common::WriteU16At(depth.data.data(), static_cast<size_t>(index) * 2,
-                                        millimetres);
+    ::hyleon::common::WriteU16At(depth.data.data(), static_cast<size_t>(index) * 2, millimetres);
   }
   return depth;
 }

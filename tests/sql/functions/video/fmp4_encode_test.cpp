@@ -3,8 +3,8 @@
 extern "C" {
 #include <libavutil/error.h>
 }
-#include "hyleon/sql/functions/video_decode.hpp"
 #include "hyleon/media/ffmpeg_support.hpp"
+#include "hyleon/sql/functions/video_decode.hpp"
 
 #include "catch.hpp"
 
@@ -122,9 +122,8 @@ TEST_CASE("an FFmpeg allocation failure is classified as out of memory", "[fmp4_
   }
 
   SECTION("a null allocation is an out of memory failure") {
-    REQUIRE_THROWS_AS(
-        hyleon::media::AllocOrThrow(static_cast<uint8_t*>(nullptr), "an fmp4 frame"),
-        OutOfMemoryException);
+    REQUIRE_THROWS_AS(hyleon::media::AllocOrThrow(static_cast<uint8_t*>(nullptr), "an fmp4 frame"),
+                      OutOfMemoryException);
   }
 }
 
@@ -145,8 +144,7 @@ TEST_CASE("an FFmpeg callback exception stays at the C boundary", "[fmp4_encode]
   }
 
   SECTION("a callback without a result swallows the exception") {
-    REQUIRE_NOTHROW(
-        hyleon::media::GuardAvCallback([] { throw std::runtime_error("failed"); }));
+    REQUIRE_NOTHROW(hyleon::media::GuardAvCallback([] { throw std::runtime_error("failed"); }));
   }
 }
 
@@ -169,18 +167,15 @@ TEST_CASE("a codec failure keeps its own classification", "[fmp4_encode]") {
 
 TEST_CASE("an FFmpeg storage failure is classified as an I/O failure", "[fmp4_encode]") {
   SECTION("a full disk is an I/O failure") {
-    REQUIRE_THROWS_AS(hyleon::media::CheckAv(AVERROR(ENOSPC), "write a frame"),
-                      IOException);
+    REQUIRE_THROWS_AS(hyleon::media::CheckAv(AVERROR(ENOSPC), "write a frame"), IOException);
   }
 
   SECTION("an exceeded quota is an I/O failure") {
-    REQUIRE_THROWS_AS(hyleon::media::CheckAv(AVERROR(EDQUOT), "write a frame"),
-                      IOException);
+    REQUIRE_THROWS_AS(hyleon::media::CheckAv(AVERROR(EDQUOT), "write a frame"), IOException);
   }
 
   SECTION("a denied access is an I/O failure") {
-    REQUIRE_THROWS_AS(hyleon::media::CheckAv(AVERROR(EACCES), "write a frame"),
-                      IOException);
+    REQUIRE_THROWS_AS(hyleon::media::CheckAv(AVERROR(EACCES), "write a frame"), IOException);
   }
 
   SECTION("a refused operation is an I/O failure") {
