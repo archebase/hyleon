@@ -44,6 +44,8 @@ const std::vector<PgSettingMetadata>& PgSettingMetadataEntries();
 
 const PgSettingMetadata* FindPgSettingMetadata(std::string_view name);
 
+std::vector<std::string_view> SplitPgEnumValues(std::string_view text);
+
 std::string PgSettingsViewSelect();
 
 }

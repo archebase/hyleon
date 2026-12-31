@@ -331,19 +331,26 @@ fn build_no_pk_base_fts_scanner(
     build_dataset_fts_scanner(dataset, args, &text_column, code, label)
 }
 
+fn load_mem_wal_state(
+    handle: &DatasetHandle,
+    code: ErrorCode,
+    label: &'static str,
+) -> FfiResult<Option<MemWalReadSnapshot>> {
+    load_if_enabled_with_visibility(
+        handle.dataset(),
+        handle.mem_wal_visibility.clone(),
+        code,
+        label,
+    )
+}
+
 pub fn try_knn_schema(
     handle: &DatasetHandle,
     args: KnnSearchArgs<'_>,
     code: ErrorCode,
     label: &'static str,
 ) -> FfiResult<Option<SchemaHandle>> {
-    let Some(state) = load_if_enabled_with_visibility(
-        handle.dataset(),
-        handle.mem_wal_visibility.clone(),
-        code,
-        label,
-    )?
-    else {
+    let Some(state) = load_mem_wal_state(handle, code, label)? else {
         return Ok(None);
     };
     let pk_columns = primary_key_columns(handle.dataset());
@@ -368,13 +375,7 @@ pub fn try_knn_stream(
     code: ErrorCode,
     label: &'static str,
 ) -> FfiResult<Option<StreamHandle>> {
-    let Some(state) = load_if_enabled_with_visibility(
-        handle.dataset(),
-        handle.mem_wal_visibility.clone(),
-        code,
-        label,
-    )?
-    else {
+    let Some(state) = load_mem_wal_state(handle, code, label)? else {
         return Ok(None);
     };
     let pk_columns = primary_key_columns(handle.dataset());
@@ -415,13 +416,7 @@ pub fn try_explain_knn(
     code: ErrorCode,
     label: &'static str,
 ) -> FfiResult<Option<String>> {
-    let Some(state) = load_if_enabled_with_visibility(
-        handle.dataset(),
-        handle.mem_wal_visibility.clone(),
-        code,
-        label,
-    )?
-    else {
+    let Some(state) = load_mem_wal_state(handle, code, label)? else {
         return Ok(None);
     };
     let pk_columns = primary_key_columns(handle.dataset());
@@ -442,13 +437,7 @@ pub fn try_fts_schema(
     code: ErrorCode,
     label: &'static str,
 ) -> FfiResult<Option<SchemaHandle>> {
-    let Some(state) = load_if_enabled_with_visibility(
-        handle.dataset(),
-        handle.mem_wal_visibility.clone(),
-        code,
-        label,
-    )?
-    else {
+    let Some(state) = load_mem_wal_state(handle, code, label)? else {
         return Ok(None);
     };
     let pk_columns = primary_key_columns(handle.dataset());
@@ -473,13 +462,7 @@ pub fn try_fts_stream(
     code: ErrorCode,
     label: &'static str,
 ) -> FfiResult<Option<StreamHandle>> {
-    let Some(state) = load_if_enabled_with_visibility(
-        handle.dataset(),
-        handle.mem_wal_visibility.clone(),
-        code,
-        label,
-    )?
-    else {
+    let Some(state) = load_mem_wal_state(handle, code, label)? else {
         return Ok(None);
     };
     let pk_columns = primary_key_columns(handle.dataset());
@@ -513,13 +496,7 @@ pub fn try_hybrid_stream(
     code: ErrorCode,
     label: &'static str,
 ) -> FfiResult<Option<StreamHandle>> {
-    let Some(state) = load_if_enabled_with_visibility(
-        handle.dataset(),
-        handle.mem_wal_visibility.clone(),
-        code,
-        label,
-    )?
-    else {
+    let Some(state) = load_mem_wal_state(handle, code, label)? else {
         return Ok(None);
     };
     let batch = build_hybrid_batch(handle, &state, args, code, label)?;

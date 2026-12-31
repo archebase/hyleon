@@ -236,70 +236,84 @@ pub(super) fn tag_batch_txid(batch: RecordBatch, txid: &str) -> RecordBatch {
 }
 
 #[allow(clippy::too_many_lines)]
-#[no_mangle]
-pub unsafe extern "C" fn lance_mem_wal_remove_sstables(
+fn remove_mem_wal_sstables(
     path: *const c_char,
     option_keys: *const *const c_char,
     option_values: *const *const c_char,
     options_len: usize,
     session: *mut c_void,
     artifacts: *const c_char,
+    compacted: bool,
 ) -> i32 {
-    ffi_guard!({
-        let result = (|| -> FfiResult<i32> {
-            let path = unsafe { cstr_to_str(path, "path")? }.to_string();
-            let artifacts = unsafe { cstr_to_str(artifacts, "artifacts")? }.to_string();
-            let by_shard = parse_visible_sstables_by_shard(&artifacts)?;
-            if by_shard.is_empty() {
-                return Ok(0);
-            }
-            let storage_options =
-                unsafe { parse_storage_options(option_keys, option_values, options_len)? };
-            let session = unsafe { optional_session_handle(session)? };
-            let dataset = open_dataset(
-                &path,
-                storage_options,
-                session,
+    let prefix = if compacted {
+        "mem_wal remove compacted"
+    } else {
+        "mem_wal remove"
+    };
+    let result = (|| -> FfiResult<i32> {
+        let path = unsafe { cstr_to_str(path, "path")? }.to_string();
+        let artifacts = unsafe { cstr_to_str(artifacts, "artifacts")? }.to_string();
+        let by_shard = parse_visible_sstables_by_shard(&artifacts)?;
+        if by_shard.is_empty() {
+            return Ok(0);
+        }
+        let storage_options =
+            unsafe { parse_storage_options(option_keys, option_values, options_len)? };
+        let session = unsafe { optional_session_handle(session)? };
+        let dataset = open_dataset(
+            &path,
+            storage_options,
+            session,
+            ErrorCode::MemWalWriterClose,
+        )?;
+        let details = super::util::block_on_result(
+            dataset.mem_wal_index_details(),
+            ErrorCode::MemWalWriterClose,
+            &format!("{prefix}: details"),
+        )?
+        .ok_or_else(|| {
+            FfiError::new(
                 ErrorCode::MemWalWriterClose,
-            )?;
-            let details = super::util::block_on_result(
-                dataset.mem_wal_index_details(),
-                ErrorCode::MemWalWriterClose,
-                "mem_wal remove: details",
-            )?
-            .ok_or_else(|| {
-                FfiError::new(
+                format!("{prefix}: MemWAL is not enabled on this dataset"),
+            )
+        })?;
+        let store = super::util::block_on_result(
+            dataset.object_store(None),
+            ErrorCode::MemWalWriterClose,
+            &format!("{prefix}: object store"),
+        )?;
+        let location = dataset.branch_location();
+        let mut removed = 0_i32;
+        for (shard_text, remove_set) in by_shard {
+            let Ok(shard_id) = shard_text.parse::<lance_index::mem_wal::ShardId>() else {
+                continue;
+            };
+            let manifest_store = ShardManifestStore::new(
+                std::sync::Arc::clone(&store),
+                &location.path,
+                &details.dir_id,
+                shard_id,
+                2,
+            );
+            for _ in 0..3 {
+                let Some(manifest) = super::util::block_on_result(
+                    manifest_store.latest(),
                     ErrorCode::MemWalWriterClose,
-                    "mem_wal remove: MemWAL is not enabled on this dataset",
-                )
-            })?;
-            let store = super::util::block_on_result(
-                dataset.object_store(None),
-                ErrorCode::MemWalWriterClose,
-                "mem_wal remove: object store",
-            )?;
-            let location = dataset.branch_location();
-            let mut removed = 0_i32;
-            for (shard_text, remove_set) in by_shard {
-                let Ok(shard_id) = shard_text.parse::<lance_index::mem_wal::ShardId>() else {
-                    continue;
+                    &format!("{prefix}: shard manifest"),
+                )?
+                else {
+                    break;
                 };
-                let manifest_store = ShardManifestStore::new(
-                    std::sync::Arc::clone(&store),
-                    &location.path,
-                    &details.dir_id,
-                    shard_id,
-                    2,
-                );
-                for _ in 0..3 {
-                    let Some(manifest) = super::util::block_on_result(
-                        manifest_store.latest(),
-                        ErrorCode::MemWalWriterClose,
-                        "mem_wal remove: shard manifest",
-                    )?
-                    else {
-                        break;
-                    };
+                let (removed_count, next_generation) = if compacted {
+                    (
+                        manifest
+                            .sstables
+                            .iter()
+                            .filter(|sstable| remove_set.contains(&sstable.generation))
+                            .count(),
+                        None,
+                    )
+                } else {
                     let remaining: Vec<_> = manifest
                         .sstables
                         .iter()
@@ -321,159 +335,56 @@ pub unsafe extern "C" fn lance_mem_wal_remove_sstables(
                     {
                         break;
                     }
-                    let (epoch, _) = super::util::block_on_result(
-                        manifest_store.claim_epoch(manifest.shard_spec_id),
-                        ErrorCode::MemWalWriterClose,
-                        "mem_wal remove: claim epoch",
-                    )?;
-                    let new_generation = if max_remaining == 0 {
-                        1
-                    } else {
-                        max_remaining + 1
-                    };
-                    let outcome = super::util::block_on_result(
-                        manifest_store.commit_update(epoch, |current| {
-                            let sstables = current
-                                .sstables
-                                .iter()
-                                .filter(|sstable| !remove_set.contains(&sstable.generation))
-                                .cloned()
-                                .collect();
-                            lance_index::mem_wal::ShardManifest {
-                                version: current.next_version(),
-                                sstables,
-                                current_generation: new_generation,
-                                ..current.clone()
-                            }
+                    (
+                        removed_count,
+                        Some(if max_remaining == 0 {
+                            1
+                        } else {
+                            max_remaining + 1
                         }),
-                        ErrorCode::MemWalWriterClose,
-                        "mem_wal remove: commit manifest",
-                    );
-                    if outcome.is_ok() {
-                        removed = removed
-                            .saturating_add(i32::try_from(removed_count).unwrap_or(i32::MAX));
-                        break;
-                    }
-                }
-            }
-            Ok(removed)
-        })();
-        match result {
-            Ok(removed) => removed,
-            Err(err) => {
-                crate::error::set_last_error(err.code, err.message);
-                -1
-            }
-        }
-    })
-}
-
-#[allow(clippy::too_many_lines)]
-#[no_mangle]
-pub unsafe extern "C" fn lance_mem_wal_remove_compacted_sstables(
-    path: *const c_char,
-    option_keys: *const *const c_char,
-    option_values: *const *const c_char,
-    options_len: usize,
-    session: *mut c_void,
-    artifacts: *const c_char,
-) -> i32 {
-    ffi_guard!({
-        let result = (|| -> FfiResult<i32> {
-            let path = unsafe { cstr_to_str(path, "path")? }.to_string();
-            let artifacts = unsafe { cstr_to_str(artifacts, "artifacts")? }.to_string();
-            let by_shard = parse_visible_sstables_by_shard(&artifacts)?;
-            if by_shard.is_empty() {
-                return Ok(0);
-            }
-            let storage_options =
-                unsafe { parse_storage_options(option_keys, option_values, options_len)? };
-            let session = unsafe { optional_session_handle(session)? };
-            let dataset = open_dataset(
-                &path,
-                storage_options,
-                session,
-                ErrorCode::MemWalWriterClose,
-            )?;
-            let details = super::util::block_on_result(
-                dataset.mem_wal_index_details(),
-                ErrorCode::MemWalWriterClose,
-                "mem_wal remove compacted: details",
-            )?
-            .ok_or_else(|| {
-                FfiError::new(
-                    ErrorCode::MemWalWriterClose,
-                    "mem_wal remove compacted: MemWAL is not enabled on this dataset",
-                )
-            })?;
-            let store = super::util::block_on_result(
-                dataset.object_store(None),
-                ErrorCode::MemWalWriterClose,
-                "mem_wal remove compacted: object store",
-            )?;
-            let location = dataset.branch_location();
-            let mut removed = 0_i32;
-            for (shard_text, remove_set) in by_shard {
-                let Ok(shard_id) = shard_text.parse::<lance_index::mem_wal::ShardId>() else {
-                    continue;
+                    )
                 };
-                let manifest_store = ShardManifestStore::new(
-                    std::sync::Arc::clone(&store),
-                    &location.path,
-                    &details.dir_id,
-                    shard_id,
-                    2,
+                if removed_count == 0 {
+                    break;
+                }
+                let (epoch, _) = super::util::block_on_result(
+                    manifest_store.claim_epoch(manifest.shard_spec_id),
+                    ErrorCode::MemWalWriterClose,
+                    &format!("{prefix}: claim epoch"),
+                )?;
+                let outcome = super::util::block_on_result(
+                    manifest_store.commit_update(epoch, |current| {
+                        let sstables = current
+                            .sstables
+                            .iter()
+                            .filter(|sstable| !remove_set.contains(&sstable.generation))
+                            .cloned()
+                            .collect();
+                        let mut next = lance_index::mem_wal::ShardManifest {
+                            version: current.next_version(),
+                            sstables,
+                            ..current.clone()
+                        };
+                        if let Some(generation) = next_generation {
+                            next.current_generation = generation;
+                        }
+                        next
+                    }),
+                    ErrorCode::MemWalWriterClose,
+                    &format!("{prefix}: commit manifest"),
                 );
-                for _ in 0..3 {
-                    let Some(manifest) = super::util::block_on_result(
-                        manifest_store.latest(),
-                        ErrorCode::MemWalWriterClose,
-                        "mem_wal remove compacted: shard manifest",
-                    )?
-                    else {
-                        break;
-                    };
-                    let removed_count = manifest
-                        .sstables
-                        .iter()
-                        .filter(|sstable| remove_set.contains(&sstable.generation))
-                        .count();
-                    if removed_count == 0 {
-                        break;
-                    }
-                    let (epoch, _) = super::util::block_on_result(
-                        manifest_store.claim_epoch(manifest.shard_spec_id),
-                        ErrorCode::MemWalWriterClose,
-                        "mem_wal remove compacted: claim epoch",
-                    )?;
-                    let outcome = super::util::block_on_result(
-                        manifest_store.commit_update(epoch, |current| {
-                            let sstables = current
-                                .sstables
-                                .iter()
-                                .filter(|sstable| !remove_set.contains(&sstable.generation))
-                                .cloned()
-                                .collect();
-                            lance_index::mem_wal::ShardManifest {
-                                version: current.next_version(),
-                                sstables,
-                                ..current.clone()
-                            }
-                        }),
-                        ErrorCode::MemWalWriterClose,
-                        "mem_wal remove compacted: commit manifest",
-                    );
-                    if outcome.is_ok() {
-                        removed = removed
-                            .saturating_add(i32::try_from(removed_count).unwrap_or(i32::MAX));
+                if outcome.is_ok() {
+                    removed =
+                        removed.saturating_add(i32::try_from(removed_count).unwrap_or(i32::MAX));
+                    if compacted {
                         let shard_dir = shard_base_path(&location.path, &details.dir_id, &shard_id);
                         if let Ok(listed) = super::util::block_on_result(
                             store.list_with_delimiter(Some(&shard_dir)),
                             ErrorCode::MemWalWriterClose,
-                            "mem_wal remove compacted: list shard",
+                            &format!("{prefix}: list shard"),
                         ) {
-                            for prefix in listed.common_prefixes {
-                                let Some(name) = prefix.filename().map(str::to_string) else {
+                            for prefix_path in listed.common_prefixes {
+                                let Some(name) = prefix_path.filename().map(str::to_string) else {
                                     continue;
                                 };
                                 let Some((_, generation)) = name.rsplit_once("_gen_") else {
@@ -484,26 +395,70 @@ pub unsafe extern "C" fn lance_mem_wal_remove_compacted_sstables(
                                 };
                                 if remove_set.contains(&generation) {
                                     let _ = super::util::block_on_result(
-                                        store.remove_dir_all(prefix),
+                                        store.remove_dir_all(prefix_path),
                                         ErrorCode::MemWalWriterClose,
-                                        "mem_wal remove compacted: remove generation",
+                                        &format!("{prefix}: remove generation"),
                                     );
                                 }
                             }
                         }
-                        break;
                     }
+                    break;
                 }
             }
-            Ok(removed)
-        })();
-        match result {
-            Ok(removed) => removed,
-            Err(err) => {
-                crate::error::set_last_error(err.code, err.message);
-                -1
-            }
         }
+        Ok(removed)
+    })();
+    match result {
+        Ok(removed) => removed,
+        Err(err) => {
+            crate::error::set_last_error(err.code, err.message);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_mem_wal_remove_sstables(
+    path: *const c_char,
+    option_keys: *const *const c_char,
+    option_values: *const *const c_char,
+    options_len: usize,
+    session: *mut c_void,
+    artifacts: *const c_char,
+) -> i32 {
+    ffi_guard!({
+        remove_mem_wal_sstables(
+            path,
+            option_keys,
+            option_values,
+            options_len,
+            session,
+            artifacts,
+            false,
+        )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_mem_wal_remove_compacted_sstables(
+    path: *const c_char,
+    option_keys: *const *const c_char,
+    option_values: *const *const c_char,
+    options_len: usize,
+    session: *mut c_void,
+    artifacts: *const c_char,
+) -> i32 {
+    ffi_guard!({
+        remove_mem_wal_sstables(
+            path,
+            option_keys,
+            option_values,
+            options_len,
+            session,
+            artifacts,
+            true,
+        )
     })
 }
 
