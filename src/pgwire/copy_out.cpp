@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "detail/command_tag.hpp"
+#include "detail/copy_start.hpp"
 #include "detail/session_helpers.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "hyleon/common/failure/errors.hpp"
@@ -312,17 +313,9 @@ CopyOutPayloadStatus WriteCopyOutPayload(ResultStream& stream, const CopyOutRend
 }
 
 Session::CopyOutcome Session::TryStartCopyOut(std::string_view sql, MessageSink& sink) {
-  CopyRequest statement;
-  CopyError error;
-  const CopyParseOutcome outcome = ParseCopyStatement(sql, statement, error);
-  if (outcome == CopyParseOutcome::NotCopy) {
-    return CopyOutcome::NotCopy;
-  }
-  if (outcome == CopyParseOutcome::Rejected) {
-    ReportError(error.sqlstate, error.message, sink);
-    return CopyOutcome::Failed;
-  }
-  return StartCopyOut(statement, sink);
+  return ParseAndStartCopy(
+      sql, [&](const CopyError& error) { ReportError(error.sqlstate, error.message, sink); },
+      [&](const CopyRequest& statement) { return StartCopyOut(statement, sink); });
 }
 
 Session::CopyOutcome Session::StartCopyOut(const CopyRequest& parsed, MessageSink& sink) {

@@ -10,6 +10,7 @@ use lance_namespace::models::{
 };
 use lance_namespace::schema::convert_json_arrow_schema;
 use lance_namespace::LanceNamespace;
+use lance_namespace_impls::RestNamespace;
 
 use crate::error::ErrorCode;
 use crate::runtime;
@@ -173,16 +174,20 @@ fn describe_table_info_inner(
     delimiter: *const c_char,
     headers_tsv: *const c_char,
 ) -> FfiResult<(String, String)> {
-    let endpoint = unsafe { cstr_to_str(endpoint, "endpoint")? };
-    let table_id = unsafe { cstr_to_str(table_id, "table_id")? };
-    let namespace = unsafe {
-        RestNamespaceParams::from_cstr(endpoint, bearer_token, api_key, delimiter, headers_tsv)?
-    }
-    .build_namespace();
+    let (table_id, namespace) = unsafe {
+        table_namespace(
+            endpoint,
+            table_id,
+            bearer_token,
+            api_key,
+            delimiter,
+            headers_tsv,
+        )?
+    };
 
     let (location, storage_options_tsv) = runtime::block_on(async move {
         let mut req = DescribeTableRequest::new();
-        req.id = Some(vec![table_id.to_string()]);
+        req.id = Some(vec![table_id.clone()]);
         req.with_table_uri = Some(true);
         let resp = namespace.describe_table(req).await.map_err(|err| {
             FfiError::new(
@@ -205,6 +210,23 @@ fn describe_table_info_inner(
     .map_err(runtime_error)??;
 
     Ok((location, storage_options_tsv))
+}
+
+unsafe fn table_namespace(
+    endpoint: *const c_char,
+    table_id: *const c_char,
+    bearer_token: *const c_char,
+    api_key: *const c_char,
+    delimiter: *const c_char,
+    headers_tsv: *const c_char,
+) -> FfiResult<(String, RestNamespace)> {
+    let endpoint = unsafe { cstr_to_str(endpoint, "endpoint")? };
+    let table_id = unsafe { cstr_to_str(table_id, "table_id")? };
+    let namespace = unsafe {
+        RestNamespaceParams::from_cstr(endpoint, bearer_token, api_key, delimiter, headers_tsv)?
+    }
+    .build_namespace();
+    Ok((table_id.to_string(), namespace))
 }
 
 #[no_mangle]
@@ -246,16 +268,20 @@ fn create_empty_table_inner(
     delimiter: *const c_char,
     headers_tsv: *const c_char,
 ) -> FfiResult<(String, String)> {
-    let endpoint = unsafe { cstr_to_str(endpoint, "endpoint")? };
-    let table_id = unsafe { cstr_to_str(table_id, "table_id")? };
-    let namespace = unsafe {
-        RestNamespaceParams::from_cstr(endpoint, bearer_token, api_key, delimiter, headers_tsv)?
-    }
-    .build_namespace();
+    let (table_id, namespace) = unsafe {
+        table_namespace(
+            endpoint,
+            table_id,
+            bearer_token,
+            api_key,
+            delimiter,
+            headers_tsv,
+        )?
+    };
 
     let (location, storage_options_tsv) = runtime::block_on(async move {
         let mut req = DeclareTableRequest::new();
-        req.id = Some(vec![table_id.to_string()]);
+        req.id = Some(vec![table_id.clone()]);
         let resp = namespace.declare_table(req).await.map_err(|err| {
             FfiError::new(
                 ErrorCode::NamespaceCreateEmptyTable,

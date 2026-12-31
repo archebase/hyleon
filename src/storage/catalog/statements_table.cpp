@@ -52,6 +52,16 @@ using namespace ::hyleon::metadata;
 #include "statements_internal.hpp"
 
 namespace hyleon::storage {
+namespace {
+bool SkipMissingTable(DataChunk& output, bool if_exists, const string& table) {
+  if (if_exists) {
+    output.SetChildCardinality(0);
+    return true;
+  }
+  throw CatalogException::MissingEntry(CatalogType::TABLE_ENTRY, Identifier(table), string());
+}
+}
+
 unique_ptr<GlobalTableFunctionState> HyleonRegisterTableInit(ClientContext& context,
                                                              TableFunctionInitInput& input);
 
@@ -276,12 +286,9 @@ void HyleonRestoreTableFunc(ClientContext& context, TableFunctionInput& data, Da
       throw CatalogException::EntryAlreadyExists(CatalogType::TABLE_ENTRY,
                                                  Identifier(bind_data->table));
     }
-    if (bind_data->if_exists) {
-      output.SetChildCardinality(0);
+    if (SkipMissingTable(output, bind_data->if_exists, bind_data->table)) {
       return;
     }
-    throw CatalogException::MissingEntry(CatalogType::TABLE_ENTRY, Identifier(bind_data->table),
-                                         string());
   }
   RequireLanceTableOwner(context, dropped.id, catalog.name, schema.name, bind_data->table,
                          "RESTORE TABLE");
@@ -608,12 +615,9 @@ void HyleonPurgeTableFunc(ClientContext& context, TableFunctionInput& data, Data
           "purge ends, and only what a drop left behind is a purge's to delete",
           bind_data->table);
     }
-    if (bind_data->if_exists) {
-      output.SetChildCardinality(0);
+    if (SkipMissingTable(output, bind_data->if_exists, bind_data->table)) {
       return;
     }
-    throw CatalogException::MissingEntry(CatalogType::TABLE_ENTRY, Identifier(bind_data->table),
-                                         string());
   }
   RequireLanceTableOwner(context, dropped.id, registry.name, schema.name, bind_data->table,
                          "PURGE TABLE");
