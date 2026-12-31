@@ -148,6 +148,55 @@ inline void DestroyDataChunk(duckdb_data_chunk* chunk) {
   duckdb_destroy_data_chunk(chunk);
 }
 
+class PendingResult {
+public:
+  explicit PendingResult(std::shared_ptr<hyleon_handle_state> state)
+      : result_(new hyleon_result()) {
+    result_->state = std::move(state);
+  }
+  PendingResult(const PendingResult&) = delete;
+  PendingResult& operator=(const PendingResult&) = delete;
+  PendingResult(PendingResult&&) = delete;
+  PendingResult& operator=(PendingResult&&) = delete;
+  ~PendingResult() {
+    if (result_ != nullptr) {
+      duckdb_destroy_result(&result_->result);
+      delete result_;
+    }
+  }
+
+  [[nodiscard]] hyleon_result* Get() const {
+    return result_;
+  }
+  [[nodiscard]] hyleon_result* Release() {
+    hyleon_result* const result = result_;
+    result_ = nullptr;
+    return result;
+  }
+
+private:
+  hyleon_result* result_ = nullptr;
+};
+
+class QueryResultGuard {
+public:
+  QueryResultGuard() = default;
+  QueryResultGuard(const QueryResultGuard&) = delete;
+  QueryResultGuard& operator=(const QueryResultGuard&) = delete;
+  QueryResultGuard(QueryResultGuard&&) = delete;
+  QueryResultGuard& operator=(QueryResultGuard&&) = delete;
+  ~QueryResultGuard() {
+    duckdb_destroy_result(&result_);
+  }
+
+  [[nodiscard]] duckdb_result* Get() {
+    return &result_;
+  }
+
+private:
+  duckdb_result result_ = {};
+};
+
 inline int RecordBindState(hyleon_handle_state* state, duckdb_state status, const char* operation,
                            uint64_t index) {
   if (status != DuckDBError) {

@@ -238,6 +238,28 @@ void RunErrorChecks(hyleon_handle* handle) {
   error = nullptr;
 }
 
+void RunResultFailureChecks(hyleon_handle* handle) {
+  char* error = nullptr;
+  hyleon_result* result = nullptr;
+  Expect(hyleon_query_begin_setup(handle, "SELEC broken", &result, &error) == 1,
+         "query_begin_setup with broken SQL returns error");
+  Expect(result == nullptr, "a failed query_begin_setup hands back no result");
+  Expect(StartsWithOperation(error, "hyleon_query_begin_setup"),
+         "query_begin_setup error names the operation");
+  hyleon_string_free(error);
+  error = nullptr;
+  Expect(hyleon_execute_setup(handle, "SELEC broken", &error) == 1,
+         "execute_setup with broken SQL returns error");
+  Expect(StartsWithOperation(error, "hyleon_execute_setup"),
+         "execute_setup error names the operation");
+  hyleon_string_free(error);
+  error = nullptr;
+  result = nullptr;
+  Expect(hyleon_query_begin(handle, "SELEC broken", &result, nullptr) == 1,
+         "query_begin without an error slot still fails");
+  Expect(result == nullptr, "a failed query_begin without an error slot hands back no result");
+}
+
 void RunArgumentChecks(hyleon_handle* handle) {
   char* error = nullptr;
   hyleon_result* result = nullptr;
@@ -453,6 +475,16 @@ void RunChildOutlivingChecks(const std::filesystem::path& metadata_path) {
          "prepare a statement before closing its handle");
   hyleon_close(closing);
 
+  hyleon_result* late_begin = nullptr;
+  error = nullptr;
+  Expect(hyleon_query_begin(closing, "SELECT 1", &late_begin, &error) == 1,
+         "a query_begin after its handle closed is refused");
+  Expect(late_begin == nullptr, "a refused query_begin hands back no result");
+  Expect(error != nullptr && std::strstr(error, "closed") != nullptr,
+         "a late query_begin names the closed connection");
+  hyleon_string_free(error);
+  error = nullptr;
+
   struct ArrowSchema* late_schema = nullptr;
   struct ArrowArray* late_array = nullptr;
   error = nullptr;
@@ -520,6 +552,7 @@ int main() {
   RunPreparedChecks(handle, result, schema, array);
   RunInsertChecks(handle);
   RunErrorChecks(handle);
+  RunResultFailureChecks(handle);
   RunArgumentChecks(handle);
   RunKeyChecks(handle);
   const auto execute = [&](const std::string& sql, const char* what) {

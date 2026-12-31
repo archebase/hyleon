@@ -118,15 +118,13 @@ int hyleon_execute_setup(hyleon_handle* handle, const char* sql, char** err) {
           return 1;
         }
         AdminGuard const guard(*context);
-        duckdb_result result = {};
-        if (duckdb_query(handle->connection, sql, &result) == DuckDBError) {
-          const char* const text = duckdb_result_error(&result);
+        QueryResultGuard result;
+        if (duckdb_query(handle->connection, sql, result.Get()) == DuckDBError) {
+          const char* const text = duckdb_result_error(result.Get());
           RecordError(state, err,
                       ::hyleon::c_api::OperationErrorText("hyleon_execute_setup", text));
-          duckdb_destroy_result(&result);
           return 1;
         }
-        duckdb_destroy_result(&result);
         RecordSuccess(state);
         return 0;
       });
@@ -144,31 +142,26 @@ int hyleon_query_begin_setup(hyleon_handle* handle, const char* sql, hyleon_resu
           RecordError(state, err, "hyleon_query_begin_setup: handle, sql and out are required");
           return 1;
         }
-        auto* result = new hyleon_result();
-        result->state = handle->state;
+        PendingResult result(handle->state);
         std::lock_guard<std::mutex> const lock(state->mutex);
         if (state->closed.load(std::memory_order_acquire)) {
           RecordError(state, err, "hyleon_query_begin_setup: the connection is closed");
-          delete result;
           return 1;
         }
         duckdb::ClientContext* const context = ContextOf(handle);
         if (context == nullptr) {
           RecordError(state, err, "hyleon_query_begin_setup: the connection has no context");
-          delete result;
           return 1;
         }
         AdminGuard const guard(*context);
-        if (duckdb_query(handle->connection, sql, &result->result) == DuckDBError) {
-          const char* const text = duckdb_result_error(&result->result);
+        if (duckdb_query(handle->connection, sql, &result.Get()->result) == DuckDBError) {
+          const char* const text = duckdb_result_error(&result.Get()->result);
           RecordError(state, err,
                       ::hyleon::c_api::OperationErrorText("hyleon_query_begin_setup", text));
-          duckdb_destroy_result(&result->result);
-          delete result;
           return 1;
         }
         RecordSuccess(state);
-        *out = result;
+        *out = result.Release();
         return 0;
       });
 }
