@@ -3,6 +3,7 @@
 #include <utility>
 #include <vector>
 #include "../detail/metadata_duckdb_store.hpp"
+#include "../detail/read_helpers.hpp"
 #include "format.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "sql_catalog.hpp"
@@ -40,11 +41,7 @@ CatalogTree DuckdbMetadataStore::ListCatalogTrees(bool include_dropped_catalogs,
   if (tree.catalogs.empty()) {
     return tree;
   }
-  std::vector<int64_t> catalog_ids;
-  catalog_ids.reserve(tree.catalogs.size());
-  for (const auto& catalog : tree.catalogs) {
-    catalog_ids.push_back(catalog.id);
-  }
+  const std::vector<int64_t> catalog_ids = CatalogIds(tree);
   {
     DuckStatement statement(Slot(), kListLiveSchemasOfCatalogs);
     statement.BindInt64List(1, catalog_ids);

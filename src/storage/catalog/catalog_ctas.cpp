@@ -61,6 +61,7 @@
 #include "hyleon/storage/sql/session_state.hpp"
 #include "hyleon/storage/transaction/delete.hpp"
 #include "hyleon/storage/transaction/insert.hpp"
+#include "hyleon/storage/transaction/lance_sink_operator.hpp"
 #include "hyleon/storage/transaction/merge.hpp"
 #include "hyleon/storage/transaction/pending_transaction_entries.hpp"
 #include "hyleon/storage/transaction/update.hpp"
@@ -69,7 +70,6 @@
 #include "lance_catalog.hpp"
 #include "schema_entry.hpp"
 
-#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -84,34 +84,20 @@ namespace hyleon::storage {
 
 namespace {
 
-class PhysicalLanceCreateTableAs final : public PhysicalOperator {
+class PhysicalLanceCreateTableAs final : public LanceSinkOperator<PhysicalLanceCreateTableAs> {
 public:
   PhysicalLanceCreateTableAs(PhysicalPlan& physical_plan, vector<LogicalType> types_p,
                              LanceRestNamespaceConfig namespace_config, string table_name,
                              string writer_mode, string data_storage_version,
                              vector<string> column_names_p, vector<LogicalType> column_types_p,
                              idx_t estimated_cardinality)
-      : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types_p),
-                         estimated_cardinality),
+      : LanceSinkOperator(physical_plan, std::move(types_p), estimated_cardinality),
         namespace_config(std::move(namespace_config)),
         table_name(std::move(table_name)),
         writer_mode(std::move(writer_mode)),
         data_storage_version(std::move(data_storage_version)),
         column_names(std::move(column_names_p)),
         column_types(std::move(column_types_p)) {}
-
-  [[nodiscard]] bool IsSink() const override {
-    return true;
-  }
-  [[nodiscard]] bool IsSource() const override {
-    return true;
-  }
-  [[nodiscard]] bool ParallelSink() const override {
-    return false;
-  }
-  [[nodiscard]] bool SinkOrderDependent() const override {
-    return false;
-  }
 
   struct GlobalState final : public GlobalSinkState {
     LanceRestNamespaceConfig namespace_config;
@@ -179,12 +165,6 @@ public:
     return state;
   }
 
-  struct LocalState final : public LocalSinkState {};
-  unique_ptr<LocalSinkState> GetLocalSinkState(
-      [[maybe_unused]] ExecutionContext& context) const override {
-    return make_uniq<LocalState>();
-  }
-
   SinkResultType Sink(ExecutionContext& context, DataChunk& chunk,
                       OperatorSinkInput& input) const override {
     if (chunk.size() == 0) {
@@ -196,11 +176,6 @@ public:
 
     gstate.sink.Write(context.client, chunk);
     return SinkResultType::NEED_MORE_INPUT;
-  }
-
-  SinkCombineResultType Combine([[maybe_unused]] ExecutionContext& context,
-                                [[maybe_unused]] OperatorSinkCombineInput& input) const override {
-    return SinkCombineResultType::FINISHED;
   }
 
   SinkFinalizeType Finalize([[maybe_unused]] Pipeline& pipeline, [[maybe_unused]] Event& event,
@@ -218,29 +193,6 @@ public:
     }
 
     return SinkFinalizeType::READY;
-  }
-
-  class SourceState : public GlobalSourceState {
-  public:
-    bool emitted = false;
-  };
-
-  unique_ptr<GlobalSourceState> GetGlobalSourceState(
-      [[maybe_unused]] ClientContext& context) const override {
-    return make_uniq<SourceState>();
-  }
-
-  SourceResultType GetDataInternal([[maybe_unused]] ExecutionContext& context, DataChunk& chunk,
-                                   OperatorSourceInput& input) const override {
-    auto& state = input.global_state.Cast<SourceState>();
-    if (state.emitted) {
-      return SourceResultType::FINISHED;
-    }
-    state.emitted = true;
-
-    auto& gstate = sink_state->Cast<GlobalState>();
-    LanceEmitRowCount(chunk, NumericCast<int64_t>(gstate.sink.RowCount()));
-    return SourceResultType::FINISHED;
   }
 
   [[nodiscard]] string GetName() const override {

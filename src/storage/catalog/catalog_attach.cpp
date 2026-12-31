@@ -327,13 +327,16 @@ public:
     }
 
     string unresolved_error;
+    auto record_error = [&unresolved_error] {
+      const auto error = LanceConsumeLastError();
+      if (error.code != LANCE_ERROR_DATASET_NOT_FOUND && unresolved_error.empty()) {
+        unresolved_error = LanceErrorText(error);
+      }
+    };
     for (auto& table_id : candidates) {
       string schema_json;
       if (!TryDescribeTableWithSchema(table_id, target.bearer_token, target.api_key, schema_json)) {
-        const auto error = LanceConsumeLastError();
-        if (error.code != LANCE_ERROR_DATASET_NOT_FOUND && unresolved_error.empty()) {
-          unresolved_error = LanceErrorText(error);
-        }
+        record_error();
         continue;
       }
       CreateTableInfo info(schema, Identifier(entry_name));
@@ -348,10 +351,7 @@ public:
       string table_uri;
       auto dataset = LanceOpenDatasetInNamespace(context, target, table_id, table_uri);
       if (!dataset) {
-        const auto error = LanceConsumeLastError();
-        if (error.code != LANCE_ERROR_DATASET_NOT_FOUND && unresolved_error.empty()) {
-          unresolved_error = LanceErrorText(error);
-        }
+        record_error();
         continue;
       }
       CreateTableInfo info(schema, Identifier(entry_name));

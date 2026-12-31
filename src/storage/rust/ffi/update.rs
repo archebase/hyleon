@@ -174,6 +174,29 @@ struct RewriteRowsUpdateTransactionArgs {
     out_rows_updated: *mut u64,
 }
 
+fn replace_cast_column(
+    batch: &RecordBatch,
+    column: &str,
+    array: arrow_array::ArrayRef,
+    code: ErrorCode,
+) -> FfiResult<RecordBatch> {
+    let target_type = batch
+        .schema()
+        .field_with_name(column)
+        .map_err(|err| FfiError::new(code, err.to_string()))?
+        .data_type()
+        .clone();
+    let array = if array.data_type() == &target_type {
+        array
+    } else {
+        arrow::compute::cast(array.as_ref(), &target_type)
+            .map_err(|err| FfiError::new(code, err.to_string()))?
+    };
+    batch
+        .replace_column_by_name(column, array)
+        .map_err(|err| FfiError::new(code, err.to_string()))
+}
+
 fn parse_update_set_assignments(
     set_cols_slice: &[*const c_char],
     set_expr_ir_ptrs: &[*const u8],
@@ -610,21 +633,7 @@ fn mem_wal_update_transaction(
         let array = value
             .to_array_of_size(original.num_rows())
             .map_err(|err| FfiError::new(code, err.to_string()))?;
-        let target_type = original
-            .schema()
-            .field_with_name(column.as_str())
-            .map_err(|err| FfiError::new(code, err.to_string()))?
-            .data_type()
-            .clone();
-        let array = if array.data_type() == &target_type {
-            array
-        } else {
-            arrow::compute::cast(array.as_ref(), &target_type)
-                .map_err(|err| FfiError::new(code, err.to_string()))?
-        };
-        updated = updated
-            .replace_column_by_name(column.as_str(), array)
-            .map_err(|err| FfiError::new(code, err.to_string()))?;
+        updated = replace_cast_column(&updated, column, array, code)?;
     }
     for (column, expr) in &update_exprs {
         let array = expr
@@ -632,21 +641,7 @@ fn mem_wal_update_transaction(
             .map_err(|err| FfiError::new(code, err.to_string()))?
             .into_array(original.num_rows())
             .map_err(|err| FfiError::new(code, err.to_string()))?;
-        let target_type = original
-            .schema()
-            .field_with_name(column.as_str())
-            .map_err(|err| FfiError::new(code, err.to_string()))?
-            .data_type()
-            .clone();
-        let array = if array.data_type() == &target_type {
-            array
-        } else {
-            arrow::compute::cast(array.as_ref(), &target_type)
-                .map_err(|err| FfiError::new(code, err.to_string()))?
-        };
-        updated = updated
-            .replace_column_by_name(column.as_str(), array)
-            .map_err(|err| FfiError::new(code, err.to_string()))?;
+        updated = replace_cast_column(&updated, column, array, code)?;
     }
     mem_wal_dml::update_transaction(
         dataset,
