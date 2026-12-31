@@ -655,7 +655,7 @@ unique_ptr<Catalog> LanceStorageAttach(
   (void)name;
   return catalog;
 }
-}  // namespace hyleon::storage
+}
 
 namespace hyleon::extension {
 
@@ -666,7 +666,7 @@ void RegisterLanceStorage(DBConfig& config) {
   StorageExtension::Register(config, "lance", std::move(ext));
 }
 
-}  // namespace hyleon::extension
+}
 
 namespace hyleon::storage {
 

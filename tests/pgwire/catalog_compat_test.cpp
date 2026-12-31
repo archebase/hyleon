@@ -39,8 +39,6 @@ void CheckRoleAndEncodingFunctions(duckdb::Connection& connection) {
   REQUIRE((result->RowCount() == 1));
   REQUIRE((result->Collection().GetValue(0, 0).ToString() == std::string("UTF8")));
 
-  // psql 18 schema-qualifies array_length in its \l query and calls
-  // pg_partition_ancestors from its \d query.
   result = Query(connection, "SELECT pg_catalog.array_length([1, 2, 3], 1)");
   REQUIRE((result->RowCount() == 1));
   REQUIRE((result->Collection().GetValue(0, 0).ToString() == std::string("3")));
@@ -666,10 +664,6 @@ void CheckArrayTypeMapping(duckdb::Connection& connection) {
 }
 
 void CheckFormatTypeTypemodDecorations(duckdb::Connection& connection) {
-  // Only the types whose typemod has a PostgreSQL decoration print one. A
-  // packed (precision, scale) typemod is the numeric layout, so numeric[] is
-  // the only array whose modifier follows it; every other array type either
-  // has no typemod or one with a different meaning, and prints bare.
   auto result = Query(connection,
                       "SELECT pg_catalog.format_type(1007, 8) AS int4_mod, "
                       "pg_catalog.format_type(1016, 8) AS int8_mod, "

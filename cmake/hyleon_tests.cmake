@@ -194,9 +194,6 @@ function(hyleon_add_cxx_tests_target)
   hyleon_register_suite_baseline()
 endfunction()
 
-# Guards against a test source that stops registering a CTest case: the checked-in
-# baseline is the count of suites registered when the baseline was last accepted, and
-# a run that registers fewer has silently dropped coverage.
 function(hyleon_register_suite_baseline)
   get_property(suites GLOBAL PROPERTY HYLEON_CXX_TEST_SUITES)
   list(LENGTH suites registered_suites)

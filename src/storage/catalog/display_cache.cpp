@@ -42,7 +42,7 @@ std::string SerializeFragmentsJson(const std::vector<FragmentDisplay>& fragments
   return json;
 }
 
-}  // namespace hyleon::pgwire
+}
 
 namespace hyleon::storage {
 
@@ -104,4 +104,4 @@ FragmentCacheWriteResult WriteFragmentCacheWithCas(
   return result;
 }
 
-}  // namespace hyleon::storage
+}

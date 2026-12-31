@@ -83,4 +83,4 @@ CopyInfo BuildLanceCreateTableAsCopyInfo(const LanceCreateTableAsTarget& target,
 void LanceRenameTable(ClientContext& context, LanceSchemaEntry& schema_entry, AlterInfo& info);
 void CheckLanceCatalogWritable(Catalog& catalog, const string& operation);
 
-}  // namespace hyleon::storage
+}

@@ -45,4 +45,4 @@ std::optional<std::vector<FragmentDisplay>> LoadFragments(duckdb::ClientContext&
 int64_t CurrentStatisticsRowCount(::hyleon::metadata::MetadataStore& store, int64_t table_id,
                                   const std::string& dataset_version);
 
-}  // namespace hyleon::storage
+}

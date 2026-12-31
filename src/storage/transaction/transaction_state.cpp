@@ -633,4 +633,4 @@ void LanceTransactionManager::InvalidateLanceCaches(
   }
 }
 
-}  // namespace hyleon::storage
+}

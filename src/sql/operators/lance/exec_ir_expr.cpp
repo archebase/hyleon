@@ -321,4 +321,4 @@ bool TryEncodeExecExpr(const ExecIrExprScope& scope, const Expression& expr, int
   return false;
 }
 
-}  // namespace hyleon::sql
+}

@@ -102,9 +102,6 @@ function(hyleon_warning_gate_options out)
   set(options ${HYLEON_WARNING_GATE_COMMON} ${HYLEON_WARNING_GATE_SUPPRESSIONS})
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     set(gnu_warnings ${HYLEON_WARNING_GATE_GNU})
-    # GCC 12 crashes in its duplicated-condition warning pass on some DuckDB
-    # template instantiations (warn_duplicated_cond_add_or_warn). The release
-    # image still uses GCC 12; keep the gate on newer compilers only.
     if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
       list(REMOVE_ITEM gnu_warnings -Wduplicated-cond -Wduplicated-branches)
     endif()

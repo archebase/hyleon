@@ -616,4 +616,4 @@ void LanceScanGetMetrics(TableFunctionGetMetricsInput& input) {
   AddLanceScanExplainInfo(input, bind_data, global_state);
 }
 
-}  // namespace hyleon::sql
+}

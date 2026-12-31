@@ -384,4 +384,4 @@ void DropStaleVectorTypes(DataChunk& chunk) {
   }
 }
 
-}  // namespace hyleon::sql
+}

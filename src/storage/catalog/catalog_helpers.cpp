@@ -479,7 +479,7 @@ bool LanceSchemaEntry::PrepareDirectoryCreateTable(ClientContext& context,
   return true;
 }
 
-}  // namespace hyleon::storage
+}
 
 namespace hyleon::storage {
 
@@ -510,4 +510,4 @@ void InvalidateTableDefaultsAfterWrite(ClientContext& context, const Registratio
   }
   lance_schema->InvalidateTableEntryDefaults();
 }
-}  // namespace hyleon::storage
+}

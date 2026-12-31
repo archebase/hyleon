@@ -589,4 +589,4 @@ TableFunction LanceTableEntry::GetScanFunction(ClientContext& context,
   return function;
 }
 
-}  // namespace hyleon::storage
+}

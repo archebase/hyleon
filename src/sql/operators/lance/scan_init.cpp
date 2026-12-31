@@ -665,4 +665,4 @@ unique_ptr<GlobalTableFunctionState> LanceScanInitGlobal(ClientContext& context,
   return state;
 }
 
-}  // namespace hyleon::sql
+}

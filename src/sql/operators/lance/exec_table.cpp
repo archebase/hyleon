@@ -309,4 +309,4 @@ TableFunction LanceExecFunction() {
   return function;
 }
 
-}  // namespace hyleon::sql
+}

@@ -174,4 +174,4 @@ TableFunction HyleonInternalSetStatisticsRetentionTableFunction() {
       HyleonSetStatisticsRetentionFunc, HyleonSetStatisticsRetentionBind,
       HyleonCatalogStatementInit);
 }
-}  // namespace hyleon::storage
+}

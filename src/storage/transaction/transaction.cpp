@@ -717,4 +717,4 @@ LanceTransactionManager& RequireLanceManager(ClientContext& context, duckdb::Cat
   return RequireTransactionManager<LanceTransactionManager>(context, catalog, requirement);
 }
 
-}  // namespace hyleon::storage
+}

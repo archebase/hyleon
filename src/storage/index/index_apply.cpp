@@ -543,9 +543,6 @@ TableFunction LanceIndexApplyTableFunction() {
 
 namespace {
 
-// DuckDB's extension-statement binder casts the planned operator to LogicalGet. Bind the
-// fragment query into a LogicalGet over an unregistered in-out function: the function object is
-// never added to the catalog, so callers cannot discover or call it by SQL name.
 unique_ptr<LogicalOperator> LanceIndexCreatePlanBindOperator(ClientContext& context,
                                                              TableFunctionBindInput& input,
                                                              TableIndex bind_index,

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Build the hyleon-python wheel with libhyleon.so and libduckdb.so bundled.
 set -euo pipefail
 
 usage() {
@@ -78,7 +77,6 @@ if [[ ! "$platform_tag" =~ ^(manylinux_[0-9]+_[0-9]+|linux)_[a-z0-9_]+$ ]]; then
   exit 1
 fi
 
-# Build from a copy so the release version is stamped without touching the checkout.
 build_root="$(mktemp -d "${TMPDIR:-/tmp}/hyleon-python-build.XXXXXX")"
 trap 'rm -rf "$build_root"' EXIT
 cp "${repo_root}/setup.py" "${repo_root}/pyproject.toml" "${repo_root}/README.md" "$build_root/"
@@ -92,8 +90,6 @@ mkdir -p "$target_dir" "$out_dir"
 cp "$lib_path" "$target_dir/libhyleon.so"
 cp "$duckdb_path" "$target_dir/libduckdb.so"
 
-# libhyleon.so resolves libduckdb.so through RUNPATH; make it look next to itself so
-# the wheel works from site-packages regardless of the build tree.
 if command -v patchelf >/dev/null 2>&1; then
   patchelf --set-rpath '$ORIGIN' "$target_dir/libhyleon.so"
 else

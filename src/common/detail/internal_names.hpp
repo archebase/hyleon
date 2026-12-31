@@ -142,4 +142,4 @@ inline std::string QualifyHelperSql(std::string sql) {
   return result;
 }
 
-}  // namespace ::hyleon::common
+}

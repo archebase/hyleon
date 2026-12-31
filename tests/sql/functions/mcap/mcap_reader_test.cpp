@@ -737,9 +737,6 @@ TEST_CASE("a timestamp whose nanos leave the protobuf range is refused", "[mcap_
 }
 
 TEST_CASE("a timestamp whose seconds varint overflows 64 bits is refused", "[mcap_reader]") {
-  // The seconds field is a ten-byte varint whose tenth byte carries bit 1, above bit 63.
-  // Read as a 64-bit value its payload bits above bit 0 fall off, so it decoded as seconds=0
-  // instead of being refused.
   std::string stamp;
   stamp += Varint(static_cast<uint64_t>(1) << 3U);
   stamp.append(9, static_cast<char>(0x80));

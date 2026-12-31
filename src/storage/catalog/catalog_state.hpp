@@ -235,4 +235,4 @@ enum class LanceCreateTableAsOutcome : std::uint8_t { CONTINUE, ReturnEmpty };
 
 class LanceCatalog;
 
-}  // namespace hyleon::storage
+}

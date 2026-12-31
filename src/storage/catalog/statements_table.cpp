@@ -341,23 +341,38 @@ TableFunction HyleonInternalRestoreTableTableFunction() {
                        HyleonRestoreTableFunc, HyleonRestoreTableBind, HyleonRegisterTableInit);
 }
 
+struct ResolvedCatalogSchema {
+  string catalog;
+  string schema;
+};
+
+template <class BindData>
+ResolvedCatalogSchema ResolveCatalogSchema(ClientContext& context, const BindData& bind_data) {
+  ResolvedCatalogSchema names;
+  names.catalog = bind_data.catalog.empty() ? LanceDefaultCatalogName(context) : bind_data.catalog;
+  names.schema =
+      bind_data.schema.empty() ? LanceDefaultSchemaName(context, names.catalog) : bind_data.schema;
+  return names;
+}
+
+string QualifiedTableName(const ResolvedCatalogSchema& names, const string& table) {
+  return ::hyleon::common::QuoteDoubleQuoted(names.catalog) + "." +
+         ::hyleon::common::QuoteDoubleQuoted(names.schema) + "." +
+         ::hyleon::common::QuoteDoubleQuoted(table);
+}
+
 void HyleonSetTableLocationFunc(ClientContext& context, TableFunctionInput& data,
                                 DataChunk& output) {
   const auto* bind_data = BeginCatalogStatement<HyleonRegisterTableBindData>(context, data, output);
   if (bind_data == nullptr) {
     return;
   }
-  const auto catalog_name =
-      bind_data->catalog.empty() ? LanceDefaultCatalogName(context) : bind_data->catalog;
-  const auto schema_name =
-      bind_data->schema.empty() ? LanceDefaultSchemaName(context, catalog_name) : bind_data->schema;
-  const auto qname_text = ::hyleon::common::QuoteDoubleQuoted(catalog_name) + "." +
-                          ::hyleon::common::QuoteDoubleQuoted(schema_name) + "." +
-                          ::hyleon::common::QuoteDoubleQuoted(bind_data->table);
+  const auto names = ResolveCatalogSchema(context, *bind_data);
+  const auto qname_text = QualifiedTableName(names, bind_data->table);
   auto* lance_table = TryResolveLanceTableEntry(context, qname_text);
   if (lance_table != nullptr) {
     lance_table->CheckCatalogWritable("ALTER TABLE ... SET LOCATION");
-    RequireLanceTableOwner(context, lance_table->RegistryTableId(), catalog_name, schema_name,
+    RequireLanceTableOwner(context, lance_table->RegistryTableId(), names.catalog, names.schema,
                            bind_data->table, "ALTER TABLE ... SET LOCATION");
   }
   throw NotImplementedException(
@@ -665,17 +680,12 @@ void HyleonEnableMemWalFunc(ClientContext& context, TableFunctionInput& data, Da
   if (bind_data == nullptr) {
     return;
   }
-  const auto catalog_name =
-      bind_data->catalog.empty() ? LanceDefaultCatalogName(context) : bind_data->catalog;
-  const auto schema_name =
-      bind_data->schema.empty() ? LanceDefaultSchemaName(context, catalog_name) : bind_data->schema;
-  const auto qname_text = ::hyleon::common::QuoteDoubleQuoted(catalog_name) + "." +
-                          ::hyleon::common::QuoteDoubleQuoted(schema_name) + "." +
-                          ::hyleon::common::QuoteDoubleQuoted(bind_data->table);
+  const auto names = ResolveCatalogSchema(context, *bind_data);
+  const auto qname_text = QualifiedTableName(names, bind_data->table);
   auto* lance_table = TryResolveLanceTableEntry(context, qname_text);
   if (lance_table != nullptr) {
     lance_table->CheckCatalogWritable("ALTER TABLE ... ENABLE MEM_WAL");
-    RequireLanceTableOwner(context, lance_table->RegistryTableId(), catalog_name, schema_name,
+    RequireLanceTableOwner(context, lance_table->RegistryTableId(), names.catalog, names.schema,
                            bind_data->table, "ALTER TABLE ... ENABLE MEM_WAL");
   }
   LanceEnableMemWalForTable(context, bind_data->catalog, bind_data->schema, bind_data->table);
@@ -687,4 +697,4 @@ TableFunction HyleonInternalEnableMemWalTableFunction() {
                        HyleonEnableMemWalFunc, HyleonEnableMemWalBind, HyleonRegisterTableInit);
 }
 
-}  // namespace hyleon::storage
+}

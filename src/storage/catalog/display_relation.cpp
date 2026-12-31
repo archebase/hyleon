@@ -658,10 +658,10 @@ private:
   }
 };
 
-}  // namespace
+}
 
 std::shared_ptr<CatalogDisplaySource> CreateMetadataCatalogDisplaySource() {
   return std::make_shared<MetadataCatalogDisplaySource>();
 }
 
-}  // namespace hyleon::storage
+}

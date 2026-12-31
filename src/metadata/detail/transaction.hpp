@@ -78,6 +78,32 @@ void RunMetadataTransaction(Backend& backend, Body&& body) {
   }
 }
 
+template <class TryCommit, class Cleanup, class Deactivate>
+void CommitMetadataSessionTransaction(TryCommit&& try_commit, Cleanup&& cleanup,
+                                      Deactivate&& deactivate, std::string_view transaction_name) {
+  std::string failure;
+  if (!try_commit(failure)) {
+    std::forward<Deactivate>(deactivate)();
+    const ::hyleon::common::FailureReport report = cleanup();
+    const ::hyleon::common::FailureReport merged = MergeTransactionFailure(
+        ::hyleon::common::FailureReport{
+            "metadata: cannot commit the session transaction: " + failure,
+            std::string(TransactionFailureSqlstate(failure))},
+        transaction_name, report, report.sqlstate);
+    throw MetadataError(merged.message, merged.sqlstate);
+  }
+  std::forward<Deactivate>(deactivate)();
+}
+
+template <class Cleanup, class Deactivate>
+void RollbackMetadataSessionTransaction(Cleanup&& cleanup, Deactivate&& deactivate) {
+  std::forward<Deactivate>(deactivate)();
+  const ::hyleon::common::FailureReport report = cleanup();
+  if (!report.message.empty()) {
+    throw MetadataError(report.message, report.sqlstate);
+  }
+}
+
 template <class ReadById, class RenameRow, class InTransaction>
 TableUpdateResult SwapTablesShared(int64_t first_id, int64_t second_id, int64_t first_version,
                                    int64_t second_version, ReadById read_by_id,

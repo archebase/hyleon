@@ -242,7 +242,7 @@ TableFunction HyleonInternalPurgeSchemaTableFunction() {
                        HyleonPurgeSchemaFunc, HyleonPurgeSchemaBind, HyleonCatalogStatementInit);
 }
 
-}  // namespace hyleon::storage
+}
 
 namespace hyleon::storage {
 
@@ -286,4 +286,4 @@ void RemoveLanceOwnedDatasets(ClientContext& context,
   }
 }
 
-}  // namespace hyleon::storage
+}

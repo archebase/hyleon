@@ -129,4 +129,4 @@ uint64_t AIConfigResolutionCount(ClientContext& context) {
   return GetAIProviderConfigCache(context).Resolutions();
 }
 
-}  // namespace hyleon::sql
+}

@@ -235,7 +235,7 @@ bool CompactMemWalForGc(ClientContext& context, ::hyleon::metadata::MetadataStor
   }
 }
 
-}  // namespace hyleon::storage
+}
 
 namespace hyleon::storage {
 
@@ -399,4 +399,4 @@ void LanceRunTransactionGc(ClientContext& context, ::hyleon::metadata::MetadataS
     return;
   }
 }
-}  // namespace hyleon::storage
+}

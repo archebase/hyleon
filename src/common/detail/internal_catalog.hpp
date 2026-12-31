@@ -60,4 +60,4 @@ inline void RegisterHelperFunction(duckdb::DatabaseInstance& db, INFO& info,
   HelperCatalog(db).CreateFunction(transaction, info);
 }
 
-}  // namespace ::hyleon::common
+}

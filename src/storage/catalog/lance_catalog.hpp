@@ -133,4 +133,4 @@ private:
   unordered_map<string, pair<int64_t, ::hyleon::metadata::SchemaInfo>> snapshot_schemas;
 };
 
-}  // namespace hyleon::storage
+}

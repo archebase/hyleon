@@ -336,4 +336,4 @@ int64_t CurrentStatisticsRowCount(::hyleon::metadata::MetadataStore& store, int6
   return -1;
 }
 
-}  // namespace hyleon::storage
+}

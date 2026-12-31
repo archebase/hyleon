@@ -314,16 +314,12 @@ int64_t ResolveLanceMetadataCatalogId(ClientContext& context, const string& cata
 
 int64_t ResolveLanceMetadataSchemaId(ClientContext& context, const string& catalog_name,
                                      const string& schema_name) {
-  if (!MetadataStoreConfigured(context)) {
-    return 0;
-  }
-  auto& store = GetMetadataStore(context);
-  ::hyleon::metadata::CatalogInfo catalog;
-  if (!store.GetCatalog(catalog_name, catalog)) {
+  const int64_t catalog_id = ResolveLanceMetadataCatalogId(context, catalog_name);
+  if (catalog_id <= 0) {
     return 0;
   }
   ::hyleon::metadata::SchemaInfo schema;
-  if (!store.GetSchema(catalog.id, schema_name, schema)) {
+  if (!GetMetadataStore(context).GetSchema(catalog_id, schema_name, schema)) {
     return 0;
   }
   return schema.id;
@@ -331,20 +327,12 @@ int64_t ResolveLanceMetadataSchemaId(ClientContext& context, const string& catal
 
 int64_t ResolveLanceMetadataTableId(ClientContext& context, const string& catalog_name,
                                     const string& schema_name, const string& table_name) {
-  if (!MetadataStoreConfigured(context)) {
-    return 0;
-  }
-  auto& store = GetMetadataStore(context);
-  ::hyleon::metadata::CatalogInfo catalog;
-  if (!store.GetCatalog(catalog_name, catalog)) {
-    return 0;
-  }
-  ::hyleon::metadata::SchemaInfo schema;
-  if (!store.GetSchema(catalog.id, schema_name, schema)) {
+  const int64_t schema_id = ResolveLanceMetadataSchemaId(context, catalog_name, schema_name);
+  if (schema_id <= 0) {
     return 0;
   }
   ::hyleon::metadata::TableInfo table;
-  if (!store.GetTable(schema.id, table_name, table)) {
+  if (!GetMetadataStore(context).GetTable(schema_id, table_name, table)) {
     return 0;
   }
   return table.id;

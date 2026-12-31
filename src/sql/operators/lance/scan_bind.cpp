@@ -414,4 +414,4 @@ unique_ptr<FunctionData> LanceScanDeserialize(Deserializer& deserializer,
   return result;
 }
 
-}  // namespace hyleon::sql
+}

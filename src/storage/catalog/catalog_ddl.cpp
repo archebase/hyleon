@@ -429,4 +429,4 @@ void DropLanceMaterializedSchemaEntry(ClientContext& context, const std::string&
     DropMaterializedEntry(set, transaction, Identifier(schema_name), false, true, existing);
   }
 }
-}  // namespace hyleon::storage
+}

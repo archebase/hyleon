@@ -286,8 +286,6 @@ std::string ResponsesStreamResponse(const std::string& body) {
 
 namespace {
 
-// MOCK_RESULT_JSON:..MOCK_END in the request names a synthetic response body; the request
-// carries it JSON-escaped inside the SSE payload, so the mock unescapes it before streaming.
 std::string StaticResponseBody(const std::string& body) {
   constexpr const char* marker = "MOCK_RESULT_JSON:";
   const auto begin = body.find(marker);

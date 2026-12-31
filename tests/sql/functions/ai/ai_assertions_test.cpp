@@ -318,8 +318,6 @@ TEST_CASE("a batch answer index outside the inputs is reported with its own valu
           "[ai_assertions]") {
   AiSessionFixture fixture("ai_provider_negative_index");
   auto& db = fixture.Db();
-  // The mock streams back the JSON between MOCK_RESULT_JSON: and MOCK_END when the prompt
-  // names it; the request carries it JSON-escaped and the mock unescapes it.
   const std::string answer =
       R"SQL(MOCK_RESULT_JSON:{"results":[{"index":-1,"result":"alpha"},)SQL"
       R"SQL({"index":1,"result":"beta"}]}MOCK_END Evaluate the following predicate. {0})SQL";

@@ -57,4 +57,4 @@ void EncodeUpdateExprNode(const LogicalGet& scan_get, const LanceScanBindData& s
                           const LogicalOperator& expression_scope, const Expression& expr,
                           int64_t depth, string& out);
 
-}  // namespace hyleon::sql
+}
