@@ -181,7 +181,13 @@ std::optional<IntegerOperand> ReadIntegerOperand(const SqlTokens& tokens, SqlRan
   return IntegerOperand{CheckedIntegerValue(expression), DecimalScale(expression), numeric};
 }
 
-std::optional<Replacement> MatchExpressionRound(const SqlTokens& tokens, size_t begin) {
+struct RoundCall {
+  SqlRange input;
+  int precision = 0;
+  size_t end = 0;
+};
+
+std::optional<RoundCall> ParseRoundCall(const SqlTokens& tokens, size_t begin) {
   if (!tokens.Word(begin, "round") || (begin > 0 && tokens.Text(begin - 1, ".")) ||
       !tokens.Text(begin + 1, "(") || tokens.PairAt(begin + 1) == SqlTokens::kMissing) {
     return std::nullopt;
@@ -200,18 +206,25 @@ std::optional<Replacement> MatchExpressionRound(const SqlTokens& tokens, size_t 
   if (!input) {
     return std::nullopt;
   }
-  const auto divide = SingleOperator(tokens, *input, "/");
+  return RoundCall{*input, tokens.items[precision.begin].text[0] - '0', end};
+}
+
+std::optional<Replacement> MatchExpressionRound(const SqlTokens& tokens, size_t begin) {
+  const auto call = ParseRoundCall(tokens, begin);
+  if (!call) {
+    return std::nullopt;
+  }
+  const auto divide = SingleOperator(tokens, call->input, "/");
   if (!divide) {
     return std::nullopt;
   }
-  const auto left = ReadIntegerOperand(tokens, {input->begin, *divide});
-  const auto right = ReadIntegerOperand(tokens, {*divide + 1, input->end});
+  const auto left = ReadIntegerOperand(tokens, {call->input.begin, *divide});
+  const auto right = ReadIntegerOperand(tokens, {*divide + 1, call->input.end});
   if (!left || !right || !(left->numeric || right->numeric)) {
     return std::nullopt;
   }
-  return Replacement{
-      tokens.items[begin].begin, tokens.items[end].end,
-      ExactIntegerQuotient(*left, *right, tokens.items[precision.begin].text[0] - '0')};
+  return Replacement{tokens.items[begin].begin, tokens.items[call->end].end,
+                     ExactIntegerQuotient(*left, *right, call->precision)};
 }
 
 std::optional<std::string> CountDivisor(const SqlTokens& tokens, SqlRange range) {
@@ -242,51 +255,40 @@ std::optional<std::string> CountDivisor(const SqlTokens& tokens, SqlRange range)
 }
 
 std::optional<Replacement> MatchChainedRound(const SqlTokens& tokens, size_t begin) {
-  if (!tokens.Word(begin, "round") || (begin > 0 && tokens.Text(begin - 1, ".")) ||
-      !tokens.Text(begin + 1, "(") || tokens.PairAt(begin + 1) == SqlTokens::kMissing) {
+  const auto call = ParseRoundCall(tokens, begin);
+  if (!call) {
     return std::nullopt;
   }
-  const size_t end = tokens.PairAt(begin + 1);
-  const auto comma = SingleOperator(tokens, {begin + 2, end}, ",");
-  if (!comma) {
-    return std::nullopt;
-  }
-  const auto precision = Unwrap(tokens, {*comma + 1, end});
-  const auto input = BareNumericInput(tokens, {begin + 2, *comma});
-  if (!input || precision.end != precision.begin + 1 ||
-      tokens.items[precision.begin].text.size() != 1 ||
-      tokens.items[precision.begin].text[0] < '0' || tokens.items[precision.begin].text[0] > '2') {
-    return std::nullopt;
-  }
+  const SqlRange& input = call->input;
   std::vector<size_t> divisions;
-  for (size_t i = input->begin; i < input->end; i++) {
+  for (size_t i = input.begin; i < input.end; i++) {
     if (tokens.Text(i, "(") && tokens.PairAt(i) != SqlTokens::kMissing) {
       i = tokens.PairAt(i);
     } else if (tokens.Text(i, "/")) {
       divisions.push_back(i);
     }
   }
-  if (divisions.size() != 2 || !PureNumericExpression(tokens, {input->begin, divisions[0]})) {
+  if (divisions.size() != 2 || !PureNumericExpression(tokens, {input.begin, divisions[0]})) {
     return std::nullopt;
   }
   const auto divisor = ReadDecimal(tokens, {divisions[0] + 1, divisions[1]});
-  const auto count = CountDivisor(tokens, {divisions[1] + 1, input->end});
+  const auto count = CountDivisor(tokens, {divisions[1] + 1, input.end});
   if (!divisor || !count || divisor->scale != 0 || divisor->original_scale > 8 ||
       divisor->coefficient == "0" || divisor->coefficient.size() > 18) {
     return std::nullopt;
   }
   const auto maximum_count = 999999999999999999ULL / std::stoull(divisor->coefficient);
   return Replacement{
-      tokens.items[begin].begin, tokens.items[end].end,
+      tokens.items[begin].begin, tokens.items[call->end].end,
       ReplacePreservingComments(
-          tokens, {tokens.items[begin].begin, tokens.items[end].end},
-          {{input->begin, divisions[0]}, {divisions[1] + 1, input->end}},
-          BoundedChainedRound({.numerator = RangeSql(tokens, {input->begin, divisions[0]}),
+          tokens, {tokens.items[begin].begin, tokens.items[call->end].end},
+          {{input.begin, divisions[0]}, {divisions[1] + 1, input.end}},
+          BoundedChainedRound({.numerator = RangeSql(tokens, {input.begin, divisions[0]}),
                                .count = *count,
                                .divisor = divisor->sql,
                                .maximum_count = std::to_string(maximum_count),
                                .divisor_scale = divisor->original_scale,
-                               .round_scale = tokens.items[precision.begin].text[0] - '0'}))};
+                               .round_scale = call->precision}))};
 }
 
 bool QuotientExpressionStart(const SqlTokens& tokens, size_t begin) {

@@ -589,36 +589,12 @@ def nolint_directives_in(line: str):
         yield match.group(0), nolint_name_list(rest), nolint_has_tail(rest)
 
 
-def glob_matches(name: str, pattern: str) -> bool:
-    parts: list[str] = []
-    for character in pattern:
-        if character == "*":
-            parts.append(".*")
-        elif character == "?":
-            parts.append(".")
-        else:
-            parts.append(re.escape(character))
-    return re.fullmatch("".join(parts), name) is not None
-
-
-def enabled(name: str, patterns: list[str]) -> bool:
-    state = False
-    for pattern in patterns:
-        if pattern.startswith("-"):
-            candidate, value = pattern[1:], False
-        else:
-            candidate, value = pattern, True
-        if glob_matches(name, candidate):
-            state = value
-    return state
-
-
 def name_problem(name: str, patterns: list[str]) -> str | None:
     if not name:
         return "has an empty check name"
     if not NOLINT_LITERAL_NAME.fullmatch(name):
         return f"names `{name}` as a pattern instead of a literal check"
-    if not enabled(name, patterns):
+    if not clang_tidy_config.enabled(name, patterns):
         return f"names `{name}`, which no `{clang_tidy_config.CLANG_TIDY_NAME}` pattern enables"
     return None
 

@@ -49,6 +49,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/pgwire/security_observability.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
@@ -68,24 +69,6 @@ using ::hyleon::metadata::MetadataStore;
 using ::hyleon::metadata::RoleInfo;
 using ::hyleon::metadata::SchemaInfo;
 using ::hyleon::metadata::TableInfo;
-
-std::string LowerAscii(std::string_view text) {
-  std::string result;
-  result.reserve(text.size());
-  for (const char character : text) {
-    result.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(character))));
-  }
-  return result;
-}
-
-std::string UpperAscii(std::string_view text) {
-  std::string result;
-  result.reserve(text.size());
-  for (const char character : text) {
-    result.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(character))));
-  }
-  return result;
-}
 
 bool StartsWith(const std::string& text, std::string_view prefix) {
   return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
@@ -190,9 +173,9 @@ bool EffectiveRolesContain(const std::vector<int64_t>& roles, int64_t role_id) {
 bool CheckExplicitPrivilege(MetadataStore& store, const std::vector<int64_t>& effective_roles,
                             std::string_view object_type, int64_t object_id,
                             std::string_view privilege) {
-  const std::string wanted = UpperAscii(privilege);
+  const std::string wanted = ::hyleon::common::UnfoldAscii(privilege);
   return std::ranges::any_of(store.ListPrivileges(object_type, object_id), [&](const auto& entry) {
-    return UpperAscii(entry.privilege) == wanted &&
+    return ::hyleon::common::UnfoldAscii(entry.privilege) == wanted &&
            EffectiveRolesContain(effective_roles, entry.role_id);
   });
 }
@@ -343,50 +326,49 @@ void RequireRuntimeTableSchemaUsage(ClientContext& context, MetadataStore& store
   }
 }
 
-void RequirePrivilege(ClientContext& context, std::string_view object_type, int64_t object_id,
-                      std::string_view privilege, std::string_view action) {
+std::optional<RoleInfo> AuthorizeObjectAccess(ClientContext& context, std::string_view object_type,
+                                              int64_t object_id, std::string_view action) {
   ValidateObjectType(object_type);
   if (IsInternalSession(context)) {
-    return;
+    return std::nullopt;
   }
   auto& store = RequireMetadataStore(context);
-  const auto role = RequireSessionRole(context, store, action);
+  RoleInfo role = RequireSessionRole(context, store, action);
   if (role.superuser) {
-    return;
+    return std::nullopt;
   }
   if (object_type == "table") {
     RequireRuntimeTableSchemaUsage(context, store, object_id, action);
   }
   if (IsObjectOwner(store, role.id, object_type, object_id)) {
+    return std::nullopt;
+  }
+  return role;
+}
+
+void RequirePrivilege(ClientContext& context, std::string_view object_type, int64_t object_id,
+                      std::string_view privilege, std::string_view action) {
+  const auto role = AuthorizeObjectAccess(context, object_type, object_id, action);
+  if (!role) {
     return;
   }
-  if (RoleHasPrivilege(store, role.id, object_type, object_id, privilege)) {
+  auto& store = RequireMetadataStore(context);
+  if (RoleHasPrivilege(store, role->id, object_type, object_id, privilege)) {
     return;
   }
-  const std::string privilege_text = UpperAscii(privilege);
-  ThrowDenied(context, role.name, object_type, object_id, privilege_text,
+  const std::string privilege_text = ::hyleon::common::UnfoldAscii(privilege);
+  ThrowDenied(context, role->name, object_type, object_id, privilege_text,
               std::string(action) + " requires " + privilege_text + " privilege on " +
                   std::string(object_type) + " " + std::to_string(object_id));
 }
 
 void RequireObjectOwner(ClientContext& context, std::string_view object_type, int64_t object_id,
                         std::string_view action) {
-  ValidateObjectType(object_type);
-  if (IsInternalSession(context)) {
+  const auto role = AuthorizeObjectAccess(context, object_type, object_id, action);
+  if (!role) {
     return;
   }
-  auto& store = RequireMetadataStore(context);
-  const auto role = RequireSessionRole(context, store, action);
-  if (role.superuser) {
-    return;
-  }
-  if (object_type == "table") {
-    RequireRuntimeTableSchemaUsage(context, store, object_id, action);
-  }
-  if (IsObjectOwner(store, role.id, object_type, object_id)) {
-    return;
-  }
-  ThrowDenied(context, role.name, object_type, object_id, "OWNER",
+  ThrowDenied(context, role->name, object_type, object_id, "OWNER",
               std::string(action) + " requires ownership of " + std::string(object_type) + " " +
                   std::to_string(object_id));
 }
@@ -405,7 +387,7 @@ bool IsTransactionEndText(std::string_view text) {
   while (end < text.size() && std::isalpha(static_cast<unsigned char>(text[end])) != 0) {
     end++;
   }
-  const auto word = LowerAscii(text.substr(0, end));
+  const auto word = ::hyleon::common::FoldAscii(text.substr(0, end));
   if (word != "commit" && word != "end" && word != "rollback" && word != "abort") {
     return false;
   }
@@ -416,7 +398,7 @@ bool IsTransactionEndText(std::string_view text) {
   if (end == text.size()) {
     return true;
   }
-  auto rest = LowerAscii(text.substr(end));
+  auto rest = ::hyleon::common::FoldAscii(text.substr(end));
   while (!rest.empty() &&
          (std::isspace(static_cast<unsigned char>(rest.back())) != 0 || rest.back() == ';')) {
     rest.pop_back();

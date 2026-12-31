@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cmath>
@@ -18,6 +17,7 @@
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/bool_text.hpp"
+#include "hyleon/common/text/whitespace.hpp"
 #include "hyleon/pgwire/pg_settings_catalog.hpp"
 
 using namespace ::hyleon::common;
@@ -100,27 +100,6 @@ std::vector<SettingDefinition> BuildSettingDefinitions() {
   return definitions;
 }
 
-std::string_view TrimSpace(std::string_view text) {
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\n' ||
-                           text.front() == '\r')) {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\n' ||
-                           text.back() == '\r')) {
-    text.remove_suffix(1);
-  }
-  return text;
-}
-
-std::string AsLower(std::string_view text) {
-  std::string result;
-  result.reserve(text.size());
-  for (const char c : text) {
-    result.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return result;
-}
-
 bool ParseInt64(std::string_view text, int64_t& value) {
   text = TrimSpace(text);
   if (text.empty()) {
@@ -166,38 +145,6 @@ std::string FormatDouble(double value) {
   return {buffer.data(), static_cast<size_t>(written)};
 }
 
-std::vector<std::string_view> SplitEnumValues(std::string_view text) {
-  std::vector<std::string_view> values;
-  if (text.size() < 2 || text.front() != '{' || text.back() != '}') {
-    return values;
-  }
-  size_t position = 1;
-  while (position + 1 < text.size()) {
-    if (text[position] == ',') {
-      position++;
-      continue;
-    }
-    if (text[position] == '"') {
-      position++;
-      const size_t start = position;
-      while (position < text.size() && text[position] != '"') {
-        position++;
-      }
-      values.push_back(text.substr(start, position - start));
-      if (position < text.size()) {
-        position++;
-      }
-      continue;
-    }
-    const size_t start = position;
-    while (position < text.size() && text[position] != ',' && text[position] != '}') {
-      position++;
-    }
-    values.push_back(text.substr(start, position - start));
-  }
-  return values;
-}
-
 struct NumberWithSuffix {
   double number = 0;
   std::string suffix;
@@ -239,7 +186,7 @@ int64_t BaseBytesPerUnit(std::string_view unit) {
 }
 
 int64_t SuffixBytes(std::string_view suffix) {
-  const std::string lower = AsLower(suffix);
+  const std::string lower = FoldAscii(suffix);
   if (lower == "b" || lower == "bytes") {
     return 1;
   }
@@ -275,7 +222,7 @@ int64_t BaseMicrosecondsPerUnit(std::string_view unit) {
 }
 
 int64_t SuffixMicroseconds(std::string_view suffix) {
-  const std::string lower = AsLower(suffix);
+  const std::string lower = FoldAscii(suffix);
   if (lower == "us") {
     return 1;
   }
@@ -441,7 +388,7 @@ bool ParseRealSetting(const SettingDefinition& definition, std::string_view raw,
 bool ParseEnumSetting(const SettingDefinition& definition, std::string_view raw,
                       std::string& base_value, std::string& error) {
   const std::string_view candidate = TrimSpace(raw);
-  for (const std::string_view value : SplitEnumValues(definition.enum_values)) {
+  for (const std::string_view value : SplitPgEnumValues(definition.enum_values)) {
     if (EqualFold(candidate, value)) {
       base_value = std::string(value);
       return true;

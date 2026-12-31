@@ -34,11 +34,11 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/operator/logical_update_extensions.hpp"
 #include "duckdb/planner/operator/logical_vacuum.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 
-#include <cctype>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -88,15 +88,16 @@ std::optional<int64_t> ResolveHyleonTableId(MetadataStore& store, const TableCat
 }
 
 bool IsNonHyleonInternalTable(const TableCatalogEntry& entry) {
-  const std::string catalog = LowerAscii(entry.catalog.GetName().GetIdentifierName());
-  const std::string schema = LowerAscii(entry.schema.name.GetIdentifierName());
+  const std::string catalog =
+      ::hyleon::common::FoldAscii(entry.catalog.GetName().GetIdentifierName());
+  const std::string schema = ::hyleon::common::FoldAscii(entry.schema.name.GetIdentifierName());
   return entry.temporary || catalog == "temp" || catalog == "system" || catalog == "pg_catalog" ||
          catalog == "information_schema" || schema == "pg_catalog" ||
          schema == "information_schema";
 }
 
 bool IsSensitiveSetting(std::string_view raw_name) {
-  const std::string name = LowerAscii(raw_name);
+  const std::string name = ::hyleon::common::FoldAscii(raw_name);
   if (StartsWith(name, "hyleon_")) {
     return true;
   }
@@ -258,7 +259,7 @@ void RequireStatePrivilege(AuthorizationState& state, std::string_view object_ty
                              privilege)) {
     return;
   }
-  const std::string privilege_text = UpperAscii(privilege);
+  const std::string privilege_text = ::hyleon::common::UnfoldAscii(privilege);
   ThrowStateDenied(state, object_type, object_id, privilege_text,
                    action + " requires " + privilege_text + " privilege on " +
                        std::string(object_type) + " " + std::to_string(object_id));
@@ -272,7 +273,7 @@ void RequireTargetPrivilege(AuthorizationState& state, const TableCatalogEntry& 
     return;
   }
   if (!IsNonHyleonInternalTable(entry)) {
-    ThrowStateDenied(state, "table", 0, UpperAscii(privilege),
+    ThrowStateDenied(state, "table", 0, ::hyleon::common::UnfoldAscii(privilege),
                      action + " is refused for table \"" + TableDisplayName(entry) +
                          "\" because it is not a registered Hyleon table");
   }
@@ -312,7 +313,7 @@ void AuthorizeLogicalGet(AuthorizationState& state, const duckdb::LogicalGet& ge
   }
 
   const std::string raw_name = get.function.GetName().GetIdentifierName();
-  const std::string name = LowerAscii(raw_name);
+  const std::string name = ::hyleon::common::FoldAscii(raw_name);
   if (StartsWith(name, "__hyleon_")) {
     if (IsSuperuserOnlyInternalFunction(name) || !IsAllowedInternalFunction(name)) {
       ThrowStateDenied(state, "operation", 0, "SUPERUSER",

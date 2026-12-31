@@ -109,18 +109,9 @@ class Connection:
 
     def sql(self, sql, params=None):
         """Run one statement and return its result as a pyarrow.Table."""
-        self._require_open()
-        if not isinstance(sql, str) or not sql.strip():
-            raise InvalidInputException("sql must be a non-empty string")
-        values = validate_params(params)
+        values = self._prepare_call(sql, params)
         try:
             if values:
-                expected = placeholder_count(sql)
-                if expected != len(values):
-                    raise InvalidInputException(
-                        f"the statement has {expected} positional placeholder(s) but {len(values)} "
-                        "parameter(s) were given"
-                    )
                 return self._native.execute_prepared(sql, values)
             return self._native.query(sql)
         except _native._QueryFailed as failure:
@@ -132,24 +123,29 @@ class Connection:
         This is the low-memory path: one native batch is imported per iteration.
         Use sql() when the full result fits in memory.
         """
-        self._require_open()
-        if not isinstance(sql, str) or not sql.strip():
-            raise InvalidInputException("sql must be a non-empty string")
-        values = validate_params(params)
+        values = self._prepare_call(sql, params)
         try:
             if values:
-                expected = placeholder_count(sql)
-                if expected != len(values):
-                    raise InvalidInputException(
-                        f"the statement has {expected} positional placeholder(s) but {len(values)} "
-                        "parameter(s) were given"
-                    )
                 cursor = self._native.stream_prepared(sql, values)
             else:
                 cursor = self._native.stream(sql)
         except _native._QueryFailed as failure:
             raise error_from_message(failure.message, failure.sql)
         return ArrowBatchReader(cursor)
+
+    def _prepare_call(self, sql, params):
+        self._require_open()
+        if not isinstance(sql, str) or not sql.strip():
+            raise InvalidInputException("sql must be a non-empty string")
+        values = validate_params(params)
+        if values:
+            expected = placeholder_count(sql)
+            if expected != len(values):
+                raise InvalidInputException(
+                    f"the statement has {expected} positional placeholder(s) but {len(values)} "
+                    "parameter(s) were given"
+                )
+        return values
 
     def fetch_numpy(self, sql, params=None):
         """Run one query and return its columns as numpy arrays.

@@ -182,43 +182,13 @@ class NativeLibrary:
         return self._read_result(self._begin(sql))
 
     def execute_prepared(self, sql, params):
-        if "hyleon_prepare" not in self._functions:
-            raise NativeLibraryError(
-                f"{self.path} does not export the prepared-statement ABI (hyleon_prepare); "
-                "this libhyleon build cannot bind parameters. Rebuild libhyleon.so "
-                "from the hyleon/hyleon.h that declares the hyleon_bind_* functions."
-            )
-        statement = VOID_P()
-        error = CHAR_P()
-        if (
-            self._functions["hyleon_prepare"](
-                self._handle, sql.encode("utf-8"), ctypes.byref(statement), ctypes.byref(error)
-            )
-            != 0
-        ):
-            raise _QueryFailed(_take_error(self._functions, error), sql)
+        statement, result = self._execute_prepared_statement(sql, params)
         try:
-            self._bind(statement, params)
-            result = VOID_P()
-            error = CHAR_P()
-            if (
-                self._functions["hyleon_execute_prepared"](
-                    statement, ctypes.byref(result), ctypes.byref(error)
-                )
-                != 0
-            ):
-                raise _QueryFailed(_take_error(self._functions, error), sql)
             return self._read_result(result)
         finally:
             self._functions["hyleon_prepared_destroy"](statement)
 
-    def stream(self, sql):
-        return _ResultCursor(self._functions, self._begin(sql))
-
-    def query_setup(self, sql):
-        return self._read_result(self._begin_setup(sql))
-
-    def stream_prepared(self, sql, params):
+    def _execute_prepared_statement(self, sql, params):
         if "hyleon_prepare" not in self._functions:
             raise NativeLibraryError(
                 f"{self.path} does not export the prepared-statement ABI (hyleon_prepare); "
@@ -248,25 +218,29 @@ class NativeLibrary:
         except BaseException:
             self._functions["hyleon_prepared_destroy"](statement)
             raise
+        return statement, result
+
+    def stream(self, sql):
+        return _ResultCursor(self._functions, self._begin(sql))
+
+    def query_setup(self, sql):
+        return self._read_result(self._begin_setup(sql))
+
+    def stream_prepared(self, sql, params):
+        statement, result = self._execute_prepared_statement(sql, params)
         return _ResultCursor(self._functions, result, statement)
 
     def _begin(self, sql):
-        result = VOID_P()
-        error = CHAR_P()
-        if (
-            self._functions["hyleon_query_begin"](
-                self._handle, sql.encode("utf-8"), ctypes.byref(result), ctypes.byref(error)
-            )
-            != 0
-        ):
-            raise _QueryFailed(_take_error(self._functions, error), sql)
-        return result
+        return self._begin_with("hyleon_query_begin", sql)
 
     def _begin_setup(self, sql):
+        return self._begin_with("hyleon_query_begin_setup", sql)
+
+    def _begin_with(self, function_name, sql):
         result = VOID_P()
         error = CHAR_P()
         if (
-            self._functions["hyleon_query_begin_setup"](
+            self._functions[function_name](
                 self._handle, sql.encode("utf-8"), ctypes.byref(result), ctypes.byref(error)
             )
             != 0

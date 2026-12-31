@@ -10,8 +10,6 @@
 
 namespace hyleon::auth {
 
-std::string LowerAscii(std::string_view text);
-std::string UpperAscii(std::string_view text);
 bool StartsWith(const std::string& text, std::string_view prefix);
 bool EndsWith(const std::string& text, std::string_view suffix);
 duckdb::PermissionException Denied(const std::string& message);

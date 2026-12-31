@@ -6,13 +6,13 @@
 #include "pgwire/detail/catalog_internal.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <duckdb/common/constants.hpp>
 #include <duckdb/common/enums/statement_type.hpp>
 #include <duckdb/common/helper.hpp>
 #include <duckdb/common/types.hpp>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -37,6 +37,7 @@
 
 using namespace ::hyleon::common;
 #include "../detail/catalog_compat_internal.hpp"
+#include "../detail/pg_catalog_oids.hpp"
 
 namespace hyleon::pgwire {
 
@@ -282,18 +283,10 @@ std::string PgFormatTypeModifierCases() {
         add(array_oid, "'(' || CAST(typemod AS VARCHAR) || ')'");
         break;
       case duckdb::LogicalTypeId::DECIMAL:
-        // A decimal's typemod packs precision in the high 16 bits and scale in the
-        // low 16 bits, the layout PostgreSQL's numeric(typemod) uses. Both the
-        // numeric OID and its numeric[] array OID carry that same packed field;
-        // every other array type has either no typemod or one with a different
-        // meaning (interval), and a scalar type without a packed field carries no
-        // modifier at all.
         add(oid, "concat('(', ((typemod - 4) >> 16), ',', ((typemod - 4) & 65535), ')')");
         add(array_oid, "concat('(', ((typemod - 4) >> 16), ',', ((typemod - 4) & 65535), ')')");
         break;
       default:
-        // No typemod: every scalar OID not named above, and its array OID, keeps
-        // the bare name and the '[]' suffix.
         break;
     }
   }
@@ -508,18 +501,6 @@ std::string InformationSchemaColumnsSelect() {
 }
 
 duckdb::ScalarFunction RegclassScalarFunction() {
-  static constexpr std::array<std::pair<std::string_view, uint32_t>, 29> kCatalogOids = {{
-      {"pg_am", 2601},          {"pg_attrdef", 2604},    {"pg_attribute", 1249},
-      {"pg_cast", 2605},        {"pg_class", 1259},      {"pg_collation", 3456},
-      {"pg_constraint", 2606},  {"pg_database", 1262},   {"pg_depend", 2608},
-      {"pg_description", 2609}, {"pg_enum", 3501},       {"pg_extension", 3079},
-      {"pg_index", 2610},       {"pg_inherits", 2611},   {"pg_namespace", 2615},
-      {"pg_opclass", 2616},     {"pg_operator", 2617},   {"pg_policy", 3256},
-      {"pg_proc", 1255},        {"pg_rewrite", 2618},    {"pg_roles", 12000},
-      {"pg_sequence", 2224},    {"pg_settings", 12104},  {"pg_statistic_ext", 3381},
-      {"pg_tables", 12033},     {"pg_tablespace", 1213}, {"pg_trigger", 2620},
-      {"pg_type", 1247},        {"pg_views", 12028},
-  }};
   return duckdb::ScalarFunction(
       duckdb::Identifier("__hyleon_regclass"), {duckdb::LogicalType::VARCHAR},
       duckdb::LogicalType::BIGINT,
@@ -552,14 +533,8 @@ duckdb::ScalarFunction RegclassScalarFunction() {
           if (normalized.starts_with(kPrefix)) {
             normalized.erase(0, kPrefix.size());
           }
-          uint32_t oid = 0;
-          for (const auto& [name, catalog_oid] : kCatalogOids) {
-            if (name == normalized) {
-              oid = catalog_oid;
-              break;
-            }
-          }
-          result.SetValue(row, oid == 0 ? duckdb::Value() : duckdb::Value::BIGINT(oid));
+          const std::optional<uint32_t> oid = PgCatalogOid(normalized);
+          result.SetValue(row, oid ? duckdb::Value::BIGINT(*oid) : duckdb::Value());
         }
       });
 }

@@ -1,12 +1,14 @@
 #include "hyleon/pgwire/pg_settings_catalog.hpp"
 
 #include <array>
-#include <cctype>
 #include <cstddef>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+#include "hyleon/common/text/ascii_case.hpp"
+#include "hyleon/common/text/whitespace.hpp"
 
 namespace hyleon::pgwire {
 
@@ -385,25 +387,6 @@ xmloption|enum|user|content||||{content,document}|Sets whether XML data in impli
 zero_damaged_pages|bool|superuser|off|||||Continues processing past damaged page headers.|Detection of a damaged page header normally causes PostgreSQL to report an error, aborting the current transaction. Setting zero_damaged_pages to true causes the system to instead report a warning, zero out the damaged page, and continue processing. This behavior will destroy data, namely all the rows on the damaged page.|Developer Options|true
 )HYLEON_SETTINGS";
 
-std::string LowerAscii(std::string_view text) {
-  std::string lower;
-  lower.reserve(text.size());
-  for (const char c : text) {
-    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return lower;
-}
-
-std::string_view Trim(std::string_view text) {
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r')) {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r')) {
-    text.remove_suffix(1);
-  }
-  return text;
-}
-
 PgSettingType ParseType(std::string_view text) {
   if (text == "bool") {
     return PgSettingType::Bool;
@@ -451,7 +434,7 @@ std::vector<PgSettingMetadata> ParseEntries() {
         line_end == std::string_view::npos ? remaining : remaining.substr(0, line_end);
     remaining =
         line_end == std::string_view::npos ? std::string_view() : remaining.substr(line_end + 1);
-    if (Trim(line).empty()) {
+    if (::hyleon::common::TrimSpace(line).empty()) {
       continue;
     }
     std::array<std::string_view, 12> fields;
@@ -497,7 +480,7 @@ const std::unordered_map<std::string, size_t>& EntryIndex() {
     const auto& entries = Entries();
     result.reserve(entries.size());
     for (size_t position = 0; position < entries.size(); position++) {
-      result.emplace(LowerAscii(entries[position].name), position);
+      result.emplace(::hyleon::common::FoldAscii(entries[position].name), position);
     }
     return result;
   }();
@@ -516,40 +499,8 @@ std::string SqlLiteral(std::string_view text) {
   return result;
 }
 
-std::vector<std::string_view> SplitEnumValues(std::string_view text) {
-  std::vector<std::string_view> values;
-  if (text.size() < 2 || text.front() != '{' || text.back() != '}') {
-    return values;
-  }
-  size_t position = 1;
-  while (position + 1 < text.size()) {
-    if (text[position] == ',') {
-      position++;
-      continue;
-    }
-    if (text[position] == '"') {
-      position++;
-      const size_t start = position;
-      while (position < text.size() && text[position] != '"') {
-        position++;
-      }
-      values.push_back(text.substr(start, position - start));
-      if (position < text.size()) {
-        position++;
-      }
-      continue;
-    }
-    const size_t start = position;
-    while (position < text.size() && text[position] != ',' && text[position] != '}') {
-      position++;
-    }
-    values.push_back(text.substr(start, position - start));
-  }
-  return values;
-}
-
 std::string SqlEnumValues(std::string_view text) {
-  const std::vector<std::string_view> values = SplitEnumValues(text);
+  const std::vector<std::string_view> values = SplitPgEnumValues(text);
   if (values.empty()) {
     return "NULL::VARCHAR[]";
   }
@@ -602,12 +553,44 @@ std::string_view ContextName(PgSettingContext context) {
 
 }
 
+std::vector<std::string_view> SplitPgEnumValues(std::string_view text) {
+  std::vector<std::string_view> values;
+  if (text.size() < 2 || text.front() != '{' || text.back() != '}') {
+    return values;
+  }
+  size_t position = 1;
+  while (position + 1 < text.size()) {
+    if (text[position] == ',') {
+      position++;
+      continue;
+    }
+    if (text[position] == '"') {
+      position++;
+      const size_t start = position;
+      while (position < text.size() && text[position] != '"') {
+        position++;
+      }
+      values.push_back(text.substr(start, position - start));
+      if (position < text.size()) {
+        position++;
+      }
+      continue;
+    }
+    const size_t start = position;
+    while (position < text.size() && text[position] != ',' && text[position] != '}') {
+      position++;
+    }
+    values.push_back(text.substr(start, position - start));
+  }
+  return values;
+}
+
 const std::vector<PgSettingMetadata>& PgSettingMetadataEntries() {
   return Entries();
 }
 
 const PgSettingMetadata* FindPgSettingMetadata(std::string_view name) {
-  const auto found = EntryIndex().find(LowerAscii(name));
+  const auto found = EntryIndex().find(::hyleon::common::FoldAscii(name));
   if (found == EntryIndex().end()) {
     return nullptr;
   }

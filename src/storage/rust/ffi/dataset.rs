@@ -105,12 +105,13 @@ pub unsafe extern "C" fn lance_open_dataset_with_storage_options_and_session(
     })
 }
 
-fn open_dataset_with_storage_options_inner(
+fn open_dataset_with_storage_options_version(
     path: *const c_char,
     option_keys: *const *const c_char,
     option_values: *const *const c_char,
     options_len: usize,
     session: *mut c_void,
+    version: Option<u64>,
 ) -> FfiResult<DatasetHandle> {
     let path_str = unsafe { cstr_to_str(path, "path")? };
     let session = unsafe { optional_session_handle(session)? };
@@ -124,9 +125,26 @@ fn open_dataset_with_storage_options_inner(
         storage_options,
         session,
         ErrorCode::DatasetOpen,
-        None,
+        version,
     )?;
     Ok(DatasetHandle::new(dataset).with_mem_wal_visibility(internal.visibility))
+}
+
+fn open_dataset_with_storage_options_inner(
+    path: *const c_char,
+    option_keys: *const *const c_char,
+    option_values: *const *const c_char,
+    options_len: usize,
+    session: *mut c_void,
+) -> FfiResult<DatasetHandle> {
+    open_dataset_with_storage_options_version(
+        path,
+        option_keys,
+        option_values,
+        options_len,
+        session,
+        None,
+    )
 }
 
 #[no_mangle]
@@ -158,20 +176,15 @@ fn open_dataset_at_version_with_storage_options_inner(
     options_len: usize,
     session: *mut c_void,
 ) -> FfiResult<DatasetHandle> {
-    let path_str = unsafe { cstr_to_str(path, "path")? };
-    let session = unsafe { optional_session_handle(session)? };
-    let storage_options =
-        unsafe { parse_storage_options(option_keys, option_values, options_len)? };
-    let internal = dataset_internal_options(&storage_options)?;
     let override_version = if version == 0 { None } else { Some(version) };
-    let dataset = open_dataset_arc(
-        path_str,
-        storage_options,
+    open_dataset_with_storage_options_version(
+        path,
+        option_keys,
+        option_values,
+        options_len,
         session,
-        ErrorCode::DatasetOpen,
         override_version,
-    )?;
-    Ok(DatasetHandle::new(dataset).with_mem_wal_visibility(internal.visibility))
+    )
 }
 
 fn invalidate_read_cache_inner(path: *const c_char) -> FfiResult<()> {

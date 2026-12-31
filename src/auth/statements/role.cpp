@@ -1,6 +1,5 @@
 #include "hyleon/auth/role_statements.hpp"
 
-#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -19,6 +18,7 @@
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "hyleon/auth/access_control.hpp"
+#include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
@@ -88,17 +88,8 @@ std::vector<std::string> SplitPrivileges(const std::string& text) {
   return privileges;
 }
 
-std::string UpperAsciiText(std::string_view text) {
-  std::string result;
-  result.reserve(text.size());
-  for (const char character : text) {
-    result.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(character))));
-  }
-  return result;
-}
-
 std::string ResolveRoleSpec(ClientContext& context, std::string_view requested) {
-  const auto upper = UpperAsciiText(requested);
+  const auto upper = ::hyleon::common::UnfoldAscii(requested);
   if (upper == "CURRENT_USER" || upper == "SESSION_USER") {
     const auto* identity = ::hyleon::pgwire::FindSessionIdentity(context);
     if (identity != nullptr && identity->authenticated && !identity->role_name.empty()) {

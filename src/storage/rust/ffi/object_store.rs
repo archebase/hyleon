@@ -176,21 +176,27 @@ fn exists_inner(uri: &str, options: HashMap<String, String>) -> FfiResult<bool> 
     }))
 }
 
+async fn read_all_bytes(uri: &str, options: HashMap<String, String>) -> FfiResult<Vec<u8>> {
+    let uri = uri.to_string();
+    let location = open_location(&uri, options).await?;
+    let size = u64_to_usize(location_size(&location, &uri).await?, "object size")?;
+    let reader = location
+        .store
+        .open_with_size(&location.path, size)
+        .await
+        .map_err(|err| location_error(&uri, "read", err))?;
+    let content = reader
+        .get_all()
+        .await
+        .map_err(|err| location_error(&uri, "read", err))?;
+    Ok(content.to_vec())
+}
+
 fn read_text_inner(uri: &str, options: HashMap<String, String>) -> FfiResult<String> {
     let uri = uri.to_string();
     Ok(runtime_result!(async move {
-        let location = open_location(&uri, options).await?;
-        let size = u64_to_usize(location_size(&location, &uri).await?, "object size")?;
-        let reader = location
-            .store
-            .open_with_size(&location.path, size)
-            .await
-            .map_err(|err| location_error(&uri, "read", err))?;
-        let content = reader
-            .get_all()
-            .await
-            .map_err(|err| location_error(&uri, "read", err))?;
-        String::from_utf8(content.to_vec()).map_err(|err| location_error(&uri, "read", err))
+        let content = read_all_bytes(&uri, options).await?;
+        String::from_utf8(content).map_err(|err| location_error(&uri, "read", err))
     }))
 }
 
@@ -204,20 +210,7 @@ fn size_inner(uri: &str, options: HashMap<String, String>) -> FfiResult<u64> {
 
 fn read_bytes_inner(uri: &str, options: HashMap<String, String>) -> FfiResult<Vec<u8>> {
     let uri = uri.to_string();
-    Ok(runtime_result!(async move {
-        let location = open_location(&uri, options).await?;
-        let size = u64_to_usize(location_size(&location, &uri).await?, "object size")?;
-        let reader = location
-            .store
-            .open_with_size(&location.path, size)
-            .await
-            .map_err(|err| location_error(&uri, "read", err))?;
-        let content = reader
-            .get_all()
-            .await
-            .map_err(|err| location_error(&uri, "read", err))?;
-        Ok(content.to_vec())
-    }))
+    Ok(runtime_result!(read_all_bytes(&uri, options)))
 }
 
 fn read_range_inner(
