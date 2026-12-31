@@ -702,6 +702,29 @@ TEST_CASE("set_config and transactions roll PostgreSQL session settings back",
   REQUIRE((TextOf(*session, "SHOW work_mem") == "4MB"));
 }
 
+TEST_CASE("set_config publishes reported settings and restores local and reset values",
+          "[pgwire_settings]") {
+  const SettingsDeployment deployment;
+  auto session = StartFor(deployment);
+  RecordingSink applied;
+  session->SimpleQuery("SELECT set_config('TimeZone', 'Asia/Shanghai', false)", applied);
+  REQUIRE((applied.ErrorSqlState().empty()));
+  REQUIRE((applied.MessageCount('S') == 1));
+  REQUIRE((TextOf(*session, "SHOW TimeZone") == "Asia/Shanghai"));
+  REQUIRE((SqlStateOf(*session, "BEGIN").empty()));
+  RecordingSink local;
+  session->SimpleQuery("SELECT set_config('TimeZone', 'UTC', true)", local);
+  REQUIRE((local.ErrorSqlState().empty()));
+  REQUIRE((local.MessageCount('S') == 1));
+  REQUIRE((TextOf(*session, "SHOW TimeZone") == "UTC"));
+  REQUIRE((SqlStateOf(*session, "ROLLBACK").empty()));
+  REQUIRE((TextOf(*session, "SHOW TimeZone") == "Asia/Shanghai"));
+  RecordingSink reset;
+  session->SimpleQuery("RESET TimeZone", reset);
+  REQUIRE((reset.ErrorSqlState().empty()));
+  REQUIRE((reset.MessageCount('S') == 1));
+}
+
 TEST_CASE("current_setting reads known values and honors missing_ok", "[pgwire_settings]") {
   const SettingsDeployment deployment;
   auto session = StartFor(deployment);

@@ -296,6 +296,8 @@ private:
   SessionStatementOutcome TrySessionOption(std::string_view sql, MessageSink& sink,
                                            std::vector<std::vector<std::string>>* rows = nullptr);
   bool ApplySessionSetting(std::string_view setting, const std::string& value, MessageSink& sink);
+  bool ApplySessionSettingValue(std::string_view setting, const std::string& value, bool is_local,
+                                std::string& failure_sqlstate, std::string& failure_message);
   bool ValidateAndStoreSessionSetting(std::string_view setting, const std::string& value,
                                       std::string& failure_sqlstate, std::string& failure_message);
   void SyncEngineSessionSetting(std::string_view name, const std::string& value) const;
@@ -314,6 +316,8 @@ private:
   void RestoreTransactionSettings(bool rollback);
   void ApplyRestoredTransactionSetting(std::string_view setting, const std::string& value,
                                        bool previous_is_null = false, bool engine_owned = false);
+  std::optional<FailureReport> ApplyRestoredSessionSetting(std::string_view setting,
+                                                           const std::string& value);
   SessionStatementOutcome ApplyAllSessionSettings(std::string_view keyword, MessageSink& sink,
                                                   std::vector<std::vector<std::string>>* rows);
   SessionStatementOutcome ApplyParsedSessionStatement(

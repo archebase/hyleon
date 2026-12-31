@@ -564,14 +564,12 @@ Session::SessionStatementOutcome Session::ApplyParsedSessionStatement(
   if (value_status == SetValueStatus::NotHandled) {
     return SessionStatementOutcome::NotHandled;
   }
-  const std::string previous = SessionSetting(canonical);
-  if (!ApplySessionSetting(canonical, value, sink)) {
+  std::string failure_sqlstate;
+  std::string failure_message;
+  if (!ApplySessionSettingValue(canonical, value, analysis.local_scope, failure_sqlstate,
+                                failure_message)) {
+    ReportError(failure_sqlstate, failure_message, sink);
     return SessionStatementOutcome::Failed;
-  }
-  if (analysis.local_scope) {
-    RememberTransactionSetting(canonical, previous, std::nullopt);
-  } else {
-    RememberTransactionSetting(canonical, previous, SessionSetting(canonical));
   }
   AppendCommandComplete(out_, SettingTag("SET"));
   if (IsReportedSetting(canonical)) {
@@ -584,9 +582,25 @@ bool Session::ApplySessionSetting(std::string_view setting, const std::string& v
                                   MessageSink& sink) {
   std::string failure_sqlstate;
   std::string failure_message;
-  if (!ValidateAndStoreSessionSetting(setting, value, failure_sqlstate, failure_message)) {
+  if (!ApplySessionSettingValue(setting, value, false, failure_sqlstate, failure_message)) {
     ReportError(failure_sqlstate, failure_message, sink);
     return false;
+  }
+  return true;
+}
+
+bool Session::ApplySessionSettingValue(std::string_view setting, const std::string& value,
+                                       bool is_local, std::string& failure_sqlstate,
+                                       std::string& failure_message) {
+  const std::string key(setting);
+  const std::string previous = SessionSetting(key);
+  if (!ValidateAndStoreSessionSetting(key, value, failure_sqlstate, failure_message)) {
+    return false;
+  }
+  if (is_local) {
+    RememberTransactionSetting(key, previous, std::nullopt);
+  } else {
+    RememberTransactionSetting(key, previous, SessionSetting(key));
   }
   return true;
 }
@@ -605,17 +619,9 @@ bool Session::TrySetConfig(std::string_view name, std::string_view value, bool i
   }
   if (definition->owner == SettingOwner::Session) {
     const std::string key(definition->name);
-    const std::string previous = SessionSetting(key);
-    if (!ValidateAndStoreSessionSetting(key, std::string(value), failure_sqlstate,
-                                        failure_message)) {
+    if (!ApplySessionSettingValue(key, std::string(value), is_local, failure_sqlstate,
+                                  failure_message)) {
       return false;
-    }
-    if (state_ == TransactionState::InTransaction) {
-      if (is_local) {
-        RememberTransactionSetting(key, previous, std::nullopt);
-      } else {
-        RememberTransactionSetting(key, previous, SessionSetting(key));
-      }
     }
     if (IsReportedSetting(key)) {
       AppendParameterStatus(out_, {definition->name, SessionSetting(key)});
