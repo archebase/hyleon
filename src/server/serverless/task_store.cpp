@@ -111,6 +111,8 @@ public:
   }
   PgResult(const PgResult&) = delete;
   PgResult& operator=(const PgResult&) = delete;
+  PgResult(PgResult&&) = delete;
+  PgResult& operator=(PgResult&&) = delete;
   ~PgResult() {
     if (result_ != nullptr) {
       PQclear(result_);
