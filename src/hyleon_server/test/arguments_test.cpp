@@ -8,6 +8,10 @@
 
 #include "catch.hpp"
 
+#if defined(__APPLE__)
+extern char** environ;
+#endif
+
 namespace {
 
 bool Parse(const std::vector<std::string>& raw, hyleon::Arguments& arguments,

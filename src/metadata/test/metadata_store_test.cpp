@@ -51,6 +51,10 @@
 
 #endif
 
+#if defined(__APPLE__)
+extern char** environ;
+#endif
+
 namespace {
 
 void Stamp(const char* stage) {
