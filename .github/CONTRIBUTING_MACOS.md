@@ -5,7 +5,7 @@ Hyleon builds and runs on Apple Silicon macOS; the `macos` preset is available o
 ## Overview
 
 - Build and run: Apple Clang, vcpkg and rustup; the built-in DuckDB metadata store with a local disk catalog.
-- Verify: unit and PostgreSQL metadata tests, integration/pg_regress, then the full-check suite.
+- Verify: unit and PostgreSQL metadata tests, a create/insert/query smoke flow, then the full-check suite.
 - Flow: [Host tools](#host-tools) → [Build and run](#build-and-run) → [Tests](#tests) → [Full checks](#full-checks); optional [mirrors](#mirrors).
 
 ## Host tools
@@ -13,7 +13,7 @@ Hyleon builds and runs on Apple Silicon macOS; the `macos` preset is available o
 ```bash
 xcode-select --install
 brew install cmake ninja pkg-config autoconf automake libtool nasm \
-  rustup python@3.12 postgresql@16 bash uv flock llvm@18 gcc@13 ruff
+  rustup python@3.12 postgresql@16 bash uv llvm@18 gcc@13 ruff
 export PATH="$HOME/.local/bin:$(brew --prefix rustup)/bin:$(brew --prefix postgresql@16)/bin:$(brew --prefix python@3.12)/libexec/bin:$(brew --prefix)/bin:$PATH"
 ```
 
@@ -42,7 +42,13 @@ psql -h 127.0.0.1 -p 5432 -U hyleon -d system -c "CREATE DATABASE IF NOT EXISTS 
 psql -h 127.0.0.1 -p 5432 -U hyleon -d hyleon
 ```
 
-The [README quick start](../README.md#quick-start) has a first query.
+In the `hyleon` session, create a table, insert rows and query them:
+
+```sql
+CREATE TABLE telemetry (vehicle VARCHAR, speed DOUBLE);
+INSERT INTO telemetry VALUES ('car-01', 12.5), ('car-02', 8.0);
+SELECT vehicle, speed FROM telemetry ORDER BY speed DESC;
+```
 
 ## Tests
 
@@ -58,14 +64,6 @@ export HYLEON_METADATA_TEST_REQUIRE_POSTGRES=1
 ctest --preset macos -L unit --output-on-failure
 scripts/postgres.sh stop
 ```
-
-Build `pg_regress` from the matching PostgreSQL 16 source with `--prefix="$(brew --prefix postgresql@16)"`, export `HYLEON_PG_REGRESS` to the resulting binary, then run:
-
-```bash
-ctest --preset macos -L integration --output-on-failure
-```
-
-See the [integration test README](../integration_test/README.md) for the runner and the Darwin expected-output layout.
 
 ## Full checks
 
@@ -107,6 +105,6 @@ export HOMEBREW_BREW_GIT_REMOTE=https://mirrors.ustc.edu.cn/brew.git
 export HOMEBREW_CORE_GIT_REMOTE=https://mirrors.ustc.edu.cn/homebrew-core.git
 ```
 
-For PostgreSQL source use a regional mirror; for vcpkg/cppcheck mirror the URL in the build log.
+For vcpkg/cppcheck mirror the URL in the build log.
 
 Before opening a PR, run the tests and checks relevant to your change and record the commands and results. Follow [CONTRIBUTING.md](CONTRIBUTING.md#conventions).
