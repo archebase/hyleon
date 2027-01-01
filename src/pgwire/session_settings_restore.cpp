@@ -149,14 +149,19 @@ void Session::ApplyRestoredTransactionSetting(std::string_view setting, const st
   if (entry != settings_.end() && entry->second == value) {
     return;
   }
+  if (const auto failure = ApplyRestoredSessionSetting(setting, value)) {
+    LogServerDiagnostic("could not restore the session setting ", key, " to ", value, ": ",
+                        failure->message);
+  }
+}
+
+std::optional<FailureReport> Session::ApplyRestoredSessionSetting(std::string_view setting,
+                                                                  const std::string& value) {
+  const std::string key(setting);
   if (hyleon::common::EqualFold(setting, "TimeZone")) {
     auto result = connection_.Query(SetTimeZoneSql(value));
     if (Failed(result.get())) {
-      const FailureReport report =
-          DescribeFailure(result.get(), "the setting could not be restored");
-      LogServerDiagnostic("could not restore the session setting ", key, " to ", value, ": ",
-                          report.message);
-      return;
+      return DescribeFailure(result.get(), "the setting could not be restored");
     }
   }
   settings_[key] = value;
@@ -164,6 +169,7 @@ void Session::ApplyRestoredTransactionSetting(std::string_view setting, const st
   if (IsReportedSetting(setting)) {
     AppendParameterStatus(out_, {setting, value});
   }
+  return std::nullopt;
 }
 
 void Session::RestoreDefaultSetting(std::string_view setting, MessageSink& sink) {
@@ -172,17 +178,8 @@ void Session::RestoreDefaultSetting(std::string_view setting, MessageSink& sink)
   if (settings_[key] == value) {
     return;
   }
-  if (hyleon::common::EqualFold(setting, "TimeZone")) {
-    auto result = connection_.Query(SetTimeZoneSql(value));
-    if (Failed(result.get())) {
-      ReportError(DescribeFailure(result.get(), "the setting could not be restored"), sink);
-      return;
-    }
-  }
-  settings_[key] = value;
-  SyncEngineSessionSetting(key, value);
-  if (IsReportedSetting(setting)) {
-    AppendParameterStatus(out_, {CanonicalSetting(setting), value});
+  if (const auto failure = ApplyRestoredSessionSetting(setting, value)) {
+    ReportError(*failure, sink);
   }
 }
 
