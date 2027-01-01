@@ -44,9 +44,10 @@ struct McapRecordWindow {
   bool finished = false;
 };
 
-McapRecordWindow VisitMcapRecordWindow(std::string_view window, uint64_t window_offset,
-                                       uint64_t file_size,
-                                       const std::function<bool(const McapRecord&)>& visit);
+McapRecordWindow VisitMcapRecordWindow(
+    std::string_view window, uint64_t window_offset, uint64_t file_size,
+    const std::function<bool(const McapRecord&)>& visit,
+    const std::function<void(uint64_t, uint64_t)>& on_chunk = {});
 
 struct McapFooter {
   uint64_t summary_start = 0;
@@ -123,6 +124,19 @@ void RequireWritableContainer(const McapSummary& summary, const std::string& whe
 
 void VisitMcapChunkRecord(std::string_view record, uint64_t chunk_file_offset,
                           const std::function<void(const McapRecord&)>& visit);
+
+struct McapChunkCursor {
+  std::string records;
+  uint64_t chunk_file_offset = 0;
+  uint64_t next_offset = 0;
+  bool finished = false;
+};
+
+void OpenMcapChunkCursor(std::string_view record, uint64_t chunk_file_offset,
+                         McapChunkCursor& cursor);
+
+void VisitMcapChunkCursor(McapChunkCursor& cursor,
+                          const std::function<bool(const McapRecord&)>& visit);
 
 std::vector<uint64_t> ReadMcapMessageIndex(std::string_view index, uint16_t expected_channel_id);
 

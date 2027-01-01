@@ -41,7 +41,6 @@ struct RecordsBindData : TableFunctionData {
 };
 
 struct RowsState : GlobalTableFunctionState {
-  bool filled = false;
   idx_t schema_index = 0;
   idx_t channel_index = 0;
 };
@@ -53,9 +52,7 @@ struct MessagesState : GlobalTableFunctionState {
   uint64_t required_bytes = 0;
   bool finished = false;
   bool chunk_pending = false;
-  std::string pending_chunk;
-  uint64_t pending_chunk_offset = 0;
-  idx_t pending_skip = 0;
+  McapChunkCursor chunk_cursor;
 };
 
 unique_ptr<FunctionData> BindRecords(ClientContext& context, TableFunctionBindInput& input,
@@ -65,7 +62,9 @@ unique_ptr<FunctionData> BindRecords(ClientContext& context, TableFunctionBindIn
   bind->location = location;
   bind->size = McapObjectSize(bind->location);
   auto summary = OpenEpisodeSummary(bind->location);
-  if (index_data_section && !McapChannelPlan::DeclaredChannels(*summary)) {
+  const bool schemas_missing =
+      std::string_view(function) == "mcap_schemas" && summary->schemas.empty();
+  if (index_data_section && (!McapChannelPlan::DeclaredChannels(*summary) || schemas_missing)) {
     auto indexed = std::make_shared<McapSummary>(*summary);
     IndexDataSection(bind->location, bind->size, *indexed);
     bind->summary = std::move(indexed);
@@ -167,24 +166,10 @@ void AppendChannelRow(uint16_t channel_id, std::string_view topic, uint16_t sche
   AppendMapRow(metadata, writer);
 }
 
-template <class ROW, class APPEND_RECORD, class APPEND_ROW>
-void EmitSummaryRows(const RecordsBindData& bind, RowsState& state, McapRowWriter& writer,
-                     McapRecord::Kind kind, const std::vector<ROW>& rows, idx_t& cursor,
-                     const APPEND_RECORD& append_record, const APPEND_ROW& append_row) {
+template <class ROW, class APPEND_ROW>
+void EmitSummaryRows(McapRowWriter& writer, const std::vector<ROW>& rows, idx_t& cursor,
+                     const APPEND_ROW& append_row) {
   idx_t produced = 0;
-  if (!state.filled && rows.empty() && bind.summary->chunks.empty()) {
-    VisitMcapObjectRecords(bind.location, bind.size, [&](const McapRecord& record) {
-      if (record.kind != kind || produced >= writer.RowCapacity()) {
-        return true;
-      }
-      writer.SetRow(produced++);
-      append_record(record);
-      return true;
-    });
-    state.filled = true;
-    writer.Finish(produced);
-    return;
-  }
   while (produced < writer.RowCapacity() && cursor < rows.size()) {
     writer.SetRow(produced++);
     append_row(rows[cursor++]);
@@ -198,12 +183,7 @@ void SchemasScan([[maybe_unused]] ClientContext& context, TableFunctionInput& in
   auto& state = input.global_state->Cast<RowsState>();
   McapRowWriter writer(output);
   EmitSummaryRows(
-      bind, state, writer, McapRecord::Kind::Schema, bind.summary->schemas, state.schema_index,
-      [&](const McapRecord& record) {
-        AppendSchemaRow(record.schema_id, record.name, record.schema_encoding, record.schema_data,
-                        writer);
-      },
-      [&](const McapSchemaRecord& schema) {
+      writer, bind.summary->schemas, state.schema_index, [&](const McapSchemaRecord& schema) {
         AppendSchemaRow(schema.schema_id, schema.name, schema.encoding, schema.data, writer);
       });
 }
@@ -213,16 +193,11 @@ void ChannelsScan([[maybe_unused]] ClientContext& context, TableFunctionInput& i
   const auto& bind = input.bind_data->Cast<RecordsBindData>();
   auto& state = input.global_state->Cast<RowsState>();
   McapRowWriter writer(output);
-  EmitSummaryRows(
-      bind, state, writer, McapRecord::Kind::Channel, bind.summary->channels, state.channel_index,
-      [&](const McapRecord& record) {
-        AppendChannelRow(record.channel_id, record.topic, record.schema_id, record.message_encoding,
-                         record.metadata, writer);
-      },
-      [&](const McapChannelSummary& channel) {
-        AppendChannelRow(channel.channel_id, channel.topic, channel.schema_id,
-                         channel.message_encoding, channel.metadata, writer);
-      });
+  EmitSummaryRows(writer, bind.summary->channels, state.channel_index,
+                  [&](const McapChannelSummary& channel) {
+                    AppendChannelRow(channel.channel_id, channel.topic, channel.schema_id,
+                                     channel.message_encoding, channel.metadata, writer);
+                  });
 }
 
 void AppendMessageRow(const MessagesState& state, const McapRecord& record, McapRowWriter& writer) {
@@ -303,38 +278,37 @@ bool LoadNextMessageChunk(const RecordsBindData& bind, MessagesState& state, Mca
             "mcap: a chunk at offset %llu with length %llu does not fit in the %llu-byte object",
             chunk.chunk_start_offset, chunk.chunk_length, bind.size);
       }
-      state.pending_chunk =
+      const auto bytes =
           ReadMcapObjectRange(bind.location, chunk.chunk_start_offset, chunk.chunk_length);
-      state.pending_chunk_offset = chunk.chunk_start_offset;
-      state.pending_skip = 0;
+      OpenMcapChunkCursor(bytes, chunk.chunk_start_offset, state.chunk_cursor);
       state.chunk_pending = true;
     }
-    idx_t emitted_here = 0;
-    idx_t seen = 0;
-    VisitMcapChunkRecord(state.pending_chunk, state.pending_chunk_offset,
-                         [&](const McapRecord& message) {
-                           if (message.kind != McapRecord::Kind::Message) {
-                             return;
-                           }
-                           if (seen++ < state.pending_skip) {
-                             return;
-                           }
-                           if (produced >= capacity) {
-                             return;
-                           }
-                           writer.SetRow(produced++);
-                           AppendMessageRow(state, message, writer);
-                           emitted_here++;
-                         });
-    loaded_any = loaded_any || emitted_here != 0;
-    state.pending_skip += emitted_here;
-    if (state.pending_skip < seen) {
-      return loaded_any;
+    bool emitted_here = false;
+    VisitMcapChunkCursor(state.chunk_cursor, [&](const McapRecord& record) {
+      if (record.kind == McapRecord::Kind::Channel) {
+        state.topics.emplace(record.channel_id, record.topic);
+        return true;
+      }
+      if (record.kind != McapRecord::Kind::Message) {
+        return true;
+      }
+      if (produced >= capacity) {
+        return false;
+      }
+      writer.SetRow(produced++);
+      AppendMessageRow(state, record, writer);
+      emitted_here = true;
+      return produced < capacity;
+    });
+    loaded_any = loaded_any || emitted_here;
+    if (state.chunk_cursor.finished) {
+      state.chunk_cursor.records.clear();
+      state.chunk_cursor.chunk_file_offset = 0;
+      state.chunk_cursor.next_offset = 0;
+      state.chunk_pending = false;
+      continue;
     }
-    state.pending_chunk.clear();
-    state.pending_chunk_offset = 0;
-    state.pending_skip = 0;
-    state.chunk_pending = false;
+    return loaded_any;
   }
   return loaded_any;
 }

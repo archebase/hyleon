@@ -251,6 +251,155 @@ TEST_CASE("mcap_messages keeps every message of a chunk larger than one output b
   }
 }
 
+TEST_CASE("mcap_messages keeps every message of a summaryless chunk larger than one output batch",
+          "[mcap_records_emit]") {
+  const ScratchPath path("/tmp/hyleon_mcap_records_emit_summaryless_bigchunk.mcap");
+  const size_t total = static_cast<size_t>(STANDARD_VECTOR_SIZE) + 7;
+  {
+    auto fs = duckdb::FileSystem::CreateLocal();
+    hyleon::sql::McapStreamWriter writer;
+    writer.Open(*fs, path, {.profile = "ros2", .library = "hyleon"}, false);
+    for (size_t index = 0; index < total; index++) {
+      ::hyleon::testing::ImageMessageFields fields;
+      fields.log_time_ns = 1000000000LL + static_cast<int64_t>(index);
+      fields.data = "px";
+      writer.Write(ImageMessage(fields));
+    }
+    writer.Finish();
+  }
+  ::hyleon::testing::WriteBytes(path, ::hyleon::testing::WithoutSummaryPointer(
+                                          ::hyleon::testing::ReadFile(std::string(path))));
+
+  EngineFixture fixture;
+  auto& session = fixture.Session();
+
+  const auto counted = Rows(*session.Query(
+      "SELECT count(*), count(DISTINCT log_time_ns) FROM mcap_messages('" + path + "')"));
+  REQUIRE((counted[0][0] == std::to_string(total)));
+  REQUIRE((counted[0][1] == std::to_string(total)));
+}
+
+TEST_CASE("mcap_schemas reads every schema when the summary omits schema records",
+          "[mcap_records_emit]") {
+  const ScratchPath path("/tmp/hyleon_mcap_records_emit_summary_omits_schemas.mcap");
+  auto out = ::hyleon::testing::ContainerStart("ros2", "hand-crafted");
+  constexpr uint16_t kSchemaCount = 2200;
+  for (uint16_t id = 1; id <= kSchemaCount; id++) {
+    std::string schema;
+    ::hyleon::testing::PutU16(schema, id);
+    ::hyleon::testing::PutString(schema, "schema_" + std::to_string(id));
+    ::hyleon::testing::PutString(schema, "ros2msg");
+    ::hyleon::testing::PutU32(schema, 0);
+    ::hyleon::testing::PutRecord(out, 0x03, schema);
+  }
+  std::string channel;
+  ::hyleon::testing::PutU16(channel, 1);
+  ::hyleon::testing::PutU16(channel, 1);
+  ::hyleon::testing::PutString(channel, "/cam_0/image_raw");
+  ::hyleon::testing::PutString(channel, "json");
+  ::hyleon::testing::PutU32(channel, 0);
+  ::hyleon::testing::PutRecord(out, 0x04, channel);
+  ::hyleon::testing::WriteBytes(path, ::hyleon::testing::SummaryOf(out, {{0x04, channel}}));
+
+  EngineFixture fixture;
+  auto& session = fixture.Session();
+
+  const auto schemas = Rows(
+      *session.Query("SELECT count(*), min(schema_id), max(schema_id), count(DISTINCT schema_id) "
+                     "FROM mcap_schemas('" +
+                     path + "')"));
+  REQUIRE((schemas[0][0] == std::to_string(kSchemaCount)));
+  REQUIRE((schemas[0][1] == "1"));
+  REQUIRE((schemas[0][2] == std::to_string(kSchemaCount)));
+  REQUIRE((schemas[0][3] == std::to_string(kSchemaCount)));
+}
+
+TEST_CASE("mcap_schemas does not duplicate summary schemas when channels are indexed",
+          "[mcap_records_emit]") {
+  const ScratchPath path("/tmp/hyleon_mcap_records_emit_summary_only_schemas.mcap");
+  auto out = ::hyleon::testing::ContainerStart("ros2", "hand-crafted");
+  auto schema_payload = [](uint16_t id) {
+    std::string schema;
+    ::hyleon::testing::PutU16(schema, id);
+    ::hyleon::testing::PutString(schema, "schema_" + std::to_string(id));
+    ::hyleon::testing::PutString(schema, "ros2msg");
+    ::hyleon::testing::PutU32(schema, 0);
+    return schema;
+  };
+  const auto first_schema = schema_payload(1);
+  const auto second_schema = schema_payload(2);
+  ::hyleon::testing::PutRecord(out, 0x03, first_schema);
+  ::hyleon::testing::PutRecord(out, 0x03, second_schema);
+  std::string channel;
+  ::hyleon::testing::PutU16(channel, 1);
+  ::hyleon::testing::PutU16(channel, 1);
+  ::hyleon::testing::PutString(channel, "/cam_0/image_raw");
+  ::hyleon::testing::PutString(channel, "json");
+  ::hyleon::testing::PutU32(channel, 0);
+  ::hyleon::testing::PutRecord(out, 0x04, channel);
+  ::hyleon::testing::WriteBytes(path, ::hyleon::testing::SummaryOf(out, {{0x03, first_schema}}));
+
+  EngineFixture fixture;
+  auto& session = fixture.Session();
+
+  const auto schemas = Rows(*session.Query(
+      "SELECT count(*), count(DISTINCT schema_id) FROM mcap_schemas('" + path + "')"));
+  REQUIRE((schemas[0][0] == "2"));
+  REQUIRE((schemas[0][1] == "2"));
+  const auto channels = Rows(*session.Query(
+      "SELECT count(*), count(DISTINCT channel_id) FROM mcap_channels('" + path + "')"));
+  REQUIRE((channels[0][0] == "1"));
+  REQUIRE((channels[0][1] == "1"));
+}
+
+TEST_CASE("mcap_schemas reads every schema when a chunked summary omits schema records",
+          "[mcap_records_emit]") {
+  const ScratchPath source("/tmp/hyleon_mcap_records_emit_chunked_summary_source.mcap");
+  const ScratchPath path("/tmp/hyleon_mcap_records_emit_chunked_summary_omits_schemas.mcap");
+  {
+    auto fs = duckdb::FileSystem::CreateLocal();
+    hyleon::sql::McapStreamWriter writer;
+    writer.Open(*fs, source, {.profile = "ros2", .library = "hyleon"}, false);
+    ::hyleon::testing::ImageMessageFields fields;
+    fields.log_time_ns = 1000000000LL;
+    fields.data = "px";
+    writer.Write(ImageMessage(fields));
+    writer.Finish();
+  }
+  const auto original = ::hyleon::testing::ReadFile(std::string(source));
+  const auto records = ::hyleon::testing::ContainerRecords(original);
+  uint64_t summary_start = 0;
+  for (const auto& record : records) {
+    if (record.opcode == 0x0F) {
+      summary_start = record.offset + hyleon::sql::kMcapRecordPrefixBytes + record.payload.size();
+      break;
+    }
+  }
+  REQUIRE((summary_start != 0));
+  std::string rebuilt = original.substr(0, static_cast<size_t>(summary_start));
+  for (const auto& record : records) {
+    if (record.offset < summary_start || record.opcode == 0x03 || record.opcode == 0x02) {
+      continue;
+    }
+    ::hyleon::testing::PutRecord(rebuilt, record.opcode, record.payload);
+  }
+  ::hyleon::testing::ContainerEnd(rebuilt, summary_start);
+  ::hyleon::testing::WriteBytes(path, rebuilt);
+
+  EngineFixture fixture;
+  auto& session = fixture.Session();
+
+  const auto schemas = Rows(*session.Query(
+      "SELECT count(*), min(schema_id), max(schema_id) FROM mcap_schemas('" + path + "')"));
+  REQUIRE((schemas[0][0] == "1"));
+  REQUIRE((schemas[0][1] == "1"));
+  REQUIRE((schemas[0][2] == "1"));
+  const auto messages = Rows(*session.Query(
+      "SELECT count(*), min(chunk_offset), max(chunk_offset) FROM mcap_messages('" + path + "')"));
+  REQUIRE((messages[0][0] == "1"));
+  REQUIRE((messages[0][1] != "NULL"));
+}
+
 namespace {
 
 std::string ChunkedImageContainer(bool summarise_channel) {
