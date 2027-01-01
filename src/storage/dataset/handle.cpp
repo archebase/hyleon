@@ -521,11 +521,13 @@ string LanceMemWalCompactionOptionsJson(bool retain_source_sstables) {
     return ::hyleon::common::JsonObjectElements({{"mem_wal_compaction", "true"},
                                                  {"fragment_compaction", "false"},
                                                  {"index_maintenance", "false"},
-                                                 {"retain_mem_wal_sstables", "true"}});
+                                                 {"retain_mem_wal_sstables", "true"},
+                                                 {"require_full_mem_wal_visibility", "true"}});
   }
   return ::hyleon::common::JsonObjectElements({{"mem_wal_compaction", "true"},
                                                {"fragment_compaction", "false"},
-                                               {"index_maintenance", "false"}});
+                                               {"index_maintenance", "false"},
+                                               {"require_full_mem_wal_visibility", "true"}});
 }
 
 void LanceInitializeMemWalForNewTable(void* dataset, const vector<string>& primary_key_columns) {

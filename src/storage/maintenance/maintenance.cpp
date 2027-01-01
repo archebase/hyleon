@@ -64,12 +64,12 @@ namespace {
 
 LanceDatasetHandle TryOpenDatasetForMaintenanceInput(ClientContext& context,
                                                      const string& input_str,
-                                                     string& out_display_uri, bool at_snapshot) {
+                                                     string& out_display_uri) {
   auto* lance_entry = TryResolveLanceTableEntry(context, input_str);
   if (lance_entry == nullptr) {
     return {};
   }
-  return LanceOpenTableDataset(context, *lance_entry, out_display_uri, at_snapshot);
+  return LanceOpenTableDataset(context, *lance_entry, out_display_uri);
 }
 
 }
@@ -543,8 +543,7 @@ void LanceMaintenanceFunc(ClientContext& context, TableFunctionInput& data, Data
         if (bind_data.op == LanceMaintenanceOp::OPTIMIZE) {
           LanceInvalidateDatasetCacheForTable(context, table);
         }
-        LanceDatasetHandle const dataset = LanceOpenTableDataset(
-            context, table, display_uri, bind_data.op != LanceMaintenanceOp::OPTIMIZE);
+        LanceDatasetHandle const dataset = LanceOpenTableDataset(context, table, display_uri);
         metrics_json =
             RunLanceMaintenanceOnDataset(context, bind_data, dataset.Handle(), display_uri);
         LanceSyncTableIndexMetadata(context, table, display_uri, dataset.Handle());
@@ -591,8 +590,8 @@ void LanceMaintenanceFunc(ClientContext& context, TableFunctionInput& data, Data
     if (bind_data.op == LanceMaintenanceOp::OPTIMIZE && table_entry != nullptr) {
       LanceInvalidateDatasetCacheForTable(context, *table_entry);
     }
-    LanceDatasetHandle dataset = TryOpenDatasetForMaintenanceInput(
-        context, bind_data.input_str, display_uri, bind_data.op != LanceMaintenanceOp::OPTIMIZE);
+    LanceDatasetHandle dataset =
+        TryOpenDatasetForMaintenanceInput(context, bind_data.input_str, display_uri);
     if (!dataset) {
       display_uri = bind_data.dataset_uri;
       dataset = LanceOpenPathDataset(context, display_uri);

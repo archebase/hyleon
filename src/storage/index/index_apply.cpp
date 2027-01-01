@@ -350,7 +350,7 @@ unique_ptr<LanceIndexApplyBindData> BindLanceIndexApply(ClientContext& context,
     auto* flush_store = flush_table->RegistryStore();
     auto alter = LanceBeginTrackedTableAlter(context, *flush_table);
     LanceInvalidateDatasetCacheForTable(context, *flush_table);
-    auto dataset = LanceOpenTableDataset(context, *flush_table, display_uri, false);
+    auto dataset = LanceOpenTableDataset(context, *flush_table, display_uri);
     LanceCompactMemWalBeforeIndex(dataset.Handle(), !context.transaction.IsAutoCommit());
     alter.Finish(context, flush_table->DatasetUri());
     LanceSyncTableIndexMetadata(context, *flush_table, display_uri, dataset.Handle());
@@ -427,7 +427,7 @@ void ExecuteIndexApply(ClientContext& context, const LanceIndexApplyBindData& bi
 
   string display_uri;
   LanceInvalidateDatasetCacheForTable(context, *table);
-  auto dataset = LanceOpenTableDataset(context, *table, display_uri, false);
+  auto dataset = LanceOpenTableDataset(context, *table, display_uri);
   out_target = display_uri;
 
   const bool explicit_empty = bind_data.has_fragment_filter && fragment_ids.empty();

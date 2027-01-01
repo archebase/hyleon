@@ -497,7 +497,7 @@ void HyleonDropDatabaseFunc(ClientContext& context, TableFunctionInput& data, Da
 
   DatabaseManager::Get(context).DetachDatabase(context, Identifier(bind_data->name),
                                                OnEntryNotFound::RETURN_NULL);
-  ::hyleon::metadata::WriteResult dropped;
+  ::hyleon::metadata::WriteResult dropped{};
   try {
     dropped = store.DropCatalog(bind_data->name);
   } catch (const ::hyleon::metadata::MetadataError& error) {

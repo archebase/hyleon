@@ -39,6 +39,7 @@
 #include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -214,13 +215,10 @@ bool IsSafeBuiltinTableFunction(const std::string& name) {
 }
 
 bool IsDeclaredTableFunction(MetadataStore& store, const std::string& folded_name) {
-  for (const auto& function : store.ListFunctions()) {
-    if (function.return_type.starts_with("TABLE(") &&
-        ::hyleon::common::FoldAscii(function.name) == folded_name) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(store.ListFunctions(), [&](const auto& function) {
+    return function.return_type.starts_with("TABLE(") &&
+           ::hyleon::common::FoldAscii(function.name) == folded_name;
+  });
 }
 
 bool IsSuperuserOnlyInternalFunction(const std::string& name) {

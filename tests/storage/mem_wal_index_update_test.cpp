@@ -45,7 +45,7 @@ TEST_CASE("append-only MemWAL UPDATE sees WAL increments over a base dataset",
   RequireRows(db, "SELECT id, v FROM mw.public.base WHERE id = 100", {"100|updated"});
 }
 
-TEST_CASE("append-only MemWAL UPDATE and DELETE leave another session's uncommitted append out",
+TEST_CASE("append-only MemWAL UPDATE and DELETE leave another session uncommitted append out",
           "[mem_wal_index_update]") {
   PlanFixture fixture("mem_wal_append_only_uncommitted_dml");
   auto& writer = fixture.Db();
@@ -82,4 +82,48 @@ TEST_CASE("append-only MemWAL UPDATE and DELETE leave another session's uncommit
   const auto conflict = ExecuteExpectError(writer, "COMMIT");
   REQUIRE((conflict.find("40001") != std::string::npos));
   RequireRows(reader, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|latest"});
+}
+TEST_CASE("append-only MemWAL filtered CREATE INDEX leaves another session uncommitted append out",
+          "[mem_wal_index_update]") {
+  PlanFixture fixture("mem_wal_append_only_uncommitted_filtered_index");
+  auto& writer = fixture.Db();
+  fixture.CreateRegistryDatabase("mw");
+  Execute(writer, "CREATE TABLE mw.public.t (id BIGINT, v VARCHAR)");
+  Execute(writer, "INSERT INTO mw.public.t VALUES (0, 'committed')");
+  Execute(writer, "CREATE INDEX idx ON mw.public.t USING BTREE (id)");
+  auto peer = fixture.PeerConnection();
+  Execute(peer, "SET hyleon_metadata_backend = 'duckdb'");
+  Execute(peer, "SET hyleon_metadata_path = " + fixture.Quoted("metadata.duckdb"));
+  auto reader = fixture.PeerConnection();
+  Execute(reader, "SET hyleon_metadata_backend = 'duckdb'");
+  Execute(reader, "SET hyleon_metadata_path = " + fixture.Quoted("metadata.duckdb"));
+
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO mw.public.t VALUES (1, 'uncommitted')");
+  Execute(peer, "CREATE INDEX idx WITH (mode = 'append') FROM (SELECT 0::BIGINT AS fragment_id)");
+  RequireRows(reader, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|committed"});
+  Execute(writer, "ROLLBACK");
+  RequireRows(reader, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|committed"});
+}
+
+TEST_CASE("append-only MemWAL OPTIMIZE leaves another session uncommitted append out",
+          "[mem_wal_index_update]") {
+  PlanFixture fixture("mem_wal_append_only_uncommitted_optimize");
+  auto& writer = fixture.Db();
+  fixture.CreateRegistryDatabase("mw");
+  Execute(writer, "CREATE TABLE mw.public.t (id BIGINT, v VARCHAR)");
+  Execute(writer, "INSERT INTO mw.public.t VALUES (0, 'committed')");
+  auto peer = fixture.PeerConnection();
+  Execute(peer, "SET hyleon_metadata_backend = 'duckdb'");
+  Execute(peer, "SET hyleon_metadata_path = " + fixture.Quoted("metadata.duckdb"));
+  auto reader = fixture.PeerConnection();
+  Execute(reader, "SET hyleon_metadata_backend = 'duckdb'");
+  Execute(reader, "SET hyleon_metadata_path = " + fixture.Quoted("metadata.duckdb"));
+
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO mw.public.t VALUES (1, 'uncommitted')");
+  Execute(peer, "OPTIMIZE TABLE mw.public.t");
+  RequireRows(reader, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|committed"});
+  Execute(writer, "ROLLBACK");
+  RequireRows(reader, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|committed"});
 }
