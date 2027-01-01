@@ -118,13 +118,69 @@ vector<pair<string, string>> LanceParseFfiTsvRows(const char* ptr) {
   return out;
 }
 
+namespace {
+
+constexpr std::string_view kEncodedMetadataPrefix = "\x1fhex:";
+
+int MetadataHexValue(char value) {
+  if (value >= '0' && value <= '9') {
+    return value - '0';
+  }
+  if (value >= 'a' && value <= 'f') {
+    return value - 'a' + 10;
+  }
+  if (value >= 'A' && value <= 'F') {
+    return value - 'A' + 10;
+  }
+  return -1;
+}
+
+}
+
+string EncodeLanceMetadataValue(const string& value) {
+  if (value.find_first_of("\t\n") == string::npos && value.find('\0') == string::npos) {
+    return value;
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  string encoded(kEncodedMetadataPrefix);
+  encoded.reserve(encoded.size() + value.size() * 2);
+  for (const unsigned char byte : value) {
+    encoded.push_back(kHex[byte >> 4U]);
+    encoded.push_back(kHex[byte & 0x0fU]);
+  }
+  return encoded;
+}
+
+string DecodeLanceMetadataValue(const string& value) {
+  if (value.size() < kEncodedMetadataPrefix.size() ||
+      value.compare(0, kEncodedMetadataPrefix.size(), kEncodedMetadataPrefix) != 0) {
+    return value;
+  }
+  const auto encoded = std::string_view(value).substr(kEncodedMetadataPrefix.size());
+  if (encoded.size() % 2 != 0) {
+    return value;
+  }
+  string decoded;
+  decoded.reserve(encoded.size() / 2);
+  for (size_t index = 0; index < encoded.size(); index += 2) {
+    const int high = MetadataHexValue(encoded[index]);
+    const int low = MetadataHexValue(encoded[index + 1]);
+    if (high < 0 || low < 0) {
+      return value;
+    }
+    decoded.push_back(static_cast<char>((static_cast<unsigned int>(high) << 4U) |
+                                        static_cast<unsigned int>(low)));
+  }
+  return decoded;
+}
+
 unordered_map<string, string> LanceParseMetadataTsv(const char* ptr, const string& what) {
   if (ptr == nullptr) {
     throw IOException("Failed to list " + what + " from Lance dataset" + LanceFormatErrorSuffix());
   }
   unordered_map<string, string> out;
   for (auto& row : LanceParseFfiTsvRows(ptr)) {
-    out[std::move(row.first)] = std::move(row.second);
+    out[std::move(row.first)] = DecodeLanceMetadataValue(row.second);
   }
   return out;
 }

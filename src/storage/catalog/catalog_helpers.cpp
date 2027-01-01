@@ -239,9 +239,10 @@ void PersistCreateTableDefaultsAndConstraints(ClientContext& context, CreateTabl
         continue;
       }
       auto default_expr = col.DefaultValue().ToString();
+      const auto stored_default = EncodeLanceMetadataValue(default_expr);
       auto rc = lance_dataset_update_field_metadata(dataset.Handle(), col.Name().c_str(),
                                                     kLanceFieldDefaultExprMetadataKey,
-                                                    default_expr.c_str());
+                                                    stored_default.c_str());
       if (rc != 0) {
         auto message = "Failed to store the default expression for column " + col.Name() +
                        " in the Lance dataset: " + setup.dataset_path;

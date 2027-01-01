@@ -24,9 +24,6 @@ using hyleon::media::kH264NalTypeSlice;
 using hyleon::media::kH264NalTypeSps;
 
 bool StartsAccessUnit(const string& annexb, const H264NalUnit& unit) {
-  if (unit.type == kH264NalTypeAud) {
-    return true;
-  }
   if (unit.type != kH264NalTypeSlice && unit.type != kH264NalTypeIdrSlice) {
     return false;
   }
@@ -55,6 +52,7 @@ vector<VideoGop> SplitH264Gops(const string& annexb, int32_t gop_frames) {
 
   vector<AccessUnit> access_units;
   size_t pending_parameters = string::npos;
+  size_t pending_delimiter = string::npos;
   for (const auto& unit : units) {
     if (unit.type == kH264NalTypeSps || unit.type == kH264NalTypePps) {
       if (pending_parameters == string::npos) {
@@ -62,15 +60,28 @@ vector<VideoGop> SplitH264Gops(const string& annexb, int32_t gop_frames) {
       }
       continue;
     }
+    if (unit.type == kH264NalTypeAud) {
+      if (pending_delimiter == string::npos) {
+        pending_delimiter = unit.begin;
+      }
+      continue;
+    }
     if (!StartsAccessUnit(annexb, unit)) {
       continue;
     }
     AccessUnit access_unit;
-    access_unit.begin =
-        pending_parameters == string::npos ? unit.begin : std::min(pending_parameters, unit.begin);
+    auto begin = unit.begin;
+    if (pending_delimiter != string::npos) {
+      begin = std::min(begin, pending_delimiter);
+    }
+    if (pending_parameters != string::npos) {
+      begin = std::min(begin, pending_parameters);
+    }
+    access_unit.begin = begin;
     access_unit.key = unit.type == kH264NalTypeIdrSlice;
     access_units.push_back(access_unit);
     pending_parameters = string::npos;
+    pending_delimiter = string::npos;
   }
   if (access_units.empty()) {
     return {};

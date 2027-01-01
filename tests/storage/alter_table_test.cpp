@@ -155,6 +155,49 @@ TEST_CASE("a table and a column comment are readable through the catalog after t
                   "table_name = 't' AND column_name = 'id'") == "NULL"));
 }
 
+TEST_CASE("comments and defaults with tabs and newlines survive metadata reload", "[alter_table]") {
+  PlanFixture fixture("alter_table_metadata_text");
+  fixture.CreateCatalog(
+      "alter_db",
+      "CREATE TABLE alter_db.public.t (id BIGINT, note VARCHAR DEFAULT 'line1\nline2')");
+  Execute(fixture.Db(), "INSERT INTO alter_db.public.t (id) VALUES (1)");
+  REQUIRE((Scalar(fixture.Db(),
+                  "SELECT note = 'line1\nline2' FROM alter_db.public.t WHERE "
+                  "id = 1") == "true"));
+  Execute(fixture.Db(), "ALTER TABLE alter_db.public.t ADD COLUMN extra VARCHAR DEFAULT 'x\ny'");
+  Execute(fixture.Db(), "INSERT INTO alter_db.public.t (id) VALUES (2)");
+  REQUIRE((Scalar(fixture.Db(), "SELECT extra = 'x\ny' FROM alter_db.public.t WHERE id = 2") ==
+           "true"));
+  Execute(fixture.Db(), "COMMENT ON TABLE alter_db.public.t IS 'table\tcomment\nsecond'");
+  Execute(fixture.Db(), "COMMENT ON COLUMN alter_db.public.t.note IS 'column\tcomment\nsecond'");
+  const auto before_table_comment =
+      Scalar(fixture.Db(),
+             "SELECT comment FROM duckdb_tables() WHERE database_name = 'alter_db' "
+             "AND table_name = 't'");
+  REQUIRE((before_table_comment == "table\tcomment\nsecond"));
+  REQUIRE((Scalar(fixture.Db(),
+                  "SELECT comment FROM duckdb_columns() WHERE database_name = 'alter_db' AND "
+                  "table_name = 't' AND column_name = 'note'") == "column\tcomment\nsecond"));
+
+  fixture.Reopen();
+  auto& db = fixture.Db();
+  Execute(db, "ATTACH " + SqlLiteral(fixture.Path("lake")) + " AS alter_db (TYPE LANCE)");
+  const auto table_comment =
+      Scalar(db,
+             "SELECT comment FROM duckdb_tables() WHERE database_name = 'alter_db' AND "
+             "table_name = 't'");
+  const auto column_comment =
+      Scalar(db,
+             "SELECT comment FROM duckdb_columns() WHERE database_name = 'alter_db' AND "
+             "table_name = 't' AND column_name = 'note'");
+  REQUIRE((table_comment == "table\tcomment\nsecond"));
+  REQUIRE((column_comment == "column\tcomment\nsecond"));
+  Execute(db, "INSERT INTO alter_db.public.t (id) VALUES (3)");
+  REQUIRE(
+      (Scalar(db, "SELECT note = 'line1\nline2' FROM alter_db.public.t WHERE id = 3") == "true"));
+  REQUIRE((Scalar(db, "SELECT extra = 'x\ny' FROM alter_db.public.t WHERE id = 3") == "true"));
+}
+
 TEST_CASE("a rolled back ALTER TABLE keeps the rows still living in MemWAL generations",
           "[alter_table]") {
   PlanFixture fixture("alter_table_mem_wal_rollback");

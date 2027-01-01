@@ -260,9 +260,10 @@ unique_ptr<CatalogEntry> LanceAlterTableAddColumn(ClientContext& context, LanceT
           add.new_column.Name() + ": " + display_uri + LanceFormatErrorSuffix());
     }
     auto default_expr = add.new_column.DefaultValue().ToString();
+    const auto stored_default = EncodeLanceMetadataValue(default_expr);
     auto metadata_rc = lance_dataset_update_field_metadata(
         dataset.Handle(), add.new_column.Name().c_str(), kLanceFieldDefaultExprMetadataKey,
-        default_expr.c_str());
+        stored_default.c_str());
     if (metadata_rc != 0) {
       throw IOException("Failed to store the default expression for column " +
                         add.new_column.Name() + " in the Lance dataset: " + display_uri +
