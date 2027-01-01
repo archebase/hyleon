@@ -186,7 +186,7 @@ void ImagesExec([[maybe_unused]] ClientContext& context, TableFunctionInput& inp
                writer.Append(sample.encoding);
                writer.Append(sample.is_bigendian);
                writer.Append(static_cast<int64_t>(sample.data.size()));
-               writer.Append(sample.data.data(), sample.data.size());
+               writer.Append(sample.data);
              });
 }
 
@@ -277,7 +277,7 @@ void CompressedExec([[maybe_unused]] ClientContext& context, TableFunctionInput&
                writer.Append(CheckedNs(sample.log_time_ns));
                writer.Append(sample.format);
                writer.Append(static_cast<int64_t>(sample.data.size()));
-               writer.Append(sample.data.data(), sample.data.size());
+               writer.Append(sample.data);
              });
 }
 
