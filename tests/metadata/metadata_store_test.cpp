@@ -4560,6 +4560,27 @@ void RunRoleTransactionContract(MetadataStore& store) {
   store.CommitSessionTransaction();
   REQUIRE(store.GetRole("session_tx_role", found));
   REQUIRE((store.DropRole("session_tx_role") == WriteResult::Changed));
+
+  store.BeginSessionTransaction();
+  RoleInfo kept;
+  kept.name = "session_tx_role";
+  REQUIRE((store.CreateRole(kept) == WriteResult::Changed));
+  RoleInfo duplicate;
+  duplicate.name = "session_tx_role";
+  REQUIRE((store.CreateRole(duplicate) == WriteResult::Duplicate));
+  REQUIRE_THROWS_AS(store.CommitSessionTransaction(), MetadataError);
+  REQUIRE(!store.GetRole("session_tx_role", found));
+
+  RoleInfo existing;
+  existing.name = "session_tx_role";
+  REQUIRE((store.CreateRole(existing) == WriteResult::Changed));
+  store.BeginSessionTransaction();
+  RoleInfo duplicate_existing;
+  duplicate_existing.name = "session_tx_role";
+  REQUIRE((store.CreateRole(duplicate_existing) == WriteResult::Duplicate));
+  REQUIRE_THROWS_AS(store.CommitSessionTransaction(), MetadataError);
+  REQUIRE(store.GetRole("session_tx_role", found));
+  REQUIRE((store.DropRole("session_tx_role") == WriteResult::Changed));
 }
 
 void RunSuite(::hyleon::metadata::MetadataStore& store) {

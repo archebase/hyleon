@@ -259,6 +259,8 @@ private:
   ConnectionSlot slot_;
   bool leased_ = false;
   bool session_transaction_ = false;
+  bool transaction_poisoned_ = false;
+  bool transaction_written_ = false;
   duckdb::shared_ptr<duckdb::DuckDB> database_;
   std::string broken_reason_;
 };

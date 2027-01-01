@@ -1,5 +1,6 @@
 #include "../detail/ddl.hpp"
 #include "../detail/metadata_postgres_store.hpp"
+#include "../detail/transaction.hpp"
 #include "failure.hpp"
 #include "format.hpp"
 #include "hyleon/common/text/bool_text.hpp"
@@ -144,10 +145,26 @@ PgResult PostgresMetadataStore::Read(const char* statement, const MetadataParams
 MetadataWriteOutcome PostgresMetadataStore::ExecuteWrite(std::string_view operation,
                                                          const char* statement,
                                                          const MetadataParams& params) {
+  const bool in_transaction = TransactionState() == MetadataTransactionState::Active;
   const auto parameters = Params(params);
-  auto result = Run(statement, &parameters, true, operation);
+  const PgResult result = [&]() -> PgResult {
+    try {
+      return Run(statement, &parameters, true, operation);
+    } catch (...) {
+      if (in_transaction) {
+        transaction_poisoned_ = true;
+      }
+      throw;
+    }
+  }();
   if (result.IsDuplicate()) {
+    if (in_transaction) {
+      transaction_poisoned_ = true;
+    }
     return MetadataWriteOutcome::Duplicate;
+  }
+  if (in_transaction) {
+    transaction_written_ = true;
   }
   return result.ChangedRow(std::string(operation)) ? MetadataWriteOutcome::Changed
                                                    : MetadataWriteOutcome::Unchanged;
