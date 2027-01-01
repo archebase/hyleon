@@ -382,7 +382,7 @@ void GopsExec([[maybe_unused]] ClientContext& context, TableFunctionInput& input
     writer.Append(CheckedNs(gop.end_log_time_ns));
     writer.Append(static_cast<int64_t>(gop.segment.size()));
     writer.Append(static_cast<int64_t>(gop.prefix_bytes));
-    writer.Append(gop.segment.data(), gop.segment.size());
+    writer.Append(gop.segment);
     count++;
   }
   writer.Finish(count);
@@ -461,8 +461,8 @@ void FramesExec([[maybe_unused]] ClientContext& context, TableFunctionInput& inp
     writer.Append(CheckedNs(frame.publish_time_ns));
     writer.Append(static_cast<int64_t>(frame.sequence));
     writer.Append(static_cast<int64_t>(frame.offset));
-    writer.Append(frame.payload_prefix.data(), frame.payload_prefix.size());
-    writer.Append(frame.payload_suffix.data(), frame.payload_suffix.size());
+    writer.Append(frame.payload_prefix);
+    writer.Append(frame.payload_suffix);
     count++;
   }
   writer.Finish(count);
@@ -519,7 +519,7 @@ void AccessUnitsScan([[maybe_unused]] ClientContext& context, TableFunctionInput
     writer.Append(static_cast<int64_t>(unit.frame_index));
     writer.Append(unit.is_keyframe);
     writer.Append(CheckedNs(unit.log_time_ns));
-    writer.Append(unit.data.data(), unit.data.size());
+    writer.Append(unit.data);
     writer.Append(CheckedNs(unit.publish_time_ns));
     writer.Append(static_cast<int64_t>(unit.sequence));
     count++;

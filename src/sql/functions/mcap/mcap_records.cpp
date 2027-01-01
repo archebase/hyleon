@@ -130,7 +130,7 @@ void AppendSchemaRow(uint16_t schema_id, std::string_view name, std::string_view
   writer.Append(static_cast<int32_t>(schema_id));
   writer.Append(name);
   writer.Append(encoding);
-  writer.Append(data.data(), static_cast<idx_t>(data.size()));
+  writer.Append(data);
   writer.Append(static_cast<int64_t>(data.size()));
 }
 
@@ -229,14 +229,14 @@ void AppendMessageRow(const MessagesState& state, const McapRecord& record, Mcap
   writer.Append(static_cast<int32_t>(record.channel_id));
   const auto topic = state.topics.find(record.channel_id);
   if (topic == state.topics.end()) {
-    writer.Append(std::string());
+    writer.Append(std::string_view());
   } else {
     writer.Append(topic->second);
   }
   writer.Append(static_cast<int64_t>(record.sequence));
   writer.Append(CheckedNs(record.log_time_ns));
   writer.Append(CheckedNs(record.publish_time_ns));
-  writer.Append(record.payload.data(), record.payload.size());
+  writer.Append(record.payload);
   writer.Append(static_cast<int64_t>(record.byte_offset));
   if (record.chunk_offset == 0) {
     writer.AppendNull();

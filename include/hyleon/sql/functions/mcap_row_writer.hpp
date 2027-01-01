@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <span>
-#include <string>
 #include <string_view>
 
 #include "duckdb/common/types/data_chunk.hpp"
@@ -12,7 +11,6 @@ namespace hyleon::sql {
 
 using duckdb::DataChunk;
 using duckdb::idx_t;
-using duckdb::string_t;
 using duckdb::Vector;
 
 class McapRowWriter {
@@ -23,10 +21,7 @@ public:
   void SetColumn(idx_t column);
   void SetVector(Vector& vector);
 
-  void Append(string_t value);
-  void Append(const std::string& value);
   void Append(const char* value);
-  void Append(const char* value, idx_t size);
   void Append(std::string_view value);
   void Append(int32_t value);
   void Append(int64_t value);

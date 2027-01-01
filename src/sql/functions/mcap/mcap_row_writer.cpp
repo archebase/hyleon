@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <span>
-#include <string>
 #include <string_view>
 
 #include "duckdb/common/exception.hpp"
@@ -41,28 +40,15 @@ void McapRowWriter::SetVector(Vector& vector) {
   next_ = &vector;
 }
 
-void McapRowWriter::Append(string_t value) {
-  auto& vector = TakeVector();
-  const std::span<string_t> cells(FlatVector::GetDataMutable<string_t>(vector), vector.size());
-  cells[row_] = StringVector::AddStringOrBlob(vector, value);
-}
-
-void McapRowWriter::Append(const std::string& value) {
-  Append(value.data(), value.size());
+void McapRowWriter::Append(const char* value) {
+  Append(std::string_view(value));
 }
 
 void McapRowWriter::Append(std::string_view value) {
-  Append(value.data(), value.size());
-}
-
-void McapRowWriter::Append(const char* value) {
-  Append(value, std::char_traits<char>::length(value));
-}
-
-void McapRowWriter::Append(const char* value, idx_t size) {
   auto& vector = TakeVector();
   const std::span<string_t> cells(FlatVector::GetDataMutable<string_t>(vector), vector.size());
-  cells[row_] = StringVector::AddStringOrBlob(vector, value, size);
+  cells[row_] =
+      StringVector::AddStringOrBlob(vector, value.data(), static_cast<idx_t>(value.size()));
 }
 
 void McapRowWriter::Append(int32_t value) {

@@ -4,9 +4,11 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "duckdb.hpp"
+#include "hyleon/sql/functions/mcap_row_writer.hpp"
 #include "hyleon/sql/functions/mcap_writer.hpp"
 
 #include "hyleon/testing/engine_fixture.hpp"
@@ -52,6 +54,29 @@ std::vector<std::vector<std::string>> MessageRows(duckdb::Connection& session,
   return Rows(*session.Query(MessageColumns() + path + "')" + tail));
 }
 
+}
+
+TEST_CASE("mcap row writer preserves empty and embedded-NUL strings", "[mcap_records_emit]") {
+  duckdb::DataChunk output;
+  duckdb::vector<duckdb::LogicalType> types;
+  for (int column = 0; column < 4; column++) {
+    types.push_back(duckdb::LogicalType::VARCHAR);
+  }
+  output.Initialize(duckdb::Allocator::DefaultAllocator(), types);
+  output.SetChildCardinality(1);
+  McapRowWriter writer(output);
+  writer.SetRow(0);
+  const std::string embedded("a\0b", 3);
+  writer.Append(std::string_view());
+  writer.Append(embedded);
+  writer.Append("literal");
+  writer.Append(std::string("owned"));
+  REQUIRE((output.data[0].GetValue(0).GetValue<std::string>().empty()));
+  const auto middle = output.data[1].GetValue(0).GetValue<std::string>();
+  REQUIRE((middle.size() == 3));
+  REQUIRE((middle == embedded));
+  REQUIRE((output.data[2].GetValue(0).GetValue<std::string>() == "literal"));
+  REQUIRE((output.data[3].GetValue(0).GetValue<std::string>() == "owned"));
 }
 
 TEST_CASE("mcap_messages writes a full row across every column", "[mcap_records_emit]") {
