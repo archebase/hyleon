@@ -631,3 +631,68 @@ TEST_CASE("a RESET of a global setting inside a transaction restores its session
   REQUIRE(sink.ErrorSqlState().empty());
   REQUIRE((TextOf(session, "SELECT current_setting('default_order')") == "ASCENDING"));
 }
+TEST_CASE("a committed session-layer setting survives SET LOCAL in the same transaction",
+          "[pgwire_transaction]") {
+  auto database = TransactionDatabase();
+  ::hyleon::testing::RecordingSink sink;
+  auto session_owner = StartTransactionSession(database, sink);
+  REQUIRE((session_owner != nullptr));
+  auto& session = *session_owner;
+
+  REQUIRE((TextOf(session, "SELECT current_setting('default_order')") == "ASCENDING"));
+  sink.Reset();
+  session.SimpleQuery("BEGIN", sink);
+  session.SimpleQuery("SET SESSION default_order = 'DESC'", sink);
+  session.SimpleQuery("SET LOCAL default_order = 'ASC'", sink);
+  REQUIRE((TextOf(session, "SELECT current_setting('default_order')") == "ASC"));
+  sink.Reset();
+  session.SimpleQuery("COMMIT", sink);
+  REQUIRE(sink.ErrorSqlState().empty());
+  REQUIRE((TextOf(session, "SELECT current_setting('default_order')") == "DESC"));
+
+  session.SimpleQuery("RESET SESSION default_order", sink);
+  REQUIRE((TextOf(session, "SELECT current_setting('default_order')") == "ASCENDING"));
+  sink.Reset();
+  session.SimpleQuery("BEGIN", sink);
+  session.SimpleQuery("SET LOCAL default_order = 'ASC'", sink);
+  session.SimpleQuery("SET SESSION default_order = 'DESC'", sink);
+  sink.Reset();
+  session.SimpleQuery("COMMIT", sink);
+  REQUIRE(sink.ErrorSqlState().empty());
+  REQUIRE((TextOf(session, "SELECT current_setting('default_order')") == "DESC"));
+
+  session.SimpleQuery("RESET SESSION default_order", sink);
+  session.SimpleQuery("SET SESSION default_null_order = 'NULLS_FIRST'", sink);
+  REQUIRE((TextOf(session, "SELECT current_setting('default_null_order')") == "NULLS_FIRST"));
+  sink.Reset();
+  session.SimpleQuery("BEGIN", sink);
+  session.SimpleQuery("SET SESSION default_null_order = 'NULLS_LAST'", sink);
+  session.SimpleQuery("SET LOCAL default_null_order = 'NULLS_FIRST'", sink);
+  sink.Reset();
+  session.SimpleQuery("COMMIT", sink);
+  REQUIRE(sink.ErrorSqlState().empty());
+  REQUIRE((TextOf(session, "SELECT current_setting('default_null_order')") == "NULLS_LAST"));
+  session.SimpleQuery("RESET SESSION default_null_order", sink);
+
+  session.SimpleQuery("SET SESSION default_order = 'DESC'", sink);
+  REQUIRE((TextOf(session, "SELECT current_setting('default_order')") == "DESC"));
+  sink.Reset();
+  session.SimpleQuery("BEGIN", sink);
+  session.SimpleQuery("RESET default_order", sink);
+  session.SimpleQuery("SET LOCAL default_order = 'ASC'", sink);
+  sink.Reset();
+  session.SimpleQuery("COMMIT", sink);
+  REQUIRE(sink.ErrorSqlState().empty());
+  REQUIRE((TextOf(session, "SELECT current_setting('default_order')") == "ASCENDING"));
+
+  session.SimpleQuery("SET SESSION default_order = 'DESC'", sink);
+  sink.Reset();
+  session.SimpleQuery("BEGIN", sink);
+  session.SimpleQuery("SET LOCAL default_order = 'ASC'", sink);
+  session.SimpleQuery("RESET default_order", sink);
+  sink.Reset();
+  session.SimpleQuery("ROLLBACK", sink);
+  REQUIRE(sink.ErrorSqlState().empty());
+  REQUIRE((TextOf(session, "SELECT current_setting('default_order')") == "DESC"));
+  session.SimpleQuery("RESET SESSION default_order", sink);
+}

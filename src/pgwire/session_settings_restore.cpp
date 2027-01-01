@@ -96,6 +96,13 @@ void Session::RememberSessionLayerTransactionSetting(std::string_view setting,
   }
   if (local) {
     undo.local = true;
+    return;
+  }
+  const SessionLayerSnapshot current = CurrentSessionLayerSetting(connection_, setting);
+  if (current.available) {
+    undo.session_layer_updated = true;
+    undo.session_layer_updated_is_set = current.is_set;
+    undo.session_layer_updated_value = current.value;
   }
 }
 
@@ -108,8 +115,13 @@ void Session::RestoreTransactionSettings(bool rollback) {
       if (rollback || undo.local) {
         SessionLayerSnapshot previous;
         previous.available = true;
-        previous.is_set = undo.had_session_layer_value;
-        previous.value = undo.session_layer_value;
+        if (!rollback && undo.session_layer_updated) {
+          previous.is_set = undo.session_layer_updated_is_set;
+          previous.value = undo.session_layer_updated_value;
+        } else {
+          previous.is_set = undo.had_session_layer_value;
+          previous.value = undo.session_layer_value;
+        }
         RestoreSessionLayerSetting(connection_, entry.first, previous);
       }
       continue;
