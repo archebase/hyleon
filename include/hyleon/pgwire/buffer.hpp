@@ -16,10 +16,30 @@ public:
   explicit ProtocolError(const std::string& message) : std::runtime_error(message) {}
 };
 
-bool FitsWireCount(size_t count);
-bool FitsWireLength(size_t length);
-[[noreturn]] void ThrowWireCountExceeded(std::string_view what, size_t count);
-std::string WireLengthExceeded(std::string_view what, size_t length);
+constexpr size_t kMaxWireCount = static_cast<size_t>(INT16_MAX);
+constexpr size_t kMaxWireLength = static_cast<size_t>(INT32_MAX);
+
+inline bool FitsWireCount(size_t count) {
+  return count <= kMaxWireCount;
+}
+
+inline bool FitsWireLength(size_t length) {
+  return length <= kMaxWireLength;
+}
+
+inline std::string WireCountExceeded(std::string_view what, size_t count) {
+  return std::string(what) + " is " + std::to_string(count) + ", more than the " +
+         std::to_string(kMaxWireCount) + " the 16-bit count the wire protocol can carry";
+}
+
+inline std::string WireLengthExceeded(std::string_view what, size_t length) {
+  return std::string(what) + " is " + std::to_string(length) + " bytes, more than the " +
+         std::to_string(kMaxWireLength) + " the 4-byte signed length prefix can carry";
+}
+
+[[noreturn]] inline void ThrowWireCountExceeded(std::string_view what, size_t count) {
+  throw ProtocolError(WireCountExceeded(what, count));
+}
 
 class Buffer {
 public:
