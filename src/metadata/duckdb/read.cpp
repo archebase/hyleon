@@ -442,6 +442,23 @@ bool DuckdbMetadataStore::ReadTableById(int64_t table_id, TableInfo& table) {
   return ReadSingleTableRow(statement, table);
 }
 
+bool DuckdbMetadataStore::HasActiveWriter(int64_t table_id, const std::string& except_txid) {
+  const auto lease = Acquire();
+  DuckStatement statement(Slot(), kTransactionActiveParticipant);
+  statement.BindInt64(1, table_id);
+  statement.BindText(2, except_txid);
+  Require(statement, "check active writer");
+  return statement.Rows() > 0;
+}
+
+bool DuckdbMetadataStore::HasActiveWriterInCatalog(const std::string& catalog_name) {
+  const auto lease = Acquire();
+  DuckStatement statement(Slot(), kTransactionActiveParticipantInCatalog);
+  statement.BindText(1, catalog_name);
+  Require(statement, "check active catalog writer");
+  return statement.Rows() > 0;
+}
+
 bool DuckdbMetadataStore::ReadIndex(const std::string& name, IndexInfo& index) {
   DuckStatement statement(Slot(), kGetIndex);
   statement.BindText(1, name);

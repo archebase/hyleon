@@ -292,8 +292,15 @@ std::vector<::hyleon::metadata::TableInfo> LanceRegistryListDroppedTables(
                                                           const string& snapshot_id,
                                                           ::hyleon::metadata::TableInfo& result,
                                                           int64_t owner_id) {
-  return RegistryStore(catalog).ReplaceTable(schema_id, name, location, snapshot_id, result,
-                                             owner_id);
+  try {
+    return RegistryStore(catalog).ReplaceTable(schema_id, name, location, snapshot_id, result,
+                                               owner_id);
+  } catch (const ::hyleon::metadata::MetadataError& error) {
+    if (LanceIsMetadataConflict(error)) {
+      ThrowLanceCrossDatasetConflict();
+    }
+    throw;
+  }
 }
 
 ::hyleon::metadata::TableUpdateResult LanceRegistryRestoreTable(

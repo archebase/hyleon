@@ -135,6 +135,19 @@ int64_t LanceResolveTransactionTableVersion(ClientContext& context, Catalog& cat
   return manager->ResolveTableVersion(txid, table_id, store);
 }
 
+void LanceRequireNoActiveWriter(ClientContext& context, Catalog& catalog,
+                                ::hyleon::metadata::MetadataStore& store, int64_t table_id) {
+  auto* manager = TryTransactionManager<LanceTransactionManager>(context, catalog);
+  string except_txid;
+  if (manager != nullptr) {
+    const auto& transaction = Transaction::Get(context, catalog);
+    except_txid = manager->MetadataTxid(TransactionId(transaction), store);
+  }
+  if (store.HasActiveWriter(table_id, except_txid)) {
+    ThrowLanceCrossDatasetConflict();
+  }
+}
+
 void LanceAppendTableSnapshotOptions(ClientContext& context, const LanceTableEntry& table,
                                      vector<string>& option_keys, vector<string>& option_values) {
   auto* store = table.RegistryStore();

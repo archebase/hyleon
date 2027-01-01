@@ -252,6 +252,9 @@ void LanceDropIndexFunc(ClientContext& context, TableFunctionInput& data, DataCh
                          bind_data.schema, bind_data.table, "DROP INDEX");
   const string dataset_path = lance_entry.DatasetUri();
   auto& table_catalog = lance_entry.catalog;
+  if (bind_data.registry_backed && bind_data.table_id > 0) {
+    LanceRequireNoActiveWriter(context, table_catalog, store, bind_data.table_id);
+  }
   auto alter = LanceBeginTrackedTableAlter(context, lance_entry);
   auto dataset = OpenIndexDdlDataset(context, bind_data, "__lance_drop_index_table");
 

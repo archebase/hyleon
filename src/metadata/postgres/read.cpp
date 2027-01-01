@@ -342,6 +342,18 @@ bool PostgresMetadataStore::ReadTableById(int64_t table_id, TableInfo& table) {
   return ReadSingleTableRow(result, table);
 }
 
+bool PostgresMetadataStore::HasActiveWriter(int64_t table_id, const std::string& except_txid) {
+  const auto lease = Acquire();
+  auto result = Query(kTransactionActiveParticipant, {Number(table_id), Text(except_txid)});
+  return result.Rows() > 0;
+}
+
+bool PostgresMetadataStore::HasActiveWriterInCatalog(const std::string& catalog_name) {
+  const auto lease = Acquire();
+  auto result = Query(kTransactionActiveParticipantInCatalog, {Text(catalog_name)});
+  return result.Rows() > 0;
+}
+
 bool PostgresMetadataStore::ReadIndex(const std::string& name, IndexInfo& index) {
   auto result = Query(kGetIndex, {Text(name)});
   return ReadSingleIndexRow(result, index);

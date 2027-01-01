@@ -69,6 +69,8 @@
 
 #define HYLEON_METADATA_STORE_COMMON_PRIVATE_DECLARATIONS                                          \
   bool VisibleDatasetVersion(int64_t table_id, int64_t snapshot_tsn, int64_t& version) override;   \
+  bool HasActiveWriter(int64_t table_id, const std::string& except_txid) override;                 \
+  bool HasActiveWriterInCatalog(const std::string& catalog_name) override;                         \
   [[nodiscard]] MetadataBackend Backend() const override;                                          \
   int64_t NextCommitTsn();                                                                         \
   bool LookupCatalogSchema(int64_t catalog_id, const std::string& name, int64_t snapshot_tsn,      \

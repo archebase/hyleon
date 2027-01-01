@@ -132,6 +132,8 @@ public:
 
   bool HasOwnWrites(transaction_t txid);
 
+  string MetadataTxid(transaction_t txid, ::hyleon::metadata::MetadataStore& store);
+
   void AppendSnapshotOptions(transaction_t txid, int64_t table_id,
                              ::hyleon::metadata::MetadataStore& store, vector<string>& out_keys,
                              vector<string>& out_values);

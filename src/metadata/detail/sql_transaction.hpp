@@ -172,6 +172,21 @@ inline constexpr const char* kTransactionActiveBaseParticipant =
     "ON t.transaction_id = p.transaction_id WHERE p.table_id = $1 "
     "AND p.transaction_id <> $2 AND p.write_mode = 'base_write' "
     "AND t.state = 'PREPARED' LIMIT 1";
+inline constexpr const char* kTransactionActiveParticipant =
+    "SELECT 1 FROM hyleon_transaction_participant p JOIN hyleon_transaction t "
+    "ON t.transaction_id = p.transaction_id WHERE p.table_id = $1 "
+    "AND p.transaction_id <> $2 AND t.state = 'PREPARED' LIMIT 1";
+inline constexpr const char* kTransactionActiveParticipantByTable =
+    "SELECT 1 FROM hyleon_transaction_participant p JOIN hyleon_transaction t "
+    "ON t.transaction_id = p.transaction_id WHERE p.table_id = $1 "
+    "AND t.state = 'PREPARED' LIMIT 1";
+inline constexpr const char* kTransactionActiveParticipantInCatalog =
+    "SELECT 1 FROM hyleon_transaction_participant p "
+    "JOIN hyleon_transaction t ON t.transaction_id = p.transaction_id "
+    "JOIN hyleon_table tbl ON tbl.id = p.table_id "
+    "JOIN hyleon_schema sc ON sc.id = tbl.schema_id "
+    "JOIN hyleon_catalog c ON c.id = sc.catalog_id "
+    "WHERE c.name = $1 AND t.state = 'PREPARED' LIMIT 1";
 inline constexpr const char* kTransactionLockTableForBase =
     "SELECT id FROM hyleon_table WHERE id = $1 FOR UPDATE";
 inline constexpr const char* kTransactionLiveSchemaByName =
@@ -190,6 +205,9 @@ inline constexpr const char* kTransactionObjectVersionChangedAfterSnapshot =
     "((object_type = 'table' AND schema_id = $1) OR "
     "(object_type = 'schema' AND catalog_id = $2)) "
     "AND (valid_from_tsn > $3 OR (valid_to_tsn <> 0 AND valid_to_tsn > $3)) LIMIT 1";
+inline constexpr const char* kTransactionTableVersionChangedAfterSnapshot =
+    "SELECT 1 FROM hyleon_object_version WHERE object_type = 'table' AND object_id = $1 "
+    "AND valid_to_tsn <> 0 AND valid_to_tsn > $2 LIMIT 1";
 inline constexpr const char* kTransactionAllocateTableId = "SELECT nextval('hyleon_table_id_seq')";
 inline constexpr const char* kTransactionAllocateSchemaId =
     "SELECT nextval('hyleon_schema_id_seq')";

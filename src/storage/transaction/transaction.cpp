@@ -67,6 +67,13 @@ int64_t LanceTransactionManager::ResolveTableVersion(transaction_t txid, int64_t
   return ResolveTableVersionLocked(*state, table_id);
 }
 
+string LanceTransactionManager::MetadataTxid(transaction_t txid,
+                                             ::hyleon::metadata::MetadataStore& store) {
+  auto state = EnsureState(txid, store);
+  lock_guard<mutex> const guard(state->lock);
+  return state->md_txid;
+}
+
 bool LanceTransactionManager::HasOwnWrites(transaction_t txid) {
   auto state = FindState(txid);
   if (state == nullptr) {

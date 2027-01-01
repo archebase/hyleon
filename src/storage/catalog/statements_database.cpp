@@ -491,12 +491,24 @@ void HyleonDropDatabaseFunc(ClientContext& context, TableFunctionInput& data, Da
   }
   hyleon::auth::RequireSuperuser(context, "DROP DATABASE");
 
+  if (store.HasActiveWriterInCatalog(bind_data->name)) {
+    ThrowLanceCrossDatasetConflict();
+  }
+
   DatabaseManager::Get(context).DetachDatabase(context, Identifier(bind_data->name),
                                                OnEntryNotFound::RETURN_NULL);
+  ::hyleon::metadata::WriteResult dropped;
+  try {
+    dropped = store.DropCatalog(bind_data->name);
+  } catch (const ::hyleon::metadata::MetadataError& error) {
+    if (LanceIsMetadataConflict(error)) {
+      ThrowLanceCrossDatasetConflict();
+    }
+    throw;
+  }
   ::hyleon::metadata::RequireChanged(
-      store.DropCatalog(bind_data->name),
-      ::hyleon::metadata::WriteExpectation{::hyleon::metadata::WriteOp::Drop, "database",
-                                           bind_data->name});
+      dropped, ::hyleon::metadata::WriteExpectation{::hyleon::metadata::WriteOp::Drop, "database",
+                                                    bind_data->name});
 }
 
 struct HyleonRestoreDatabaseBindData final : public TableFunctionData {
