@@ -312,8 +312,7 @@ void McapStreamWriter::Write(const McapMessage& message) {
     chunk_records_.reserve(kChunkBytes + kMcapRecordPrefixBytes + kMessageHeaderBytes + 4096);
   }
   chunk_entries_.emplace_back(
-      channel_id, std::make_pair(log_time, static_cast<uint64_t>(ChunkRecords().size()) +
-                                               static_cast<uint64_t>(kMcapRecordPrefixBytes)));
+      channel_id, std::make_pair(log_time, static_cast<uint64_t>(ChunkRecords().size())));
   AppendMessageRecord(
       ChunkRecords(), channel_id, message.sequence_set ? message.sequence : McapSequence(sequence_),
       log_time, publish_time,
