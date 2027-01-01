@@ -44,3 +44,42 @@ TEST_CASE("append-only MemWAL UPDATE sees WAL increments over a base dataset",
   Execute(db, "UPDATE mw.public.base SET v = 'updated' WHERE id = 100");
   RequireRows(db, "SELECT id, v FROM mw.public.base WHERE id = 100", {"100|updated"});
 }
+
+TEST_CASE("append-only MemWAL UPDATE and DELETE leave another session's uncommitted append out",
+          "[mem_wal_index_update]") {
+  PlanFixture fixture("mem_wal_append_only_uncommitted_dml");
+  auto& writer = fixture.Db();
+  fixture.CreateRegistryDatabase("mw");
+  Execute(writer, "CREATE TABLE mw.public.t (id BIGINT, v VARCHAR)");
+  Execute(writer, "INSERT INTO mw.public.t VALUES (0, 'committed')");
+  auto peer = fixture.PeerConnection();
+  Execute(peer, "SET hyleon_metadata_backend = 'duckdb'");
+  Execute(peer, "SET hyleon_metadata_path = " + fixture.Quoted("metadata.duckdb"));
+  auto reader = fixture.PeerConnection();
+  Execute(reader, "SET hyleon_metadata_backend = 'duckdb'");
+  Execute(reader, "SET hyleon_metadata_path = " + fixture.Quoted("metadata.duckdb"));
+
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO mw.public.t VALUES (1, 'uncommitted')");
+  RequireRows(peer, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|committed"});
+  Execute(peer, "UPDATE mw.public.t SET v = 'changed' WHERE id = 0");
+  RequireRows(peer, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|changed"});
+  RequireRows(reader, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|changed"});
+  Execute(writer, "ROLLBACK");
+  RequireRows(reader, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|changed"});
+
+  Execute(peer, "INSERT INTO mw.public.t VALUES (2, 'keep')");
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO mw.public.t VALUES (3, 'uncommitted')");
+  Execute(peer, "DELETE FROM mw.public.t WHERE id = 2");
+  RequireRows(reader, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|changed"});
+  Execute(writer, "ROLLBACK");
+  RequireRows(reader, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|changed"});
+
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO mw.public.t VALUES (4, 'uncommitted')");
+  Execute(peer, "UPDATE mw.public.t SET v = 'latest' WHERE id = 0");
+  const auto conflict = ExecuteExpectError(writer, "COMMIT");
+  REQUIRE((conflict.find("40001") != std::string::npos));
+  RequireRows(reader, "SELECT id, v FROM mw.public.t ORDER BY id", {"0|latest"});
+}

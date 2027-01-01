@@ -732,7 +732,12 @@ fn delete_transaction_with_storage_options_inner(
             return finish_pending_delete(pending, out_transaction, out_deleted_rows);
         }
         mem_wal_dml::MemWalTableMode::AppendOnly => {
-            mem_wal_dml::compact_to_base(Arc::clone(&dataset), ErrorCode::DatasetDelete, "delete")?;
+            mem_wal_dml::compact_to_base(
+                Arc::clone(&dataset),
+                ErrorCode::DatasetDelete,
+                "delete",
+                internal.visibility,
+            )?;
             let mut latest_options = storage_options;
             latest_options.remove(LANCE_INTERNAL_VERSION_KEY);
             dataset = open_delete_target(path_str, latest_options, session)?;

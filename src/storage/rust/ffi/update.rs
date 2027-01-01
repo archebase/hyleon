@@ -333,6 +333,7 @@ fn rewrite_rows_update_transaction_inner(
                 Arc::clone(&dataset),
                 ErrorCode::DatasetUpdateOverwrite,
                 UPDATE_ENTRY,
+                internal.visibility,
             )?;
             let mut latest_options = storage_options;
             latest_options.remove(LANCE_INTERNAL_VERSION_KEY);
