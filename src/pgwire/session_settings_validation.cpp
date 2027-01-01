@@ -1,5 +1,7 @@
+#include "hyleon/auth/access_control.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/pgwire/session.hpp"
+#include "hyleon/pgwire/session_identity.hpp"
 
 #include <duckdb/main/client_config.hpp>
 #include <duckdb/main/client_context.hpp>
@@ -72,6 +74,13 @@ std::string Session::DisplayedSessionSetting(std::string_view name) const {
 }
 
 bool Session::SessionIsSuperuser() const {
+  if (connection_.context != nullptr) {
+    const auto* identity = ::hyleon::pgwire::FindSessionIdentity(*connection_.context);
+    if (identity != nullptr && identity->authenticated && !identity->admin &&
+        identity->role_id > 0) {
+      return ::hyleon::auth::IsSuperuser(*connection_.context);
+    }
+  }
   return hyleon::common::EqualFold(SessionSetting("is_superuser"), "on");
 }
 

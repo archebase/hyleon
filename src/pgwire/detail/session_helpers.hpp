@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "hyleon/auth/access_control.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/pgwire/protocol.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
@@ -23,7 +24,10 @@ inline bool CopyFileAccessAllowed(duckdb::ClientContext& context) {
   if (identity->authenticated && identity->role_id <= 0) {
     return true;
   }
-  return identity->authenticated && identity->superuser;
+  if (!identity->authenticated) {
+    return false;
+  }
+  return ::hyleon::auth::IsSuperuser(context);
 }
 
 inline bool IsDdlModifier(std::string_view word) {
