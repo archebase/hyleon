@@ -129,6 +129,14 @@ void PostgresMetadataStore::LockTableForBaseWrite(int64_t table_id) {
   (void)Query(kTransactionLockTableForBase, {Number(table_id)});
 }
 
+void PostgresMetadataStore::LockCommitSequence() {
+  (void)ExecuteWrite("ensure timestamp oracle", kTimestampOracleEnsure, {});
+  auto locked = Query(kTimestampOracleLock, {});
+  if (locked.Rows() == 0) {
+    throw MetadataError("metadata: timestamp oracle row is missing");
+  }
+}
+
 int64_t PostgresMetadataStore::AllocateTableId() {
   const auto lease = Acquire();
   auto rows = Query(kTransactionAllocateTableId, {});

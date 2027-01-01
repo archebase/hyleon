@@ -287,6 +287,8 @@ void DuckdbMetadataStore::SetParticipantWriteMode(const std::string& txid, int64
 
 void DuckdbMetadataStore::LockTableForBaseWrite([[maybe_unused]] int64_t table_id) {}
 
+void DuckdbMetadataStore::LockCommitSequence() {}
+
 int64_t DuckdbMetadataStore::AllocateTableId() {
   const auto lease = Acquire();
   DuckStatement rows(Slot(), kTransactionAllocateTableId);

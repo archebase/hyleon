@@ -156,6 +156,7 @@ struct TransactionLifecycle {
                             bool implicit_transaction, int64_t implicit_snapshot_tsn) {
     int64_t commit_tsn = 0;
     RunMetadataTransaction(backend, [&]() {
+      backend.LockCommitSequence();
       const auto now = NowIso8601();
       auto conflict = []() -> void { throw MetadataTransactionConflict(); };
       int64_t snapshot_tsn = 0;

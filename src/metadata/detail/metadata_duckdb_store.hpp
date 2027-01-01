@@ -127,6 +127,7 @@ public:
   explicit DuckdbMetadataStore(const MetadataConfig& config);
   HYLEON_METADATA_STORE_COMMON_PUBLIC_DECLARATIONS
   void LockTableForBaseWrite(int64_t table_id);
+  void LockCommitSequence();
 
 private:
   class ScopedConnection {

@@ -18,6 +18,8 @@
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/metadata/partition_commit.hpp"
 
+#include <libpq-fe.h>
+
 #include "duckdb.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/failure/transaction_failure.hpp"
@@ -26,6 +28,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -38,6 +41,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -2375,8 +2379,21 @@ void RunSwapVersionConflict(MetadataStore& store) {
   TableInfo second;
   REQUIRE((store.CreateTable(schema.id, "second", "/data/swap_conflict/second.lance", "s1",
                              second) == WriteResult::Changed));
+  const int64_t before_swap = store.CurrentCommitTsn();
   REQUIRE((store.SwapTables(first.id, second.id, first.version, second.version) ==
            TableUpdateResult::Updated));
+  const int64_t after_swap = store.CurrentCommitTsn();
+  TableInfo swapped;
+  REQUIRE(store.LookupCatalogTable(schema.id, "first", after_swap, swapped));
+  REQUIRE((swapped.id == second.id));
+  REQUIRE((swapped.location == "/data/swap_conflict/second.lance"));
+  REQUIRE(store.LookupCatalogTable(schema.id, "second", after_swap, swapped));
+  REQUIRE((swapped.id == first.id));
+  REQUIRE((swapped.location == "/data/swap_conflict/first.lance"));
+  REQUIRE(store.LookupCatalogTable(schema.id, "first", before_swap, swapped));
+  REQUIRE((swapped.id == first.id));
+  REQUIRE(store.LookupCatalogTable(schema.id, "second", before_swap, swapped));
+  REQUIRE((swapped.id == second.id));
   REQUIRE((store.SwapTables(first.id, second.id, first.version, second.version) ==
            TableUpdateResult::VersionConflict));
   TableInfo reread;
@@ -2384,6 +2401,28 @@ void RunSwapVersionConflict(MetadataStore& store) {
   REQUIRE((reread.version == first.version + 2));
   REQUIRE((store.SwapTables(first.id, second.id, first.version, second.version + 1) ==
            TableUpdateResult::VersionConflict));
+  REQUIRE((store.DropCatalog("swap_conflict") == WriteResult::Changed));
+  const int64_t dropped_at = store.CurrentCommitTsn();
+  REQUIRE(!store.LookupCatalogTable(schema.id, "first", dropped_at, swapped));
+  REQUIRE(!store.LookupCatalogTable(schema.id, "second", dropped_at, swapped));
+  SchemaInfo gone;
+  REQUIRE(!store.LookupCatalogSchema(catalog.id, "public", dropped_at, gone));
+  std::vector<TableInfo> listed;
+  store.ListCatalogTables(schema.id, dropped_at, listed);
+  REQUIRE(listed.empty());
+
+  CatalogInfo restored_catalog;
+  REQUIRE((store.RestoreCatalog("swap_conflict", std::nullopt, restored_catalog) ==
+           WriteResult::Changed));
+  const int64_t restored_at = store.CurrentCommitTsn();
+  TableInfo restored;
+  REQUIRE(store.LookupCatalogTable(schema.id, "first", restored_at, restored));
+  REQUIRE((restored.id == second.id));
+  REQUIRE(store.LookupCatalogTable(schema.id, "second", restored_at, restored));
+  REQUIRE((restored.id == first.id));
+  SchemaInfo restored_schema;
+  REQUIRE(store.LookupCatalogSchema(catalog.id, "public", restored_at, restored_schema));
+  REQUIRE((restored_schema.id == schema.id));
   REQUIRE((store.DropCatalog("swap_conflict") == WriteResult::Changed));
 }
 
@@ -4675,6 +4714,114 @@ void RunBackendsReadTheSameRows(const std::string& dsn) {
   std::filesystem::remove(duckdb_path.string() + ".wal");
 }
 
+void RunPostgresCommitSerialization(const std::string& dsn) {
+  std::cout << "  postgres commit serialization" << '\n';
+  Stamp("postgres commit serialization");
+  MetadataConfig config;
+  config.backend = MetadataBackend::Postgres;
+  config.dsn = dsn;
+  config.pool_size = 4;
+  auto store = ConnectPostgres(config);
+  store->Initialize();
+  switch (store->DropCatalog("pg_commit_race")) {
+    case WriteResult::Changed:
+    case WriteResult::Unchanged:
+    case WriteResult::Duplicate:
+    case WriteResult::NotFound:
+      break;
+  }
+
+  CatalogInfo catalog;
+  REQUIRE((store->CreateCatalog("pg_commit_race", "/data/pg_commit_race", CatalogStorage::Local,
+                                CatalogOwnership::Managed, "", catalog) == WriteResult::Changed));
+  SchemaInfo schema;
+  REQUIRE((store->CreateSchema(catalog.id, "public", "public", schema) == WriteResult::Changed));
+  TableInfo table;
+  REQUIRE((store->CreateTable(schema.id, "events", "/data/pg_commit_race/events.lance", "s1",
+                              table) == WriteResult::Changed));
+  const int64_t snapshot = store->CurrentCommitTsn();
+  const int64_t base_version = table.version;
+  ::hyleon::metadata::TransactionParticipant const first{
+      table.id, base_version, base_version + 1, table.location, true, "range-a", "modify_existing"};
+  ::hyleon::metadata::TransactionParticipant const second{
+      table.id, base_version, base_version + 1, table.location, true, "range-b", "modify_existing"};
+  store->PrepareTransaction("pg-commit-race-a", snapshot, {first});
+  store->PrepareTransaction("pg-commit-race-b", snapshot, {second});
+
+  PGconn* const locker = PQconnectdb(dsn.c_str());
+  REQUIRE((locker != nullptr));
+  REQUIRE((PQstatus(locker) == CONNECTION_OK));
+  PGresult* result = PQexec(locker, "BEGIN");
+  REQUIRE((PQresultStatus(result) == PGRES_COMMAND_OK));
+  PQclear(result);
+  result = PQexec(locker, "SELECT id FROM hyleon_timestamp_oracle WHERE id = 1 FOR UPDATE");
+  REQUIRE((PQresultStatus(result) == PGRES_TUPLES_OK));
+  REQUIRE((PQntuples(result) == 1));
+  PQclear(result);
+
+  std::atomic<int> succeeded{0};
+  std::atomic<int> conflicts{0};
+  std::atomic<int> failures{0};
+  auto commit = [&](const char* txid,
+                    const ::hyleon::metadata::TransactionParticipant& participant) {
+    try {
+      (void)store->CommitPreparedTransaction(txid, {participant});
+      succeeded++;
+    } catch (const MetadataError& error) {
+      if (error.sqlstate() == "40001") {
+        conflicts++;
+      } else {
+        failures++;
+      }
+    } catch (...) {
+      failures++;
+    }
+  };
+  std::thread first_thread(commit, "pg-commit-race-a", std::cref(first));
+  std::thread second_thread(commit, "pg-commit-race-b", std::cref(second));
+
+  PGconn* const observer = PQconnectdb(dsn.c_str());
+  REQUIRE((observer != nullptr));
+  REQUIRE((PQstatus(observer) == CONNECTION_OK));
+  bool saw_two_waiters = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline) {
+    PGresult* const waiting =
+        PQexec(observer, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'");
+    const bool counted = PQresultStatus(waiting) == PGRES_TUPLES_OK && PQntuples(waiting) == 1;
+    const int waiters = counted ? std::atoi(PQgetvalue(waiting, 0, 0)) : 0;
+    PQclear(waiting);
+    if (waiters >= 2) {
+      saw_two_waiters = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  result = PQexec(locker, "COMMIT");
+  const bool released = PQresultStatus(result) == PGRES_COMMAND_OK;
+  PQclear(result);
+  first_thread.join();
+  second_thread.join();
+  PQfinish(locker);
+  PQfinish(observer);
+
+  REQUIRE(saw_two_waiters);
+  REQUIRE(released);
+  REQUIRE((succeeded == 1));
+  REQUIRE((conflicts == 1));
+  REQUIRE((failures == 0));
+  int64_t version = 0;
+  REQUIRE(store->VisibleDatasetVersion(table.id, store->CurrentCommitTsn(), version));
+  REQUIRE((version == base_version + 1));
+  for (const char* const txid : {"pg-commit-race-a", "pg-commit-race-b"}) {
+    try {
+      (void)store->AbortPreparedTransaction(txid);
+    } catch (const MetadataError&) {
+    }
+  }
+  REQUIRE((store->DropCatalog("pg_commit_race") == WriteResult::Changed));
+}
+
 }
 
 #if defined(__linux__)
@@ -4910,6 +5057,16 @@ TEST_CASE("the contract holds on the postgres backend",
   Stamp("postgres.start");
   RunSuite(*store);
   Stamp("postgres.end");
+}
+
+TEST_CASE("the postgres backend serializes commits before conflict checks",
+          "[metadata_store][metadata_store_contract_postgres]") {
+  const std::optional<std::string> dsn = MetadataTestDsn();
+  if (!dsn.has_value() || dsn->empty()) {
+    WARN("set metadata.dsn in test-config.toml to exercise the postgres backend");
+    return;
+  }
+  RunPostgresCommitSerialization(*dsn);
 }
 
 TEST_CASE("the duckdb backend prepares each statement once",
