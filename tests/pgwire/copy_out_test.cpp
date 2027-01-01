@@ -304,6 +304,30 @@ TEST_CASE("a COPY to a file that fails mid-stream keeps the destination the stat
   REQUIRE((std::remove(path.c_str()) == 0 || errno == ENOENT));
 }
 
+TEST_CASE("a COPY to a file that cannot rename keeps the destination and removes the staging file",
+          "[pgwire_copy_out]") {
+  CopyOutFixture fixture("hyleon_copy_out_rename_failure");
+  auto session = fixture.Start();
+  const std::string path = "/tmp/hyleon_copy_out_rename_target";
+  std::filesystem::remove_all(path);
+  std::filesystem::create_directory(path);
+  {
+    std::ofstream keep(path + "/keep", std::ios::binary);
+    keep << "keep";
+  }
+
+  RecordingSink failed;
+  session->SimpleQuery("COPY (SELECT 1 AS only_value) TO '" + path + "' (FORMAT binary)", failed);
+  INFO(failed.ErrorMessage());
+  REQUIRE((failed.ErrorSqlState() == "58030"));
+  REQUIRE((failed.MessageCount('C') == 0));
+  REQUIRE((failed.ErrorMessage().find("could not write file") != std::string::npos));
+  REQUIRE((std::filesystem::is_directory(path)));
+  REQUIRE((ReadWholeFile(path + "/keep") == "keep"));
+  REQUIRE_FALSE(std::filesystem::exists(path + ".hyleon-copy-tmp"));
+  std::filesystem::remove_all(path);
+}
+
 TEST_CASE("a binary COPY to a file refuses a staging file another writer left in place",
           "[pgwire_copy_out]") {
   CopyOutFixture fixture("hyleon_copy_out_staged_file_left_in_place");
