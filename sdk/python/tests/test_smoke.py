@@ -57,3 +57,13 @@ def test_connection_closes_and_context_manager(tmp_path, library_path):
     assert connection.closed
     with pytest.raises(hyleon.HyleonError):
         connection.sql("SELECT 1")
+
+
+def test_zero_row_query_preserves_schema(local_connection):
+    table = local_connection.sql("SELECT 1 AS answer WHERE FALSE")
+    assert table.num_rows == 0
+    assert table.schema.names == ["answer"]
+    reader = local_connection.fetch_record_batch("SELECT 1 AS answer WHERE FALSE")
+    streamed = reader.read_all()
+    assert streamed.num_rows == 0
+    assert streamed.schema.names == ["answer"]

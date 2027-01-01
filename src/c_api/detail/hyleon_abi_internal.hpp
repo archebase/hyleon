@@ -57,6 +57,7 @@ struct hyleon_result {
   std::shared_ptr<hyleon_handle_state> state;
   duckdb_result result = {};
   bool finished = false;
+  bool emitted_batch = false;
 };
 
 struct hyleon_prepared {
