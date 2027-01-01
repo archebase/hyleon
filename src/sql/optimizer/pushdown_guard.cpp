@@ -183,9 +183,6 @@ bool LanceLikeOperatorOf(const string& name, LanceLikeOperatorFlags& out_flags) 
 }
 
 LancePushdownFunctionKind LancePushdownFunctionKindOf(const string& name) {
-  if (name == "lower" || name == "upper") {
-    return LancePushdownFunctionKind::CASE;
-  }
   if (name == "prefix" || name == "suffix" || name == "starts_with" || name == "ends_with" ||
       name == "contains") {
     return LancePushdownFunctionKind::PREFIX;
@@ -379,8 +376,6 @@ struct LancePushdownWalk {
     }
     auto name = fn.Function().GetName().GetIdentifierName();
     switch (LancePushdownFunctionKindOf(name)) {
-      case LancePushdownFunctionKind::CASE:
-        return WalkUnaryFunction(expr, children);
       case LancePushdownFunctionKind::PREFIX:
         return WalkPrefixFunction(expr, children);
       case LancePushdownFunctionKind::REGEXP:
@@ -413,13 +408,6 @@ struct LancePushdownWalk {
     return Walk(BoundBetweenExpression::Input(fn)) &&
            Walk(BoundBetweenExpression::LowerBound(fn)) &&
            Walk(BoundBetweenExpression::UpperBound(fn));
-  }
-
-  bool WalkUnaryFunction(const Expression& expr, const vector<unique_ptr<Expression>>& children) {
-    if (children.size() != 1) {
-      return Reject(expr, LancePushdownReject::SHAPE);
-    }
-    return Walk(*children[0]);
   }
 
   bool WalkPrefixFunction(const Expression& expr, const vector<unique_ptr<Expression>>& children) {
@@ -562,6 +550,9 @@ bool ExecValueHasOnlyReproducibleCasts(const Expression& expr) {
 
 bool ExecGroupExprIsPushdownable(const Expression& expr) {
   if (expr.HasParameter() || expr.IsVolatile()) {
+    return false;
+  }
+  if (!ExecValueHasOnlyReproducibleCasts(expr)) {
     return false;
   }
   if (!expr.CanThrow()) {

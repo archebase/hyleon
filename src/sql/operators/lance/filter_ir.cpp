@@ -279,19 +279,6 @@ bool TryBuildLanceFilterIRBetween(const BoundFunctionExpression& fn, string& res
   return TryEncodeLanceExprIRAnd(parts, result);
 }
 
-bool TryBuildLanceFilterIRCaseFunction(const string& name, const BoundFunctionExpression& fn,
-                                       string& result, const LanceFilterIRExprBuilder& build) {
-  const auto& children = fn.GetChildren();
-  if (children.size() != 1) {
-    return false;
-  }
-  string input;
-  if (!build(*children[0], input)) {
-    return false;
-  }
-  return TryEncodeLanceExprIRScalarFunction(name, vector<string>{std::move(input)}, result);
-}
-
 bool TryEncodeLanceFilterIRVarcharConstant(const Expression& expr, string& result) {
   string value;
   return LanceTryGetNonNullVarcharConstant(expr, value) &&
@@ -388,7 +375,7 @@ bool TryBuildLanceFilterIRLikeFunction([[maybe_unused]] const string& name,
   if (!LanceTryGetNonNullVarcharConstant(*children[1], pattern)) {
     return false;
   }
-  const bool has_escape = flags.has_escape;
+  bool has_escape = flags.has_escape;
   uint8_t escape_char = 0;
   if (has_escape) {
     string escape_value;
@@ -405,6 +392,18 @@ bool TryBuildLanceFilterIRLikeFunction([[maybe_unused]] const string& name,
       pattern = std::move(rewritten);
       escape_char = static_cast<uint8_t>('\\');
     }
+  } else if (pattern.find('\\') != string::npos) {
+    string rewritten;
+    rewritten.reserve(pattern.size() * 2);
+    for (const char ch : pattern) {
+      if (ch == '\\') {
+        rewritten.push_back('\\');
+      }
+      rewritten.push_back(ch);
+    }
+    pattern = std::move(rewritten);
+    has_escape = true;
+    escape_char = static_cast<uint8_t>('\\');
   }
   string pattern_ir;
   if (!TryEncodeLanceExprIRLiteral(Value(pattern), pattern_ir)) {
@@ -431,8 +430,6 @@ bool TryBuildLanceFilterIRFunction(const Expression& node, string& result,
   }
   auto name = fn.Function().GetName().GetIdentifierName();
   switch (LancePushdownFunctionKindOf(name)) {
-    case LancePushdownFunctionKind::CASE:
-      return TryBuildLanceFilterIRCaseFunction(name, fn, result, build);
     case LancePushdownFunctionKind::PREFIX:
       return TryBuildLanceFilterIRPrefixFunction(name, fn, result, build);
     case LancePushdownFunctionKind::REGEXP:

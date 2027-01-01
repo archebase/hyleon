@@ -572,7 +572,7 @@ TEST_CASE("one gate decides every predicate shape and reports each verdict",
       {"CASE WHEN id = 1 THEN 'x' ELSE 'y' END = 'x'", "case:shape", false, {"Alice"}},
       {"regexp_matches(s, 'a.c', 'i')", "regexp_matches:pushable", true, {"a.c", "aXc", "abc"}},
       {"s ILIKE 'A%'", "~~*:pushable", true, {"ALICE", "Alice", "a%", "a.c", "aXc", "abc"}},
-      {"upper(s) = 'ALICE'", "comparison:pushable", true, {"ALICE", "Alice"}},
+      {"upper(s) = 'ALICE'", "upper:function", false, {"ALICE", "Alice"}},
       {"NOT (s IS NULL)",
        "not:pushable",
        true,
@@ -594,6 +594,94 @@ TEST_CASE("one gate decides every predicate shape and reports each verdict",
         db, "SELECT s FROM ctl_pushdown_semantic_gate WHERE " + gate_case.predicate + " ORDER BY s",
         gate_case.rows);
   }
+}
+
+TEST_CASE("LIKE patterns without ESCAPE keep backslashes literal after pushdown",
+          "[explain_assertions]") {
+  PlanFixture fixture("pushdown_like_literal_backslash");
+  auto& db = fixture.Db();
+  const auto dataset = fixture.Quoted("like_literal_backslash.lance");
+
+  Execute(db,
+          R"(COPY (
+  SELECT * FROM (VALUES ('a%c'), ('a\c'), ('aXc'), ('a\%c')) t(s)
+) TO )" + dataset +
+              PlanFixture::LanceWriteOptions("overwrite"));
+
+  const std::string select = "SELECT s FROM " + dataset + " WHERE s ";
+  RequireRows(db, select + R"(LIKE '%a\%c%' ORDER BY s)", {"a\\%c", "a\\c"});
+  RequireRows(db, select + R"(ILIKE '%A\%C%' ORDER BY s)", {"a\\%c", "a\\c"});
+  RequireField(db, ExplainPlan(db, PlanKind::Physical, select + R"(LIKE '%a\%c%' ORDER BY s)"),
+               "Lance Pushdown Verdicts", "~~:pushable");
+  RequirePositiveField(db,
+                       ExplainPlan(db, PlanKind::Physical, select + R"(LIKE '%a\%c%' ORDER BY s)"),
+                       "Lance Pushed Filter Parts");
+}
+
+TEST_CASE("lower and upper filters stay in DuckDB and keep its Unicode case mapping",
+          "[explain_assertions]") {
+  PlanFixture fixture("pushdown_case_unicode");
+  auto& db = fixture.Db();
+  const auto dataset = fixture.Quoted("case_unicode.lance");
+  const std::string values =
+      "SELECT * FROM (VALUES ('"
+      "\xC4\xB0"
+      "'), ('i'), ('"
+      "\xC3\x9F"
+      "'), ('SS'), ('"
+      "\xE1\xBA\x9E"
+      "'), ('"
+      "\xCE\xA3"
+      "'), ('"
+      "\xCF\x83"
+      "'), ('"
+      "\xCF\x82"
+      "')) t(s)";
+  Execute(db, "COPY (" + values + ") TO " + dataset + PlanFixture::LanceWriteOptions("overwrite"));
+
+  const auto count_where = [&](const std::string& predicate) {
+    return ScalarCount(db, "SELECT count(*) FROM " + dataset + " WHERE " + predicate);
+  };
+  const auto query = [&](const std::string& predicate) {
+    return "SELECT s FROM " + dataset + " WHERE " + predicate + " ORDER BY s";
+  };
+  RequireRows(db, query("lower(s) = 'i'"), {"i", "\xC4\xB0"});
+  RequireRows(db,
+              query("upper(s) = '"
+                    "\xE1\xBA\x9E"
+                    "'"),
+              {"\xC3\x9F", "\xE1\xBA\x9E"});
+  RequireRows(db, query("upper(s) = 'SS'"), {"SS"});
+  REQUIRE((count_where("lower(s) = 'i'") == 2));
+  REQUIRE((count_where("upper(s) = '"
+                       "\xE1\xBA\x9E"
+                       "'") == 2));
+  REQUIRE((count_where("upper(s) = 'SS'") == 1));
+  for (const auto& predicate : {"lower(s) = 'i'", "upper(s) = 'SS'"}) {
+    RequireField(db, ExplainPlan(db, PlanKind::Physical, query(predicate)),
+                 "Lance Pushed Filter Parts", "0");
+  }
+}
+
+TEST_CASE("exec pushdown refuses a non-reproducible cast in GROUP BY", "[explain_assertions]") {
+  PlanFixture fixture("exec_pushdown_cast_group_fallback");
+  auto& db = fixture.Db();
+  const auto dataset = fixture.Quoted("cast_group_fallback.lance");
+  Execute(db,
+          R"(COPY (
+  SELECT TIMESTAMP '2020-01-01 00:00:00' AS ts, 1::BIGINT AS v
+  UNION ALL SELECT TIMESTAMP '2020-01-01 12:00:00', 2::BIGINT
+  UNION ALL SELECT TIMESTAMP '2020-01-02 00:00:00', 3::BIGINT
+) TO )" + dataset +
+              PlanFixture::LanceWriteOptions("overwrite"));
+
+  const std::string query =
+      "SELECT CAST(ts AS VARCHAR) AS t, count(*) AS c FROM " + dataset + " GROUP BY t ORDER BY t";
+  const auto plan = ExplainPlan(db, PlanKind::Physical, query);
+  const auto names = PlanFields(db, plan, "name");
+  REQUIRE((std::find(names.begin(), names.end(), "__LANCE_EXEC") == names.end()));
+  RequireRows(db, query,
+              {"2020-01-01 00:00:00|1", "2020-01-01 12:00:00|1", "2020-01-02 00:00:00|1"});
 }
 
 TEST_CASE("TPC-H Q1 is one Lance exec operator and returns the same groups",

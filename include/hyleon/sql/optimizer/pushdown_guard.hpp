@@ -66,7 +66,6 @@ bool LanceLikeOperatorOf(const string& name, LanceLikeOperatorFlags& out_flags);
 
 enum class LancePushdownFunctionKind : uint8_t {
   UNSUPPORTED = 0,
-  CASE,
   PREFIX,
   REGEXP,
   LIKE,
