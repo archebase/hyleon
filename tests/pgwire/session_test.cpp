@@ -2591,6 +2591,45 @@ TEST_CASE("a refused bind to the unnamed portal fails the extended protocol", "[
   REQUIRE((described.row_descriptions == 0));
 }
 
+TEST_CASE("a failed bind replacing the unnamed portal fails the extended protocol",
+          "[pgwire_session]") {
+  const CatalogDeployment deployment;
+
+  const auto session_owner =
+      StartSessionFor(deployment, "hyleon_unnamed_portal_decode_refused_test");
+  auto& session = *session_owner;
+  ExtendedClient client(session);
+
+  REQUIRE(client.Parse("", "SELECT $1::INTEGER AS v").empty());
+  ::hyleon::pgwire::BindMessage bind;
+  bind.portal = "";
+  bind.statement = "";
+  ::hyleon::pgwire::ParamValue text;
+  text.data = "7";
+  bind.params = {text};
+  RecordingSink first;
+  session.Bind(bind, first);
+  REQUIRE(first.ErrorSqlState().empty());
+
+  ::hyleon::pgwire::BindMessage malformed;
+  malformed.portal = "";
+  malformed.statement = "";
+  ::hyleon::pgwire::ParamValue truncated;
+  truncated.format = ::hyleon::pgwire::kFormatBinary;
+  truncated.data = "x";
+  malformed.params = {truncated};
+  RecordingSink refused;
+  session.Bind(malformed, refused);
+  REQUIRE((refused.ErrorSqlState() == "08P01"));
+  REQUIRE(session.ExtendedFailed());
+  RecordingSink synced;
+  session.Sync(synced);
+  REQUIRE_FALSE(session.ExtendedFailed());
+  REQUIRE(synced.ErrorSqlState().empty());
+  const auto executed = client.ExecuteAndFlush("");
+  REQUIRE((executed.sqlstate == "34000"));
+}
+
 TEST_CASE("a session refuses an out-of-range binary timestamp at bind time", "[pgwire_session]") {
   CatalogDeployment deployment;
   REQUIRE(Run(deployment, "CREATE TABLE hyleon.main.bind_range_target(ts TIMESTAMP)"));
@@ -2900,6 +2939,50 @@ TEST_CASE("extended protocol refuses an ALL settings statement with words after 
   RunExtended(client, session, discarded, "ext_all_words_discard", "DISCARD ALL;");
   REQUIRE(discarded.ErrorSqlState().empty());
   REQUIRE((discarded.CommandTag() == "DISCARD ALL"));
+}
+
+TEST_CASE("extended protocol non-row statements emit one CommandComplete", "[pgwire_session]") {
+  const CatalogDeployment deployment;
+  const auto session_owner = StartSessionFor(deployment, "hyleon_extended_single_complete_test");
+  auto& session = *session_owner;
+  ExtendedClient client(session);
+
+  REQUIRE(
+      client.Parse("create_stmt", "CREATE TABLE hyleon.main.extended_single_complete (a INTEGER)")
+          .empty());
+  REQUIRE(client.Bind("create_portal", "create_stmt").empty());
+  ::hyleon::pgwire::ExecuteMessage execute;
+  execute.portal = "create_portal";
+  RecordingSink created;
+  session.Execute(execute, created);
+  session.Sync(created);
+  INFO(created.MessageKinds());
+  REQUIRE(created.ErrorSqlState().empty());
+  REQUIRE((created.MessageKinds() == "CZ"));
+  REQUIRE((created.CommandTags() == std::vector<std::string>{"CREATE TABLE"}));
+
+  REQUIRE(client.Parse("begin_stmt", "BEGIN").empty());
+  REQUIRE(client.Bind("begin_portal", "begin_stmt").empty());
+  execute.portal = "begin_portal";
+  RecordingSink begun;
+  session.Execute(execute, begun);
+  session.Sync(begun);
+  INFO(begun.MessageKinds());
+  REQUIRE(begun.ErrorSqlState().empty());
+  REQUIRE((begun.MessageKinds() == "CZ"));
+  REQUIRE((begun.CommandTags() == std::vector<std::string>{"BEGIN"}));
+  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxInTransaction));
+
+  REQUIRE(client.Parse("commit_stmt", "COMMIT").empty());
+  REQUIRE(client.Bind("commit_portal", "commit_stmt").empty());
+  execute.portal = "commit_portal";
+  RecordingSink committed;
+  session.Execute(execute, committed);
+  session.Sync(committed);
+  INFO(committed.MessageKinds());
+  REQUIRE(committed.ErrorSqlState().empty());
+  REQUIRE((committed.MessageKinds() == "CZ"));
+  REQUIRE((committed.CommandTags() == std::vector<std::string>{"COMMIT"}));
 }
 
 TEST_CASE("extended protocol SET LOCAL ends with the transaction", "[pgwire_session]") {
