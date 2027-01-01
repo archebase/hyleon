@@ -86,4 +86,28 @@ TEST_CASE("an access unit delimiter does not become an access unit", "[video_gop
   }
 }
 
+TEST_CASE("an access unit delimiter does not become a GOP frame", "[video_gop_split]") {
+  const auto sample = SampleH264();
+  const auto units = SplitH264AccessUnits(sample);
+  REQUIRE(!units.empty());
+  const string delimiter("\x00\x00\x01\x09\xf0", 5);
+  string with_delimiters;
+  for (const auto& unit : units) {
+    with_delimiters += delimiter;
+    with_delimiters += unit.data;
+  }
+  for (const int32_t limit : {20, 1}) {
+    const auto plain = SplitH264Gops(sample, limit);
+    const auto delimited = SplitH264Gops(with_delimiters, limit);
+    REQUIRE((delimited.size() == plain.size()));
+    for (size_t index = 0; index < plain.size(); index++) {
+      INFO("limit=" << limit << " gop=" << index);
+      REQUIRE((delimited[index].frame_count == plain[index].frame_count));
+      REQUIRE((delimited[index].first_frame == plain[index].first_frame));
+      REQUIRE((delimited[index].starts_with_key_frame == plain[index].starts_with_key_frame));
+      REQUIRE(!delimited[index].segment.empty());
+    }
+  }
+}
+
 }

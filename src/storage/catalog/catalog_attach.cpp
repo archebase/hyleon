@@ -156,6 +156,7 @@ public:
     auto entry = make_uniq<LanceTableEntry>(
         catalog, schema, info, MakeDirectoryDatasetConfig(entry_name, std::move(dataset_uri)));
     entry->SetCoercedColumnNames(std::move(coerced));
+    LanceApplyTableCommentMetadata(dataset.Handle(), *entry);
     return unique_ptr_cast<LanceTableEntry, CatalogEntry>(std::move(entry));
   }
 
@@ -360,7 +361,9 @@ public:
       vector<string> coerced;
       LancePopulateColumnsFromDataset(context, dataset.Handle(), info.columns, &info.constraints,
                                       &coerced);
-      return MakeNamespaceEntry(table_id, std::move(info), std::move(coerced));
+      auto entry = MakeNamespaceEntry(table_id, std::move(info), std::move(coerced));
+      LanceApplyTableCommentMetadata(dataset.Handle(), *entry);
+      return entry;
     }
 
     if (!unresolved_error.empty()) {

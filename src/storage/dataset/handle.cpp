@@ -595,8 +595,9 @@ void LancePersistConstraints(void* dataset, const vector<unique_ptr<Constraint>>
   if (text.empty()) {
     return;
   }
+  const string stored = EncodeLanceMetadataValue(text);
   if (lance_dataset_update_schema_metadata(dataset, kLanceSchemaConstraintsMetadataKey,
-                                           text.c_str()) != 0) {
+                                           stored.c_str()) != 0) {
     throw IOException("Failed to store the table constraints in the Lance dataset: " + text +
                       LanceFormatErrorSuffix());
   }
@@ -644,8 +645,9 @@ string LanceCommentText(const Value& comment) {
 }
 void LanceUpdateTableComment(void* dataset, const string& display_uri, const Value& comment) {
   const string text = LanceCommentText(comment);
-  const int32_t rc = lance_dataset_update_table_metadata(dataset, kLanceCommentMetadataKey,
-                                                         comment.IsNull() ? nullptr : text.c_str());
+  const string stored = EncodeLanceMetadataValue(text);
+  const int32_t rc = lance_dataset_update_table_metadata(
+      dataset, kLanceCommentMetadataKey, comment.IsNull() ? nullptr : stored.c_str());
   if (rc != 0) {
     throw IOException("Failed to update table comment in Lance dataset: " + display_uri +
                       LanceFormatErrorSuffix());
@@ -655,8 +657,10 @@ void LanceUpdateTableComment(void* dataset, const string& display_uri, const Val
 void LanceUpdateColumnComment(void* dataset, const string& display_uri, const string& column,
                               const Value& comment) {
   const string text = LanceCommentText(comment);
-  const int32_t rc = lance_dataset_update_field_metadata(
-      dataset, column.c_str(), kLanceCommentMetadataKey, comment.IsNull() ? nullptr : text.c_str());
+  const string stored = EncodeLanceMetadataValue(text);
+  const int32_t rc =
+      lance_dataset_update_field_metadata(dataset, column.c_str(), kLanceCommentMetadataKey,
+                                          comment.IsNull() ? nullptr : stored.c_str());
   if (rc != 0) {
     throw IOException("Failed to update column comment in Lance dataset: " + display_uri +
                       LanceFormatErrorSuffix());

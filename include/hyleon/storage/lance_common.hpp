@@ -306,6 +306,10 @@ string LanceQualifiedNameText(const QualifiedName& name);
 
 unordered_map<string, string> LanceParseMetadataTsv(const char* ptr, const string& what);
 
+string EncodeLanceMetadataValue(const string& value);
+
+string DecodeLanceMetadataValue(const string& value);
+
 LanceNamedFieldStats* LanceListNamedFieldStats(void* dataset, size_t& count);
 
 LanceFragmentStats* LanceListFragmentStats(void* dataset, size_t& count);
