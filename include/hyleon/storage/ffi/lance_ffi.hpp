@@ -427,6 +427,18 @@ int32_t lance_dataset_apply_index_change(void* dataset, const char* index_name, 
                                          const char* options_json, const uint64_t* fragment_ids,
                                          size_t fragment_ids_len, char** out_metrics_json);
 
+int32_t lance_dataset_fragment_ids_json(void* dataset, char** out_json);
+int32_t lance_dataset_build_index_fragment(void* dataset, const char* index_name,
+                                           const char* column, const char* index_type,
+                                           const char* params_json, uint64_t fragment_id,
+                                           uint8_t replace, uint8_t train,
+                                           char** out_result_json);
+int32_t lance_dataset_commit_index_fragments(void* dataset, const char* index_name,
+                                             const char* column, const char* index_type,
+                                             const char* params_json, uint8_t replace,
+                                             const char* fragments_json,
+                                             char** out_metrics_json);
+
 void lance_free_batch(void* batch);
 int32_t lance_batch_to_arrow(void* batch, ArrowArray* out_array, ArrowSchema* out_schema);
 }

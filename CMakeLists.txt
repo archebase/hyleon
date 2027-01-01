@@ -31,6 +31,7 @@ set(z_vcpkg_curl_libraries_warning_issued
     CACHE INTERNAL "Suppress the vcpkg curl wrapper advisory")
 
 add_subdirectory(src/common)
+add_subdirectory(src/dag)
 add_subdirectory(src/metadata)
 add_subdirectory(src/pgwire)
 

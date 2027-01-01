@@ -36,6 +36,7 @@
 #include "hyleon/storage/ffi/arrow_compat.hpp"
 #include "hyleon/storage/index/index_ddl.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
+#include "hyleon/storage/index/index_serverless.hpp"
 #include "hyleon/storage/index/index_list.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
@@ -341,6 +342,8 @@ ParserExtension LanceIndexParserExtension() {
 void RegisterLanceIndex([[maybe_unused]] DBConfig& config, ExtensionLoader& loader) {
   hyleon::sql::InstallStatementParserExtension(
       hyleon::sql::StatementParserExtension(LanceIndexPlan), LanceIndexPlan);
+
+  hyleon::storage::RegisterServerlessIndexTaskHandlers();
 
   RegisterLanceIndexListFunctions(loader);
 }

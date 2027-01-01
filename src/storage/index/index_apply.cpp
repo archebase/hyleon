@@ -18,6 +18,9 @@
 #include "hyleon/common/json/json_support.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/whitespace.hpp"
+#include "hyleon/dag/submit.hpp"
+#include "hyleon/dag/v1/plan.pb.h"
+#include "hyleon/scenario/add_index/v1/add_index.pb.h"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
@@ -31,7 +34,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <random>
 #include <utility>
 
 using namespace ::duckdb;
@@ -46,6 +51,47 @@ using ::hyleon::metadata::CatalogInfo;
 using ::hyleon::metadata::IndexInfo;
 using ::hyleon::metadata::SchemaInfo;
 using ::hyleon::metadata::TableInfo;
+
+string GeneratePlanIdLocal() {
+  static thread_local std::mt19937_64 rng(std::random_device{}());
+  std::uniform_int_distribution<uint64_t> dist;
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%016llx-%016llx",
+                static_cast<unsigned long long>(dist(rng)),
+                static_cast<unsigned long long>(dist(rng)));
+  return buffer;
+}
+
+void SetStringProperty(google::protobuf::Struct* props, const string& key, const string& value) {
+  (*props->mutable_fields())[key].set_string_value(value);
+}
+
+void SetBoolProperty(google::protobuf::Struct* props, const string& key, bool value) {
+  (*props->mutable_fields())[key].set_bool_value(value);
+}
+
+void SetNumberProperty(google::protobuf::Struct* props, const string& key, double value) {
+  (*props->mutable_fields())[key].set_number_value(value);
+}
+
+::hyleon::dag::v1::ExchangeSpec MakeGatherExchangeSpec(const string& exchange_id,
+                                                       const string& table_text) {
+  ::hyleon::dag::v1::ExchangeSpec spec;
+  spec.set_exchange_id(exchange_id);
+  spec.set_kind(::hyleon::dag::v1::EXCHANGE_KIND_GATHER);
+  spec.mutable_partitioning()->set_type(::hyleon::dag::v1::PARTITIONING_UNPARTITIONED);
+  spec.set_delivery(::hyleon::dag::v1::EXCHANGE_DELIVERY_MATERIALIZE);
+  spec.set_barrier(true);
+  spec.set_transport(::hyleon::dag::v1::EXCHANGE_TRANSPORT_ARROW_FLIGHT);
+  spec.set_from_stage("stage_1");
+  spec.set_to_stage("stage_2");
+  auto* destination = spec.add_destinations();
+  destination->set_stage_id("stage_2");
+  destination->set_task_index(0);
+  destination->set_partition_index(0);
+  (void)table_text;
+  return spec;
+}
 
 string IndexColumnsJsonOne(const string& column) {
   return ::hyleon::common::JsonQuotedArray(vector<string>{column});
@@ -394,6 +440,208 @@ OperatorResultType LanceIndexApplyInOut([[maybe_unused]] ExecutionContext& conte
   return OperatorResultType::NEED_MORE_INPUT;
 }
 
+void SubmitServerlessIndex(ClientContext& context, const LanceIndexApplyBindData& bind_data,
+                           LanceTableEntry* table, const TableInfo& table_row,
+                           int64_t snapshot_tsn, string& out_mode, string& out_target,
+                           string& out_metrics) {
+  string display_uri;
+  LanceInvalidateDatasetCacheForTable(context, *table);
+  auto dataset = LanceOpenTableDataset(context, *table, display_uri, false);
+  if (!dataset) {
+    throw IOException("Failed to open Lance dataset for serverless CREATE INDEX" +
+                      LanceFormatErrorSuffix());
+  }
+  out_mode = bind_data.mode;
+  out_target = display_uri;
+  if (bind_data.no_op) {
+    out_metrics = "{}";
+    return;
+  }
+  if (bind_data.mode != "create") {
+    throw NotImplementedException(
+        "Serverless Add Index currently supports mode=create only (requested mode=%s)",
+        bind_data.mode.c_str());
+  }
+  char* fragments_json = nullptr;
+  const auto fragment_rc = lance_dataset_fragment_ids_json(dataset.Handle(), &fragments_json);
+  if (fragment_rc != 0) {
+    throw IOException("Failed to list fragments for serverless CREATE INDEX" +
+                      LanceFormatErrorSuffix());
+  }
+  string fragment_text = fragments_json != nullptr ? LanceTakeFfiString(fragments_json) : "[]";
+  duckdb_yyjson::yyjson_read_err json_error{};
+  JSONDocument fragment_doc =
+      JSONDocument::Parse(fragment_text, duckdb_yyjson::YYJSON_READ_NOFLAG, json_error);
+  if (!fragment_doc) {
+    throw IOException("Fragment list is invalid JSON: %s", FormatJSONError(json_error));
+  }
+  ::hyleon::scenario::add_index::v1::AddIndexPlanSpec spec;
+  spec.set_catalog(bind_data.catalog);
+  spec.set_schema(bind_data.schema);
+  spec.set_table(bind_data.table);
+  spec.set_index_name(bind_data.index_name);
+  spec.set_column(bind_data.column);
+  spec.set_index_type(bind_data.index_type);
+  spec.set_params_json(bind_data.params_json);
+  spec.set_options_json(bind_data.options_json);
+  spec.set_mode(bind_data.mode);
+  spec.set_replace(bind_data.replace);
+  spec.set_if_not_exists(bind_data.if_not_exists);
+  spec.set_table_id(table_row.id);
+  spec.set_base_dataset_version(lance_dataset_version(dataset.Handle()));
+
+  ::hyleon::dag::v1::DistributedPlan plan;
+  const string plan_id = GeneratePlanIdLocal();
+  plan.set_plan_id(plan_id);
+  plan.set_plan_kind(::hyleon::dag::v1::PLAN_KIND_ADD_INDEX);
+  plan.set_scenario_spec_type_url("type.googleapis.com/hyleon.scenario.add_index.v1.AddIndexPlanSpec");
+  spec.SerializeToString(plan.mutable_scenario_spec());
+  const string table_text = bind_data.catalog + "." + bind_data.schema + "." + bind_data.table;
+  const string plan_suffix = plan_id.substr(0, 8) + plan_id.substr(plan_id.size() > 4 ? plan_id.size() - 4 : 0);
+  const string exchange_id = "ex_0_" + plan_suffix;
+  const auto exchange_spec = MakeGatherExchangeSpec(exchange_id, table_text);
+
+  auto* stage1 = plan.add_stages();
+  stage1->set_plan_id(plan_id);
+  stage1->set_stage_id("stage_1");
+  stage1->set_stage_no(1);
+  stage1->set_plan_kind(::hyleon::dag::v1::PLAN_KIND_ADD_INDEX);
+  stage1->set_stage_kind(::hyleon::dag::v1::STAGE_KIND_EXECUTE);
+  stage1->set_name("build_index_fragments");
+  {
+    auto* local = stage1->add_inputs();
+    local->set_exchange_id("frag_" + plan_suffix);
+    local->set_kind(::hyleon::dag::v1::EXCHANGE_KIND_LOCAL);
+    local->mutable_partitioning()->set_type(::hyleon::dag::v1::PARTITIONING_FRAGMENT);
+    local->mutable_partitioning()->add_expressions("fragment_id");
+    local->set_delivery(::hyleon::dag::v1::EXCHANGE_DELIVERY_STREAM);
+    local->set_barrier(false);
+    local->set_from_stage("stage_1");
+    local->set_to_stage("stage_1");
+  }
+  *stage1->add_outputs() = exchange_spec;
+  {
+    auto* dag = stage1->mutable_operator_dag();
+    dag->set_root_operator_id("op_exchange_writer");
+    auto* writer = dag->add_nodes();
+    writer->set_id("op_exchange_writer");
+    writer->set_name("ExchangeWriter");
+    SetStringProperty(writer->mutable_properties(), "exchange_id", exchange_id);
+    SetStringProperty(writer->mutable_properties(), "kind", "GATHER");
+    SetStringProperty(writer->mutable_properties(), "partitioning", "UNPARTITIONED");
+    SetStringProperty(writer->mutable_properties(), "transport", "arrow_flight");
+    SetStringProperty(writer->mutable_properties(), "delivery", "materialize");
+    SetBoolProperty(writer->mutable_properties(), "barrier", true);
+    auto* build = dag->add_nodes();
+    build->set_id("op_index_build");
+    build->set_name("LanceIndexBuild");
+    SetStringProperty(build->mutable_properties(), "index", bind_data.index_name);
+    SetStringProperty(build->mutable_properties(), "type", bind_data.index_type);
+    SetStringProperty(build->mutable_properties(), "column", bind_data.column);
+    auto* source = dag->add_nodes();
+    source->set_id("op_fragment_source");
+    source->set_name("FragmentSource");
+    SetStringProperty(source->mutable_properties(), "table", table_text);
+    SetNumberProperty(source->mutable_properties(), "snapshot_version",
+                      static_cast<double>(lance_dataset_version(dataset.Handle())));
+    auto* edge1 = dag->add_edges();
+    edge1->set_from("op_exchange_writer");
+    edge1->set_to("op_index_build");
+    auto* edge2 = dag->add_edges();
+    edge2->set_from("op_index_build");
+    edge2->set_to("op_fragment_source");
+  }
+  vector<string> fragment_task_ids;
+  ForEachJSONArrayItem(fragment_doc.Root(), [&](duckdb_yyjson::yyjson_val* item) {
+    const auto fragment_id = TryReadJSONInt64(JSONField(item, "fragment_id"));
+    if (!fragment_id.has_value() || *fragment_id < 0) {
+      throw IOException("Fragment list contains an invalid fragment_id");
+    }
+    const string task_id = "stage_1_f" + std::to_string(*fragment_id) + "_" + plan_suffix;
+    fragment_task_ids.push_back(task_id);
+    auto* task = stage1->add_tasks();
+    task->set_task_id(task_id);
+    task->set_operator_name("LanceIndexBuild");
+    task->set_partition_key(std::to_string(*fragment_id));
+    ::hyleon::scenario::add_index::v1::FragmentIndexTaskParams params;
+    *params.mutable_spec() = spec;
+    params.set_fragment_id(static_cast<uint64_t>(*fragment_id));
+    task->mutable_params()->PackFrom(params);
+  });
+  if (fragment_task_ids.empty()) {
+    throw InvalidInputException("Serverless CREATE INDEX found no fragments to index");
+  }
+
+  auto* stage2 = plan.add_stages();
+  stage2->set_plan_id(plan_id);
+  stage2->set_stage_id("stage_2");
+  stage2->set_stage_no(2);
+  stage2->set_plan_kind(::hyleon::dag::v1::PLAN_KIND_ADD_INDEX);
+  stage2->set_stage_kind(::hyleon::dag::v1::STAGE_KIND_FINALIZE);
+  stage2->set_name("finalize_index");
+  stage2->add_depends_on_stage_ids("stage_1");
+  *stage2->add_inputs() = exchange_spec;
+  {
+    auto* dag = stage2->mutable_operator_dag();
+    dag->set_root_operator_id("op_index_finalize");
+    auto* finalize = dag->add_nodes();
+    finalize->set_id("op_index_finalize");
+    finalize->set_name("LanceIndexFinalize");
+    SetStringProperty(finalize->mutable_properties(), "index", bind_data.index_name);
+    SetStringProperty(finalize->mutable_properties(), "type", bind_data.index_type);
+    SetStringProperty(finalize->mutable_properties(), "phases", "FinalizeIndex -> CommitIndex");
+    SetStringProperty(finalize->mutable_properties(), "transaction", "metadata");
+    auto* reader = dag->add_nodes();
+    reader->set_id("op_exchange_reader");
+    reader->set_name("ExchangeReader");
+    SetStringProperty(reader->mutable_properties(), "exchange_id", exchange_id);
+    SetStringProperty(reader->mutable_properties(), "kind", "GATHER");
+    SetStringProperty(reader->mutable_properties(), "partitioning", "UNPARTITIONED");
+    SetStringProperty(reader->mutable_properties(), "transport", "arrow_flight");
+    SetStringProperty(reader->mutable_properties(), "from_stage", "stage_1");
+    auto* edge = dag->add_edges();
+    edge->set_from("op_index_finalize");
+    edge->set_to("op_exchange_reader");
+  }
+  auto* finalize_task = stage2->add_tasks();
+  finalize_task->set_task_id("stage_2_finalize_" + plan_suffix);
+  finalize_task->set_operator_name("LanceIndexFinalize");
+  ::hyleon::scenario::add_index::v1::FinalizeIndexTaskParams finalize_params;
+  *finalize_params.mutable_spec() = spec;
+  finalize_params.mutable_fragment_task_ids()->Add(fragment_task_ids.begin(), fragment_task_ids.end());
+  finalize_task->mutable_params()->PackFrom(finalize_params);
+
+  string plan_proto;
+  plan.SerializeToString(&plan_proto);
+  ::hyleon::dag::PlanSubmitRequest request;
+  request.plan_proto = std::move(plan_proto);
+  request.command = "CREATE INDEX";
+  request.sql_text = "CREATE INDEX " + bind_data.index_name + " ON " + table_text + " USING " +
+                     bind_data.index_type + " (" + bind_data.column + ")";
+  request.table_catalog = bind_data.catalog;
+  request.table_schema = bind_data.schema;
+  request.table_name = bind_data.table;
+  request.table_id = table_row.id;
+  request.base_dataset_version = lance_dataset_version(dataset.Handle());
+  request.base_tsn = snapshot_tsn;
+  const auto submitted = ::hyleon::dag::SubmitPlan(request);
+  if (!submitted.ok) {
+    if (submitted.error_sqlstate == "40001") {
+      throw SerializationException("Index \"%s\" changed concurrently: retry CREATE INDEX: %s",
+                                   bind_data.index_name.c_str(), submitted.error_message.c_str());
+    }
+    throw IOException("Serverless CREATE INDEX failed: %s", submitted.error_message.c_str());
+  }
+  out_metrics = submitted.metrics_json.empty() ? "{}" : submitted.metrics_json;
+  LanceInvalidateDatasetCacheForTable(context, *table);
+  try {
+    if (context.transaction.IsAutoCommit()) {
+      LanceRefreshAutoCommitSnapshot(context, table->catalog, *table->RegistryStore());
+    }
+  } catch (...) {
+  }
+}
+
 void ExecuteIndexApply(ClientContext& context, const LanceIndexApplyBindData& bind_data,
                        const vector<uint64_t>& fragment_ids, string& out_mode, string& out_target,
                        string& out_metrics) {
@@ -416,6 +664,11 @@ void ExecuteIndexApply(ClientContext& context, const LanceIndexApplyBindData& bi
   const auto snapshot_tsn = LanceEnsureTransactionSnapshot(context, table->catalog, store);
   const string dataset_path = table->DatasetUri();
   auto& table_catalog = table->catalog;
+  if (::hyleon::dag::HasPlanSubmitter()) {
+    SubmitServerlessIndex(context, bind_data, table, table_row, snapshot_tsn, out_mode, out_target,
+                          out_metrics);
+    return;
+  }
   auto alter = LanceBeginTrackedTableAlter(context, *table);
 
   string display_uri;

@@ -75,6 +75,7 @@ hyleon_add_domain_library(hyleon_storage
     "${CMAKE_SOURCE_DIR}/src/storage/index/index_incremental.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/index/index_list.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/index/index_metadata.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/index/index_serverless.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/index/search.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/index/search_fts.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/index/search_vector.cpp"
@@ -97,7 +98,7 @@ hyleon_add_domain_library(hyleon_storage
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/transaction_state.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/update.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/write.cpp")
-target_link_libraries(hyleon_storage PUBLIC hyleon_metadata hyleon_pgwire hyleon_types hyleon_sql_parser_core OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries(hyleon_storage PUBLIC hyleon_metadata hyleon_pgwire hyleon_types hyleon_sql_parser_core hyleon_dag_core OpenSSL::SSL OpenSSL::Crypto)
 
 hyleon_add_domain_library(hyleon_sql_functions
     "${CMAKE_SOURCE_DIR}/src/sql/functions/ai/ai_image_arguments.cpp"
@@ -255,6 +256,12 @@ install(
 
 install(
   TARGETS hyleon_metadata hyleon_common hyleon_pgwire hyleon_duckdb_headers
+  EXPORT "${DUCKDB_EXPORT_SET}"
+  LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
+  ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
+
+install(
+  TARGETS hyleon_dag_proto hyleon_dag_core
   EXPORT "${DUCKDB_EXPORT_SET}"
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")

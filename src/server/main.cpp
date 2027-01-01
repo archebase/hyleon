@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -15,7 +16,11 @@
 #include "hyleon/pgwire/server_diagnostics.hpp"
 #include "hyleon/server/arguments.hpp"
 #include "hyleon/server/config.hpp"
+#include "hyleon/server/dag_coordinator.hpp"
+#include "hyleon/server/dag_store.hpp"
+#include "hyleon/server/dag_worker.hpp"
 #include "hyleon/server/engine.hpp"
+#include "hyleon/dag/submit.hpp"
 
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
@@ -111,10 +116,6 @@ int ServeUntilStopped(::hyleon::pgwire::PgWireServer& server) {
 }
 
 int RunCoordinator(::hyleon::server::ServerConfig& config) {
-  if (config.serverless.enabled) {
-    ::hyleon::pgwire::LogServerDiagnostic("serverless execution is not implemented yet");
-    return 1;
-  }
   ::hyleon::server::EngineRuntime runtime;
   try {
     runtime = ::hyleon::server::StartEngine(config);
@@ -123,12 +124,45 @@ int RunCoordinator(::hyleon::server::ServerConfig& config) {
     return 1;
   }
 
+  std::unique_ptr<::hyleon::server::DagStore> dag_store;
+  std::unique_ptr<::hyleon::server::ServerlessPodClient> pod_client;
+  std::unique_ptr<::hyleon::server::DagCoordinator> dag_coordinator;
+  if (config.serverless.enabled) {
+    if (config.metadata.backend != ::hyleon::metadata::MetadataBackend::Postgres) {
+      ::hyleon::pgwire::LogServerDiagnostic(
+          "serverless execution requires [metadata_store] type = \"postgres\"");
+      return 2;
+    }
+    try {
+      dag_store = std::make_unique<::hyleon::server::DagStore>(config.metadata.dsn);
+      dag_store->Initialize();
+      pod_client = ::hyleon::server::MakeKubernetesPodClient(config.serverless.coordinator);
+      auto pod_template = ::hyleon::server::ServerlessWorkerPodTemplate::Load(
+          config.serverless.coordinator.worker_pod_template_file);
+      dag_coordinator = std::make_unique<::hyleon::server::DagCoordinator>(
+          config.serverless.coordinator, *dag_store, *pod_client, std::move(pod_template));
+      ::hyleon::dag::SetPlanSubmitter(
+          [coordinator = dag_coordinator.get()](const ::hyleon::dag::PlanSubmitRequest& request) {
+            return coordinator->Submit(request);
+          });
+      dag_coordinator->Start();
+    } catch (const std::exception& error) {
+      ::hyleon::pgwire::LogServerDiagnostic("could not start serverless DAG coordinator: ",
+                                            error.what());
+      return 1;
+    }
+  }
+
   ::hyleon::pgwire::PgWireServer server(runtime.database, config.wire);
   if (StartServer(server) != 0) {
+    ::hyleon::dag::SetPlanSubmitter({});
     return 1;
   }
   PrintListeningSummary(config, server, runtime);
-  return ServeUntilStopped(server);
+  const int result = ServeUntilStopped(server);
+  ::hyleon::dag::SetPlanSubmitter({});
+  if (dag_coordinator) dag_coordinator->Stop();
+  return result;
 }
 
 int RunWorker(::hyleon::server::ServerConfig& config) {
@@ -141,8 +175,34 @@ int RunWorker(::hyleon::server::ServerConfig& config) {
         "worker role requires [metadata_store] type = \"postgres\"");
     return 2;
   }
-  ::hyleon::pgwire::LogServerDiagnostic("serverless execution is not implemented yet");
-  return 1;
+  ::hyleon::server::EngineRuntime runtime;
+  try {
+    runtime = ::hyleon::server::StartEngine(config);
+  } catch (const std::exception& error) {
+    ::hyleon::pgwire::LogServerDiagnostic(error.what());
+    return 1;
+  }
+  ::hyleon::server::WorkerConfig worker = config.serverless.worker;
+  worker.metadata_dsn = config.metadata.dsn;
+  std::string pod_name = worker.pod_name;
+  if (pod_name.empty()) {
+    if (const char* env = std::getenv("POD_NAME"); env != nullptr && env[0] != '\0') {
+      pod_name = env;
+    } else if (const char* env = std::getenv("HOSTNAME"); env != nullptr && env[0] != '\0') {
+      pod_name = env;
+    } else {
+      pod_name = "hyleon-worker-local";
+    }
+  }
+  std::string pod_ip = "127.0.0.1";
+  if (const char* env = std::getenv("POD_IP"); env != nullptr && env[0] != '\0') {
+    pod_ip = env;
+  }
+  ::hyleon::server::DagWorker dag_worker(
+      worker, pod_name, pod_ip,
+      [&runtime, &config]() { return ::hyleon::server::OpenSessionConnection(runtime, config); });
+  dag_worker.Run();
+  return 0;
 }
 
 }

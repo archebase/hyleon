@@ -9,7 +9,10 @@ use lance::index::DatasetIndexExt;
 use lance::Dataset;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::IndexType;
+use lance_table::feature_flags::CoveringContract;
+use lance_table::format::pb::IndexMetadata as IndexMetadataProto;
 use lance_table::format::IndexMetadata;
+use prost::Message;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -20,7 +23,7 @@ use super::index::{
     build_index_params, is_vector_index_type, normalize_index_type, run_with_large_stack,
 };
 use super::index_metadata::{current_fragments, index_coverage, FragmentInfo};
-use super::out::{to_c_status, write_metrics_json};
+use super::out::{to_c_status, to_c_status_with_string_out, write_metrics_json};
 use super::outcome;
 use super::util::{
     canonicalize_lance_field_path, cstr_to_str, dataset_error, dataset_handle_mut,
@@ -73,6 +76,87 @@ struct IndexChangeMetrics {
 
 fn invalid(message: impl Into<String>) -> FfiError {
     FfiError::new(ErrorCode::InvalidArgument, message)
+}
+
+fn base64_encode_bytes(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied();
+        let third = chunk.get(2).copied();
+        out.push(char::from(ALPHABET[usize::from(first >> 2)]));
+        out.push(char::from(ALPHABET[usize::from(
+            ((first & 0x03) << 4) | (second.unwrap_or(0) >> 4),
+        )]));
+        if let Some(second) = second {
+            out.push(char::from(ALPHABET[usize::from(
+                ((second & 0x0f) << 2) | (third.unwrap_or(0) >> 6),
+            )]));
+        } else {
+            out.push('=');
+        }
+        if let Some(third) = third {
+            out.push(char::from(ALPHABET[usize::from(third & 0x3f)]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode_text(text: &str) -> FfiResult<Vec<u8>> {
+    let mut output = Vec::with_capacity(text.len() / 4 * 3);
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let mut values = [0u8; 4];
+        let mut count = 0usize;
+        while index < bytes.len() && count < 4 {
+            let ch = bytes[index];
+            index += 1;
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+            values[count] = match ch {
+                b'A'..=b'Z' => ch - b'A',
+                b'a'..=b'z' => ch - b'a' + 26,
+                b'0'..=b'9' => ch - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => 64,
+                _ => return Err(invalid("invalid base64 in index descriptor")),
+            };
+            count += 1;
+        }
+        if count == 0 {
+            break;
+        }
+        if count == 4 {
+            let a = values[0];
+            let b = values[1];
+            if a >= 64 || b >= 64 {
+                return Err(invalid("invalid base64 padding in index descriptor"));
+            }
+            output.push((a << 2) | (b >> 4));
+            if values[2] < 64 {
+                if values[2] >= 64 {
+                    return Err(invalid("invalid base64 in index descriptor"));
+                }
+                output.push((b << 4) | (values[2] >> 2));
+                if values[3] < 64 {
+                    output.push((values[2] << 6) | values[3]);
+                } else if values[3] != 64 {
+                    return Err(invalid("invalid base64 in index descriptor"));
+                }
+            } else if values[3] != 64 {
+                return Err(invalid("invalid base64 padding in index descriptor"));
+            }
+        } else {
+            return Err(invalid("invalid base64 group in index descriptor"));
+        }
+    }
+    Ok(output)
 }
 
 fn parse_uuid<T: serde::de::DeserializeOwned>(text: &str) -> FfiResult<T> {
@@ -1242,6 +1326,288 @@ pub unsafe extern "C" fn lance_dataset_apply_index_change(
                 )
             }),
         )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_index_fragment_inner(
+    dataset: *mut c_void,
+    index_name: *const c_char,
+    column: *const c_char,
+    index_type: *const c_char,
+    params_json: *const c_char,
+    fragment_id: u64,
+    replace: u8,
+    train: u8,
+) -> FfiResult<String> {
+    let index_name = unsafe { cstr_to_str(index_name, "index_name")? }.trim().to_string();
+    if index_name.is_empty() {
+        return Err(invalid("index_name must be non-empty"));
+    }
+    let column = unsafe { cstr_to_str(column, "column")? }.trim().to_string();
+    if column.is_empty() {
+        return Err(invalid("column must be non-empty"));
+    }
+    let index_type = unsafe { cstr_to_str(index_type, "index_type")? }.trim().to_string();
+    let params_json = unsafe { optional_cstr_string(params_json, "params_json")? };
+    let handle = unsafe { dataset_handle_mut(dataset)? };
+    let mut ds = handle.dataset.as_ref().clone();
+    let (ds, outcome) = run_with_large_stack(move || {
+        let outcome = runtime::block_on(async {
+            let canonical_type = canonical_index_type(&normalize_index_type(&index_type)).to_string();
+            let canonical_column = canonicalize_lance_field_path(ds.schema(), &column, "index column")?;
+            let (lance_index_type, params_box) =
+                build_index_params(&canonical_type, params_json.as_deref())?;
+            let fragment = fragment_id_u32(fragment_id)?;
+            let groups = vec![vec![fragment]];
+            let built = build_uncommitted_segments(
+                &mut ds,
+                &index_name,
+                &canonical_column,
+                lance_index_type,
+                params_box.as_ref(),
+                &groups,
+                replace != 0,
+                train != 0,
+                None,
+            )
+            .await?;
+            let segment = built
+                .first()
+                .ok_or_else(|| invalid("index fragment build returned no segment"))?;
+            let contract = CoveringContract::of(&ds.manifest);
+            let proto = segment
+                .to_manifest_proto(contract)
+                .map_err(|err| dataset_error(&err, ErrorCode::DatasetCreateIndex, "serialize index segment"))?;
+            let encoded = proto.encode_to_vec();
+            let fragments = current_fragments(&ds);
+            let rows = fragments
+                .iter()
+                .find(|fragment| fragment.id == fragment_id)
+                .and_then(|fragment| fragment.num_rows)
+                .and_then(|rows| u64::try_from(rows).ok())
+                .unwrap_or(0);
+            let size = segment.total_size_bytes().unwrap_or(0);
+            Ok::<_, FfiError>(serde_json::json!({
+                "index_name": index_name,
+                "fragment_id": fragment_id,
+                "rows_indexed": rows,
+                "size_bytes": size,
+                "segment_b64": base64_encode_bytes(&encoded),
+            }))
+        })
+        .map_err(runtime_error)
+        .and_then(|inner| inner);
+        (ds, outcome)
+    })?;
+    if ds.manifest.version != handle.dataset().manifest.version {
+        handle.refresh(ds);
+    }
+    let value = outcome?;
+    serde_json::to_string(&value)
+        .map_err(|err| FfiError::new(ErrorCode::DatasetCreateIndex, format!("serialize fragment result: {err}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn lance_dataset_build_index_fragment(
+    dataset: *mut c_void,
+    index_name: *const c_char,
+    column: *const c_char,
+    index_type: *const c_char,
+    params_json: *const c_char,
+    fragment_id: u64,
+    replace: u8,
+    train: u8,
+    out_result_json: *mut *mut c_char,
+) -> i32 {
+    ffi_guard!({
+        to_c_status_with_string_out(out_result_json, "build_index_fragment", || {
+            unsafe {
+                build_index_fragment_inner(
+                    dataset,
+                    index_name,
+                    column,
+                    index_type,
+                    params_json,
+                    fragment_id,
+                    replace,
+                    train,
+                )
+            }
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn commit_index_fragments_inner(
+    dataset: *mut c_void,
+    index_name: *const c_char,
+    column: *const c_char,
+    index_type: *const c_char,
+    params_json: *const c_char,
+    replace: u8,
+    fragments_json: *const c_char,
+) -> FfiResult<String> {
+    let index_name = unsafe { cstr_to_str(index_name, "index_name")? }.trim().to_string();
+    if index_name.is_empty() {
+        return Err(invalid("index_name must be non-empty"));
+    }
+    let column = unsafe { cstr_to_str(column, "column")? }.trim().to_string();
+    if column.is_empty() {
+        return Err(invalid("column must be non-empty"));
+    }
+    let index_type = unsafe { cstr_to_str(index_type, "index_type")? }.trim().to_string();
+    let params_json = unsafe { optional_cstr_string(params_json, "params_json")? };
+    let fragments_text = unsafe { cstr_to_str(fragments_json, "fragments_json")? }.to_string();
+    let parsed: Value = serde_json::from_str(&fragments_text)
+        .map_err(|err| invalid(format!("invalid fragments_json: {err}")))?;
+    let items = parsed
+        .as_array()
+        .ok_or_else(|| invalid("fragments_json must be a JSON array"))?;
+    let mut descriptor_texts = Vec::with_capacity(items.len());
+    for item in items {
+        let text = item
+            .get("segment_b64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("fragment result is missing segment_b64"))?;
+        descriptor_texts.push(text.to_string());
+    }
+    let handle = unsafe { dataset_handle_mut(dataset)? };
+    let mut ds = handle.dataset.as_ref().clone();
+    let (ds, outcome) = run_with_large_stack(move || {
+        let outcome = runtime::block_on(async {
+            let canonical_type = canonical_index_type(&normalize_index_type(&index_type)).to_string();
+            let canonical_column = canonicalize_lance_field_path(ds.schema(), &column, "index column")?;
+            let (_lance_index_type, _params_box) =
+                build_index_params(&canonical_type, params_json.as_deref())?;
+            let contract = CoveringContract::of(&ds.manifest);
+            let mut built = Vec::with_capacity(descriptor_texts.len());
+            for text in descriptor_texts {
+                let bytes = base64_decode_text(&text)?;
+                let proto = IndexMetadataProto::decode(bytes.as_slice())
+                    .map_err(|err| invalid(format!("invalid index segment descriptor: {err}")))?;
+                let segment = IndexMetadata::from_manifest_proto(proto, contract).map_err(|err| {
+                    dataset_error(&err, ErrorCode::DatasetCreateIndex, "decode index segment")
+                })?;
+                if segment.name != index_name {
+                    return Err(invalid(format!(
+                        "index segment belongs to '{}', not '{index_name}'",
+                        segment.name
+                    )));
+                }
+                built.push(segment);
+            }
+            if built.is_empty() {
+                return Err(invalid("no index fragments were provided"));
+            }
+            let version_before = ds.manifest.version;
+            let existing_before = load_segments(
+                &ds,
+                &index_name,
+                ErrorCode::DatasetCreateIndex,
+                "load indices before commit",
+            )
+            .await?;
+            let tasks = built.len();
+            commit_new_segments(
+                &mut ds,
+                &index_name,
+                &canonical_column,
+                built,
+                replace != 0,
+                &existing_before,
+                None,
+            )
+            .await?;
+            let after = load_segments(
+                &ds,
+                &index_name,
+                ErrorCode::DatasetCreateIndex,
+                "load committed index",
+            )
+            .await?;
+            let mut metrics = base_metrics(
+                "create",
+                &index_name,
+                existing_before.is_empty(),
+                version_before,
+                &ds,
+                &existing_before,
+                &after,
+            );
+            metrics.tasks = Some(tasks);
+            Ok::<_, FfiError>(serde_json::to_value(metrics).map_err(|err| {
+                FfiError::new(
+                    ErrorCode::DatasetCreateIndex,
+                    format!("serialize commit metrics: {err}"),
+                )
+            })?)
+        })
+        .map_err(runtime_error)
+        .and_then(|inner| inner);
+        (ds, outcome)
+    })?;
+    if ds.manifest.version != handle.dataset().manifest.version {
+        handle.refresh(ds);
+    }
+    let value = outcome?;
+    serde_json::to_string(&value)
+        .map_err(|err| FfiError::new(ErrorCode::DatasetCreateIndex, format!("serialize commit result: {err}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn lance_dataset_commit_index_fragments(
+    dataset: *mut c_void,
+    index_name: *const c_char,
+    column: *const c_char,
+    index_type: *const c_char,
+    params_json: *const c_char,
+    replace: u8,
+    fragments_json: *const c_char,
+    out_metrics_json: *mut *mut c_char,
+) -> i32 {
+    ffi_guard!({
+        to_c_status_with_string_out(out_metrics_json, "commit_index_fragments", || {
+            unsafe {
+                commit_index_fragments_inner(
+                    dataset,
+                    index_name,
+                    column,
+                    index_type,
+                    params_json,
+                    replace,
+                    fragments_json,
+                )
+            }
+        })
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_dataset_fragment_ids_json(
+    dataset: *mut c_void,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    ffi_guard!({
+        to_c_status_with_string_out(out_json, "fragment_ids_json", || {
+            let handle = unsafe { dataset_handle_mut(dataset)? };
+            let fragments = current_fragments(handle.dataset());
+            let values: Vec<Value> = fragments
+                .into_iter()
+                .map(|fragment| {
+                    serde_json::json!({
+                        "fragment_id": fragment.id,
+                        "rows": fragment.num_rows.unwrap_or(0),
+                        "bytes": fragment.bytes,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&values).map_err(|err| {
+                FfiError::new(ErrorCode::DatasetDescribeIndices, format!("serialize fragments: {err}"))
+            })
+        })
     })
 }
 
