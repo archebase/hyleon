@@ -24,10 +24,14 @@ size_t BeginMessage(Buffer& out, char type) {
   return start;
 }
 
+namespace {
+
 void CheckWireCount(size_t count, std::string_view what) {
   if (!FitsWireCount(count)) {
     ThrowWireCountExceeded(what, count);
   }
+}
+
 }
 
 bool CheckWireLength(size_t length, std::string_view what, std::string& error) {

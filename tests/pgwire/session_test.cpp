@@ -1031,6 +1031,21 @@ TEST_CASE("the buffer refuses a length past the wire ceiling", "[pgwire_session]
   REQUIRE(refused.Data().empty());
 }
 
+TEST_CASE("wire limit helpers report the exact ceiling in their messages", "[pgwire_session]") {
+  REQUIRE((::hyleon::pgwire::FitsWireCount(::hyleon::pgwire::kMaxWireCount)));
+  REQUIRE_FALSE((::hyleon::pgwire::FitsWireCount(::hyleon::pgwire::kMaxWireCount + 1)));
+  REQUIRE((::hyleon::pgwire::FitsWireLength(::hyleon::pgwire::kMaxWireLength)));
+  REQUIRE_FALSE((::hyleon::pgwire::FitsWireLength(::hyleon::pgwire::kMaxWireLength + 1)));
+  REQUIRE((::hyleon::pgwire::WireCountExceeded("COPY field count",
+                                               ::hyleon::pgwire::kMaxWireCount + 1) ==
+           "COPY field count is 32768, more than the 32767 the 16-bit count the wire protocol "
+           "can carry"));
+  REQUIRE(
+      (::hyleon::pgwire::WireLengthExceeded("field length", ::hyleon::pgwire::kMaxWireLength + 1) ==
+       "field length is 2147483648 bytes, more than the 2147483647 the 4-byte signed "
+       "length prefix can carry"));
+}
+
 TEST_CASE("wire lengths stop at the four-byte length prefix", "[pgwire_session]") {
   REQUIRE((::hyleon::pgwire::kMaxWireLength ==
            static_cast<size_t>(std::numeric_limits<int32_t>::max())));

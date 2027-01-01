@@ -36,31 +36,6 @@ constexpr char kTxIdle = 'I';
 constexpr char kTxInTransaction = 'T';
 constexpr char kTxFailed = 'E';
 
-constexpr size_t kMaxWireCount = static_cast<size_t>(INT16_MAX);
-constexpr size_t kMaxWireLength = static_cast<size_t>(INT32_MAX);
-
-inline bool FitsWireCount(size_t count) {
-  return count <= kMaxWireCount;
-}
-
-inline bool FitsWireLength(size_t length) {
-  return length <= kMaxWireLength;
-}
-
-inline std::string WireCountExceeded(std::string_view what, size_t count) {
-  return std::string(what) + " is " + std::to_string(count) + ", more than the " +
-         std::to_string(kMaxWireCount) + " the 16-bit count the wire protocol can carry";
-}
-
-inline std::string WireLengthExceeded(std::string_view what, size_t length) {
-  return std::string(what) + " is " + std::to_string(length) + " bytes, more than the " +
-         std::to_string(kMaxWireLength) + " the 4-byte signed length prefix can carry";
-}
-
-inline void ThrowWireCountExceeded(std::string_view what, size_t count) {
-  throw ProtocolError(WireCountExceeded(what, count));
-}
-
 inline constexpr size_t kMaxPendingReplyBytes = static_cast<size_t>(64) * 1024;
 
 constexpr size_t kMaxPreparedStatements = 4096;
@@ -144,7 +119,6 @@ StartupMessage ParseStartup(const std::string& payload);
 size_t BeginMessage(Buffer& out, char type);
 void EndMessage(Buffer& out, size_t message_start);
 
-void CheckWireCount(size_t count, std::string_view what);
 bool CheckWireLength(size_t length, std::string_view what, std::string& error);
 void AppendCopyBinaryRowHeader(std::string& out, size_t column_count);
 size_t AppendDataRowHeader(Buffer& out, size_t column_count);
