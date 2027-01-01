@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "detail/command_tag.hpp"
@@ -255,6 +256,57 @@ struct CopyOutDestination {
   int file_descriptor;
 };
 
+class StagedCopyOutFile {
+public:
+  StagedCopyOutFile(std::string staged_path, std::string destination, int descriptor)
+      : staged_path_(std::move(staged_path)),
+        destination_(std::move(destination)),
+        descriptor_(descriptor) {}
+  StagedCopyOutFile(const StagedCopyOutFile&) = delete;
+  StagedCopyOutFile& operator=(const StagedCopyOutFile&) = delete;
+  StagedCopyOutFile(StagedCopyOutFile&&) = delete;
+  StagedCopyOutFile& operator=(StagedCopyOutFile&&) = delete;
+  ~StagedCopyOutFile() {
+    if (descriptor_ >= 0) {
+      ::close(descriptor_);
+    }
+    if (!committed_) {
+      std::error_code ignored;
+      std::filesystem::remove(staged_path_, ignored);
+    }
+  }
+
+  [[nodiscard]] int Descriptor() const {
+    return descriptor_;
+  }
+
+  bool Close() {
+    if (descriptor_ < 0) {
+      return true;
+    }
+    const int descriptor = descriptor_;
+    descriptor_ = -1;
+    return ::close(descriptor) == 0;
+  }
+
+  bool Rename(std::string& error_message) {
+    std::error_code error;
+    std::filesystem::rename(staged_path_, destination_, error);
+    if (error) {
+      error_message = error.message();
+      return false;
+    }
+    committed_ = true;
+    return true;
+  }
+
+private:
+  std::string staged_path_;
+  std::string destination_;
+  int descriptor_ = -1;
+  bool committed_ = false;
+};
+
 struct CopyOutProgress {
   std::optional<FailureReport>* stream_failure;
   uint64_t* exported;
@@ -385,11 +437,11 @@ Session::CopyOutcome Session::StartCopyOut(const CopyRequest& parsed, MessageSin
     return CopyOutcome::Failed;
   }
 
-  int file_descriptor = -1;
-  std::string staged_path;
+  std::optional<StagedCopyOutFile> staged;
   if (to_file) {
-    staged_path = StagesCopyOutPath(statement.path);
-    file_descriptor = ::open(staged_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    const std::string staged_path = StagesCopyOutPath(statement.path);
+    const int file_descriptor =
+        ::open(staged_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     if (file_descriptor < 0) {
       const std::error_code open_error(errno, std::system_category());
       if (open_error == std::errc::file_exists) {
@@ -403,44 +455,37 @@ Session::CopyOutcome Session::StartCopyOut(const CopyRequest& parsed, MessageSin
       }
       return CopyOutcome::Failed;
     }
+    staged.emplace(staged_path, statement.path, file_descriptor);
   } else {
     AppendCopyOutResponse(out_, binary ? CopyWireFormat::Binary : CopyWireFormat::Text,
                           read_types.size());
   }
   uint64_t exported = 0;
   FailureReport payload_failure;
-  const CopyOutPayloadStatus payload_status =
-      WriteCopyOutPayload(stream, renderer, *connection_.context, {to_file, file_descriptor}, out_,
-                          sink, {&stream_failure, &exported, &payload_failure});
+  const CopyOutPayloadStatus payload_status = WriteCopyOutPayload(
+      stream, renderer, *connection_.context, {to_file, staged ? staged->Descriptor() : -1}, out_,
+      sink, {&stream_failure, &exported, &payload_failure});
   bool close_failed = false;
-  if (to_file) {
-    if (::close(file_descriptor) != 0) {
-      close_failed = true;
-    }
+  if (staged) {
+    close_failed = !staged->Close();
   }
   if (payload_status != CopyOutPayloadStatus::Ok) {
-    if (to_file) {
-      std::error_code ignored;
-      std::filesystem::remove(staged_path, ignored);
-    }
+    staged.reset();
     ReportError(payload_failure.sqlstate, payload_failure.message, sink);
     return CopyOutcome::Failed;
   }
   if (to_file) {
     if (close_failed) {
-      std::error_code ignored;
-      std::filesystem::remove(staged_path, ignored);
+      staged.reset();
       ReportError(hyleon::common::kIoError, "could not write file \"" + statement.path + "\"",
                   sink);
       return CopyOutcome::Failed;
     }
-    std::error_code move_error;
-    std::filesystem::rename(staged_path, statement.path, move_error);
-    if (move_error) {
-      std::error_code ignored;
-      std::filesystem::remove(staged_path, ignored);
+    std::string move_error_message;
+    if (!staged->Rename(move_error_message)) {
+      staged.reset();
       ReportError(hyleon::common::kIoError,
-                  "could not write file \"" + statement.path + "\": " + move_error.message(), sink);
+                  "could not write file \"" + statement.path + "\": " + move_error_message, sink);
       return CopyOutcome::Failed;
     }
   } else {
