@@ -66,14 +66,15 @@ const vector<LanceSearchKeywordSpec>& LanceSearchKeywordSpecs() {
 
 void ReadPositiveSearchCount(const TableFunctionBindInput& input, const string& function_name,
                              const string& name, uint64_t& out) {
-  if (hyleon::extension::NamedArgument(input, name.c_str()) == nullptr) {
+  const auto value =
+      hyleon::extension::OptionalNamedArgument<int64_t>(input, name.c_str(), LogicalType::BIGINT);
+  if (!value) {
     return;
   }
-  const auto value = hyleon::extension::IntegerArgument(input, name.c_str(), 0);
-  if (value <= 0) {
+  if (*value <= 0) {
     throw InvalidInputException(function_name + " requires " + name + " > 0");
   }
-  out = NumericCast<uint64_t>(value);
+  out = NumericCast<uint64_t>(*value);
 }
 }
 
@@ -215,16 +216,18 @@ LanceSearchOptions ParseLanceSearchOptions(const TableFunctionBindInput& input,
   options.prefilter = hyleon::extension::BooleanArgument(input, "prefilter", options.prefilter);
   options.use_index = hyleon::extension::BooleanArgument(input, "use_index", options.use_index);
 
-  if (hyleon::extension::NamedArgument(input, "alpha") != nullptr) {
-    const auto alpha = static_cast<float>(hyleon::extension::DoubleArgument(input, "alpha", 0));
+  if (const auto alpha_value =
+          hyleon::extension::OptionalNamedArgument<double>(input, "alpha", LogicalType::DOUBLE)) {
+    const auto alpha = static_cast<float>(*alpha_value);
     if (!std::isfinite(alpha) || alpha < 0.0F || alpha > 1.0F) {
       throw InvalidInputException(function_name + " requires alpha to be finite and within [0, 1]");
     }
     options.alpha = alpha;
   }
 
-  if (hyleon::extension::NamedArgument(input, "oversample_factor") != nullptr) {
-    const auto oversample = hyleon::extension::IntegerArgument(input, "oversample_factor", 0);
+  if (const auto oversample_value = hyleon::extension::OptionalNamedArgument<int64_t>(
+          input, "oversample_factor", LogicalType::BIGINT)) {
+    const auto oversample = *oversample_value;
     if (oversample < 1) {
       throw InvalidInputException(function_name + " requires oversample_factor >= 1");
     }

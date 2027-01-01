@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "duckdb/common/exception.hpp"
@@ -23,39 +24,33 @@ inline const Value* NamedArgument(const TableFunctionBindInput& input, const cha
   return &found->second;
 }
 
-inline std::string StringArgument(const TableFunctionBindInput& input, const char* name,
-                                  const std::string& fallback) {
+template <class T>
+inline std::optional<T> OptionalNamedArgument(const TableFunctionBindInput& input, const char* name,
+                                              const LogicalType& type) {
   const auto* value = NamedArgument(input, name);
   if (value == nullptr) {
-    return fallback;
+    return std::nullopt;
   }
-  return value->DefaultCastAs(LogicalType::VARCHAR).GetValue<std::string>();
+  return value->DefaultCastAs(type).GetValue<T>();
+}
+
+inline std::string StringArgument(const TableFunctionBindInput& input, const char* name,
+                                  const std::string& fallback) {
+  return OptionalNamedArgument<std::string>(input, name, LogicalType::VARCHAR).value_or(fallback);
 }
 
 inline int64_t IntegerArgument(const TableFunctionBindInput& input, const char* name,
                                int64_t fallback) {
-  const auto* value = NamedArgument(input, name);
-  if (value == nullptr) {
-    return fallback;
-  }
-  return value->DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+  return OptionalNamedArgument<int64_t>(input, name, LogicalType::BIGINT).value_or(fallback);
 }
 
 inline double DoubleArgument(const TableFunctionBindInput& input, const char* name,
                              double fallback) {
-  const auto* value = NamedArgument(input, name);
-  if (value == nullptr) {
-    return fallback;
-  }
-  return value->DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+  return OptionalNamedArgument<double>(input, name, LogicalType::DOUBLE).value_or(fallback);
 }
 
 inline bool BooleanArgument(const TableFunctionBindInput& input, const char* name, bool fallback) {
-  const auto* value = NamedArgument(input, name);
-  if (value == nullptr) {
-    return fallback;
-  }
-  return value->DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+  return OptionalNamedArgument<bool>(input, name, LogicalType::BOOLEAN).value_or(fallback);
 }
 
 inline int32_t GopFramesArgument(const TableFunctionBindInput& input, int32_t fallback) {
