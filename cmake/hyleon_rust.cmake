@@ -2,6 +2,10 @@ set(HYLEON_LANCE_PREBUILT_LIB
     "$ENV{HYLEON_LANCE_PREBUILT_LIB}"
     CACHE FILEPATH "Prebuilt Lance Rust static library to link instead of building the crate")
 
+set(HYLEON_LANCE_PREBUILT_DEBUG_LIB
+    "$ENV{HYLEON_LANCE_PREBUILT_DEBUG_LIB}"
+    CACHE FILEPATH "Prebuilt Lance Rust debug static library to link instead of building the crate")
+
 set(HYLEON_CARGO_TARGET_DIR
     "${CMAKE_SOURCE_DIR}/build/cargo"
     CACHE PATH "Cargo target directory shared by every Hyleon build tree")
@@ -62,14 +66,19 @@ function(hyleon_rust_archive out_var)
   endif()
   set(archive "${ARG_TARGET_DIR}/${ARG_TARGET}/${ARG_PROFILE}/${lib_name}")
 
-  if(ARG_PROFILE STREQUAL "release"
-     AND HYLEON_LANCE_PREBUILT_LIB
-     AND EXISTS "${HYLEON_LANCE_PREBUILT_LIB}")
+  set(prebuilt_lib "")
+  if(ARG_PROFILE STREQUAL "release")
+    set(prebuilt_lib "${HYLEON_LANCE_PREBUILT_LIB}")
+  elseif(ARG_PROFILE STREQUAL "debug")
+    set(prebuilt_lib "${HYLEON_LANCE_PREBUILT_DEBUG_LIB}")
+  endif()
+  if(prebuilt_lib AND EXISTS "${prebuilt_lib}")
     add_custom_command(
       OUTPUT "${archive}"
-      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${HYLEON_LANCE_PREBUILT_LIB}" "${archive}"
-      DEPENDS ${ARG_INPUTS} "${HYLEON_LANCE_PREBUILT_LIB}"
-      COMMENT "Using the cached Lance Rust static library"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${ARG_TARGET_DIR}/${ARG_TARGET}/${ARG_PROFILE}"
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${prebuilt_lib}" "${archive}"
+      DEPENDS ${ARG_INPUTS} "${prebuilt_lib}"
+      COMMENT "Using the prebuilt Lance Rust ${ARG_PROFILE} static library"
       VERBATIM)
   else()
     set(release_flag "")

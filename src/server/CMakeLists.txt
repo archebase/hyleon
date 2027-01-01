@@ -54,4 +54,10 @@ hyleon_add_cxx_test_group(
   LIBRARIES hyleon_pgwire hyleon_metadata hyleon_serverless hyleon_common CURL::libcurl tomlplusplus::tomlplusplus
   INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/include"
                       "${CMAKE_CURRENT_SOURCE_DIR}"
-                      "${CMAKE_SOURCE_DIR}/vendor/duckdb/third_party/fmt/include")
+                      "${CMAKE_SOURCE_DIR}/vendor/duckdb/third_party/fmt/include"
+  INTEGRATION_SUITES server_startup task_store)
+
+# The metadata and serverless PostgreSQL suites share the single temporary test database.
+if(TEST task_store)
+  set_tests_properties(task_store PROPERTIES RESOURCE_LOCK hyleon-postgres)
+endif()

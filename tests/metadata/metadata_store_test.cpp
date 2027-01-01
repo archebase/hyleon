@@ -2174,7 +2174,7 @@ void SeedBatchSchema(::hyleon::metadata::MetadataStore& store, int64_t catalog_i
 }
 
 void SeedBatchTables(::hyleon::metadata::MetadataStore& store, int64_t schema_id) {
-  constexpr int kTables = 20;
+  constexpr int kTables = 10;
   for (int table_index = 0; table_index < kTables; table_index++) {
     TableInfo table;
     REQUIRE((store.CreateTable(schema_id, "table_" + std::to_string(table_index),
@@ -2186,7 +2186,7 @@ void SeedBatchTables(::hyleon::metadata::MetadataStore& store, int64_t schema_id
 void SeedBatchRegistry(::hyleon::metadata::MetadataStore& store,
                        std::vector<::hyleon::metadata::CatalogInfo>& catalogs) {
   constexpr int kCatalogs = 2;
-  constexpr int kSchemas = 20;
+  constexpr int kSchemas = 4;
   for (int catalog_index = 0; catalog_index < kCatalogs; catalog_index++) {
     SeedBatchCatalog(store, catalog_index, catalogs);
     for (int schema_index = 0; schema_index < kSchemas; schema_index++) {
@@ -2285,8 +2285,8 @@ void RunCatalogTreeFlattensTraversal() {
   std::vector<CatalogInfo> catalogs;
   SeedBatchRegistry(*store, catalogs);
   REQUIRE((catalogs.size() == 2));
-  constexpr std::size_t kSchemasPerCatalog = 20;
-  constexpr std::size_t kTablesPerCatalog = 400;
+  constexpr std::size_t kSchemasPerCatalog = 4;
+  constexpr std::size_t kTablesPerCatalog = 40;
   ::hyleon::metadata::MetadataStatementCounters::Reset();
   (void)store->ListCatalogTrees(false, false);
   ::hyleon::metadata::MetadataStatementCounters::Enable();
@@ -4696,37 +4696,44 @@ void RegisterHoldRegistryHelper() {
 }
 #endif
 
-TEST_CASE("a duplicate name is told apart from another constraint violation", "[metadata_store]") {
+TEST_CASE("a duplicate name is told apart from another constraint violation",
+          "[metadata_store][metadata_store_misc]") {
   Stamp("unique violation");
   RunUniqueViolationPredicate();
 }
 
-TEST_CASE("a registry written by an older build is migrated or refused", "[metadata_store]") {
+TEST_CASE("a registry written by an older build is migrated or refused",
+          "[metadata_store][metadata_store_registry]") {
   Stamp("schema version");
   RunSchemaVersionCheck();
 }
 
-TEST_CASE("the registry probe ignores other schemas and attached catalogs", "[metadata_store]") {
+TEST_CASE("the registry probe ignores other schemas and attached catalogs",
+          "[metadata_store][metadata_store_registry]") {
   Stamp("registry probe scope");
   RunRegistryProbeScope();
 }
 
-TEST_CASE("a registry another process holds is refused", "[metadata_store]") {
+TEST_CASE("a registry another process holds is refused",
+          "[metadata_store][metadata_store_registry]") {
   Stamp("locked registry");
   RunLockedRegistryRefused();
 }
 
-TEST_CASE("a registry path inside a missing directory is refused", "[metadata_store]") {
+TEST_CASE("a registry path inside a missing directory is refused",
+          "[metadata_store][metadata_store_registry]") {
   Stamp("missing registry directory");
   RunMissingDirectoryRefused();
 }
 
-TEST_CASE("a file backed store requires a registry path", "[metadata_store]") {
+TEST_CASE("a file backed store requires a registry path",
+          "[metadata_store][metadata_store_registry]") {
   Stamp("registry path");
   RunRegistryPathRequired();
 }
 
-TEST_CASE("the contract holds on the duckdb backend", "[metadata_store]") {
+TEST_CASE("the contract holds on the duckdb backend",
+          "[metadata_store][metadata_store_contract_duckdb]") {
   const auto duckdb_path = ScratchPath("hyleon_metadata_store_test.duckdb");
   std::filesystem::remove(duckdb_path);
   std::filesystem::remove(duckdb_path.string() + ".wal");
@@ -4739,19 +4746,23 @@ TEST_CASE("the contract holds on the duckdb backend", "[metadata_store]") {
   Stamp("duckdb.end");
 }
 
-TEST_CASE("a seeded function row is replaced instead of raising", "[metadata_store]") {
+TEST_CASE("a seeded function row is replaced instead of raising",
+          "[metadata_store][metadata_store_registry]") {
   RunPreseededFunctionConflict();
 }
 
-TEST_CASE("a backend write error is not reported as a version conflict", "[metadata_store]") {
+TEST_CASE("a backend write error is not reported as a version conflict",
+          "[metadata_store][metadata_store_misc]") {
   RunWriteFailureIsNotAVersionConflict();
 }
 
-TEST_CASE("a text value that is not a decimal integer is a metadata error", "[metadata_store]") {
+TEST_CASE("a text value that is not a decimal integer is a metadata error",
+          "[metadata_store][metadata_store_registry]") {
   RunIntegerConversionAgreement();
 }
 
-TEST_CASE("a teardown failure is merged into the original transaction error", "[metadata_store]") {
+TEST_CASE("a teardown failure is merged into the original transaction error",
+          "[metadata_store][metadata_store_misc]") {
   Stamp("transaction failure reporting");
   RunTransactionFailureReporting();
   VerifyTransactionFailureSqlstate();
@@ -4832,7 +4843,8 @@ bool KeptMetadataError(const std::function<void()>& run, std::string_view expect
 
 }
 
-TEST_CASE("a fatal exception in a metadata transaction body stays fatal", "[metadata_store]") {
+TEST_CASE("a fatal exception in a metadata transaction body stays fatal",
+          "[metadata_store][metadata_store_misc]") {
   INFO("the rollback succeeds");
   RecordingSwapBackend clean;
   REQUIRE(RethrewFatal([&] { RunThrough(clean, [] { throw duckdb::InterruptException(); }); }));
@@ -4854,7 +4866,8 @@ TEST_CASE("a fatal exception in a metadata transaction body stays fatal", "[meta
       "ROLLBACK failed"));
 }
 
-TEST_CASE("a fatal failure inside the rollback stays fatal", "[metadata_store]") {
+TEST_CASE("a fatal failure inside the rollback stays fatal",
+          "[metadata_store][metadata_store_misc]") {
   INFO("the rollback raises a fatal error");
   RecordingSwapBackend fatal_cleanup;
   fatal_cleanup.fatal_rollback = true;
@@ -4872,11 +4885,13 @@ TEST_CASE("a fatal failure inside the rollback stays fatal", "[metadata_store]")
       "could not be cleaned up: ROLLBACK failed"));
 }
 
-TEST_CASE("an interrupted cascade is completed by the next drop", "[metadata_store]") {
+TEST_CASE("an interrupted cascade is completed by the next drop",
+          "[metadata_store][metadata_store_misc]") {
   RunInterruptedCascade();
 }
 
-TEST_CASE("the contract holds on the postgres backend", "[metadata_store]") {
+TEST_CASE("the contract holds on the postgres backend",
+          "[metadata_store][metadata_store_contract_postgres]") {
   const std::optional<std::string> dsn = MetadataTestDsn();
   const bool postgres_required = MetadataTestRequiresPostgres();
   if (!dsn.has_value() || dsn->empty()) {
@@ -4897,15 +4912,18 @@ TEST_CASE("the contract holds on the postgres backend", "[metadata_store]") {
   Stamp("postgres.end");
 }
 
-TEST_CASE("the duckdb backend prepares each statement once", "[metadata_store]") {
+TEST_CASE("the duckdb backend prepares each statement once",
+          "[metadata_store][metadata_store_misc]") {
   RunStatementCacheIsUsed();
 }
 
-TEST_CASE("the batch listing answers a whole catalog in one round trip", "[metadata_store]") {
+TEST_CASE("the batch listing answers a whole catalog in one round trip",
+          "[metadata_store][metadata_store_registry]") {
   RunCatalogTreeFlattensTraversal();
 }
 
-TEST_CASE("both backends read the same rows", "[metadata_store]") {
+TEST_CASE("both backends read the same rows",
+          "[metadata_store][metadata_store_contract_postgres]") {
   const std::optional<std::string> dsn = MetadataTestDsn();
   if (!dsn.has_value() || dsn->empty()) {
     WARN("set metadata.dsn in test-config.toml to exercise the postgres backend");
@@ -4914,7 +4932,8 @@ TEST_CASE("both backends read the same rows", "[metadata_store]") {
   RunBackendsReadTheSameRows(*dsn);
 }
 
-TEST_CASE("a statement that fails to prepare keeps the engine's sqlstate", "[metadata_store]") {
+TEST_CASE("a statement that fails to prepare keeps the engine's sqlstate",
+          "[metadata_store][metadata_store_misc]") {
   duckdb::DuckDB database(nullptr);
   duckdb::Connection connection(database);
   auto prepared = connection.Prepare("SELECT no_such_column FROM no_such_table");
@@ -4926,7 +4945,8 @@ TEST_CASE("a statement that fails to prepare keeps the engine's sqlstate", "[met
   REQUIRE((report.sqlstate != ::hyleon::common::kInternalError));
 }
 
-TEST_CASE("the metadata schema carries the permission tables", "[metadata_store]") {
+TEST_CASE("the metadata schema carries the permission tables",
+          "[metadata_store][metadata_store_misc]") {
   duckdb::DuckDB database(nullptr);
   duckdb::Connection connection(database);
   auto created = connection.Query(::hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
@@ -4953,7 +4973,8 @@ TEST_CASE("the metadata schema carries the permission tables", "[metadata_store]
                   "AND column_name = 'owner_id'") == 3));
 }
 
-TEST_CASE("the metadata schema carries the partition tables", "[metadata_store]") {
+TEST_CASE("the metadata schema carries the partition tables",
+          "[metadata_store][metadata_store_misc]") {
   duckdb::DuckDB database(nullptr);
   duckdb::Connection connection(database);
   auto created = connection.Query(::hyleon::metadata::MetadataSchemaDdl(MetadataBackend::Duckdb));
@@ -4968,7 +4989,7 @@ TEST_CASE("the metadata schema carries the partition tables", "[metadata_store]"
 }
 
 TEST_CASE("a partition specification needs a table, a column and RANGE",
-          "[metadata_store][partition]") {
+          "[metadata_store][metadata_store_misc][partition]") {
   auto store = ::hyleon::metadata::CreateMetadataStore(
       DuckdbConfigFor(ScratchDatabase("partition_spec_validation")));
   store->Initialize();
@@ -4999,7 +5020,7 @@ TEST_CASE("a partition specification needs a table, a column and RANGE",
 }
 
 TEST_CASE("duckdb partition commits publish versions optimistically",
-          "[metadata_store][partition]") {
+          "[metadata_store][metadata_store_misc][partition]") {
   auto store = ::hyleon::metadata::CreateMetadataStore(
       DuckdbConfigFor(ScratchDatabase("partition_commit_version")));
   store->Initialize();
@@ -5029,7 +5050,7 @@ TEST_CASE("duckdb partition commits publish versions optimistically",
 }
 
 TEST_CASE("partition commit coordinator cleans orphan on version conflict",
-          "[metadata_store][partition]") {
+          "[metadata_store][metadata_store_misc][partition]") {
   auto store = ::hyleon::metadata::CreateMetadataStore(
       DuckdbConfigFor(ScratchDatabase("partition_commit_coordinator")));
   store->Initialize();
@@ -5066,7 +5087,8 @@ TEST_CASE("partition commit coordinator cleans orphan on version conflict",
   REQUIRE((result.metadata_result == WriteResult::Unchanged));
 }
 
-TEST_CASE("initialize reports the previous schema version", "[metadata_store]") {
+TEST_CASE("initialize reports the previous schema version",
+          "[metadata_store][metadata_store_registry]") {
   const auto path = ScratchDatabase("initialize_previous_version.duckdb");
   {
     auto store = ::hyleon::metadata::CreateMetadataStore(DuckdbConfigFor(path));

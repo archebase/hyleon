@@ -2,6 +2,7 @@
 #include <utility>
 
 #include "hyleon/sql/operators/ai_filter.hpp"
+#include "hyleon/sql/operators/ai_physical_common.hpp"
 
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"

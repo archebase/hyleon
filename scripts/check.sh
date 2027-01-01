@@ -173,8 +173,14 @@ linker_flags=()
 cmake --build "build/$mode" --target hyleon_tests >>"$log" 2>&1 ||
   report_failure "build of hyleon_tests from the $mode preset" "$?"
 
+local test_jobs="${HYLEON_TEST_JOBS:-4}"
+if ! [[ "$test_jobs" =~ ^[1-9][0-9]*$ ]]; then
+  echo "sanitize gate: HYLEON_TEST_JOBS must be a positive integer, got ${test_jobs}" >&2
+  exit 2
+fi
 ctest_hyleon "sanitize gate ($mode)" --preset "$mode" \
-  --include "$hyleon_ctest_label_unit" >>"$log" 2>&1 ||
+  --include "$hyleon_ctest_label_unit" \
+  --extra-ctest-arg -j --extra-ctest-arg "$test_jobs" >>"$log" 2>&1 ||
   report_failure "ctest, the unit label under $mode" "$?"
 echo "sanitize gate: every suite carrying the unit label passed under $mode (log: ${log#"$repo_root"/})"
 }
@@ -292,31 +298,13 @@ if ((${#inputs[@]} == 0)); then
   exit 0
 fi
 
-if ((configure_build)); then
+if ((configure_build)) && [[ ! -f "$build_dir/compile_commands.json" ]]; then
   require_release_build
 fi
 
-list_status=0
-files_raw="$(list_cxx_files tidy "${tidy_scope[@]}")" || list_status=$?
-if ((list_status == 3)) && ((${#tidy_scope[@]} == 0)); then
-  echo "clang-tidy: no usable diff base on this push; falling back to a full-tree scan." >&2
-  tidy_scope+=(--full)
-  list_status=0
-  files_raw="$(list_cxx_files tidy "${tidy_scope[@]}")" || list_status=$?
-fi
-((list_status == 0)) || exit "$list_status"
-files=()
-if [[ -n "$files_raw" ]]; then
-  mapfile -t files <<<"$files_raw"
-fi
-if ((${#files[@]} == 0)); then
-  if ((${#tidy_scope[@]} > 0)); then
-    echo "clang-tidy: full-tree analysis selected no translation unit; failing the gate." >&2
-    exit 1
-  fi
-  echo "clang-tidy: no translation unit compiles the C++ files changed against ${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD}, so the gate has nothing to analyze and cannot report a verdict; it needs $build_dir/compile_commands.json with the include directories of the units that compile those headers." >&2
-  exit 2
-fi
+# The input listing and the default tidy selection resolve to the same set of
+# translation units; reuse it instead of rebuilding the header graph twice.
+files=("${inputs[@]}")
 
 header_filter=()
 filter="$(list_cxx_files tidy --header-filter "${tidy_scope[@]}")" || exit "$?"
@@ -362,6 +350,8 @@ readonly parser="${CPPCHECK_REPORT_PARSER:-$repo_root/scripts/cppcheck_gate.py}"
 readonly jobs="${HYLEON_CPPCHECK_JOBS:-8}"
 
 write_baseline=0
+shard_index=0
+shard_total=1
 
 while (($# > 0)); do
   case "$1" in
@@ -371,6 +361,23 @@ while (($# > 0)); do
   esac
   shift
 done
+
+if [[ -n "${HYLEON_CPPCHECK_SHARD:-}" ]]; then
+  if [[ ! "${HYLEON_CPPCHECK_SHARD}" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+    echo "check.sh: HYLEON_CPPCHECK_SHARD must be INDEX/TOTAL with positive integers, got ${HYLEON_CPPCHECK_SHARD}" >&2
+    exit 2
+  fi
+  shard_index="${HYLEON_CPPCHECK_SHARD%%/*}"
+  shard_total="${HYLEON_CPPCHECK_SHARD##*/}"
+  if ((shard_index > shard_total)); then
+    echo "check.sh: HYLEON_CPPCHECK_SHARD index ${shard_index} exceeds total ${shard_total}" >&2
+    exit 2
+  fi
+  if ((write_baseline)); then
+    echo "check.sh: --write-baseline cannot run on a single shard; run it without HYLEON_CPPCHECK_SHARD" >&2
+    exit 2
+  fi
+fi
 
 tool_status=0
 (
@@ -468,6 +475,26 @@ select_units() {
 declare -A report_counts=()
 declare -A report_messages=()
 REPORT_STATUS=0
+shard_selected_empty=0
+
+filter_sources_by_shard() {
+  shard_selected_empty=0
+  ((shard_total > 1)) || return 0
+  local total="${#sources[@]}"
+  ((total > 0)) || return 0
+  local -a shard_sources=()
+  local index
+  for ((index = 0; index < total; index++)); do
+    if ((index % shard_total == shard_index - 1)); then
+      shard_sources+=("${sources[index]}")
+    fi
+  done
+  sources=("${shard_sources[@]}")
+  if ((${#sources[@]} == 0)); then
+    shard_selected_empty=1
+  fi
+}
+
 parse_report() {
   local label="$1" limit="$2"
   local status=0 line rest check key
@@ -642,7 +669,12 @@ run_full_tree_scan() {
     exit 2
   fi
   select_units 0 < <(cat "$scratch/units"; git ls-files -- src)
+  filter_sources_by_shard
   if ((${#sources[@]} == 0)); then
+    if ((shard_selected_empty)); then
+      echo "check.sh: shard ${shard_index}/${shard_total} selected no translation unit; nothing to scan in this shard"
+      exit 0
+    fi
     echo "check.sh: the full-tree selection under src/ is empty; configure $build_dir" >&2
     exit 2
   fi
@@ -650,7 +682,11 @@ run_full_tree_scan() {
     echo "$skip_note"
   fi
 
-  echo "check.sh: analyzing ${#sources[@]} translation unit(s), every compile unit plus every tracked src/ translation unit, $reason"
+  if ((shard_total > 1)); then
+    echo "check.sh: analyzing ${#sources[@]} translation unit(s), shard ${shard_index}/${shard_total}, every compile unit plus every tracked src/ translation unit, $reason"
+  else
+    echo "check.sh: analyzing ${#sources[@]} translation unit(s), every compile unit plus every tracked src/ translation unit, $reason"
+  fi
   run_tool "the full src/ scan" '{id}:{file}:{line}'
   collect_findings "the full src/ scan" "${#sources[@]}"
 }
@@ -676,8 +712,13 @@ while IFS= read -r file || [[ -n "$file" ]]; do
 done < <(git diff --name-only "$diff_base" "${CI_COMMIT_SHA:-HEAD}" -- src 2>/dev/null || true)
 
 select_units 0 <"$scratch/inputs"
+filter_sources_by_shard
 
 if ((${#sources[@]} == 0)); then
+  if ((shard_selected_empty)); then
+    echo "check.sh: shard ${shard_index}/${shard_total} selected no translation unit; nothing to scan in this shard"
+    exit 0
+  fi
   if ((changed_count == 0)); then
     echo "check.sh: no changed C++ file against ${diff_base:0:12}..${CI_COMMIT_SHA:-HEAD}"
     exit 0
@@ -700,7 +741,11 @@ fi
 if [[ -n "$skip_note" ]]; then
   echo "$skip_note"
 fi
-echo "check.sh: analyzing ${#sources[@]} changed translation unit(s), every C++ source the diff changes"
+if ((shard_total > 1)); then
+  echo "check.sh: analyzing ${#sources[@]} changed translation unit(s), shard ${shard_index}/${shard_total}, every C++ source the diff changes"
+else
+  echo "check.sh: analyzing ${#sources[@]} changed translation unit(s), every C++ source the diff changes"
+fi
 run_tool "the changed translation units" '{id}:{file}:{line}'
 collect_findings "the changed translation units" "${#sources[@]}"
 }
@@ -763,7 +808,7 @@ include_cleaner_gate() {
     shift
   done
   tool_status=0
-  require_tool "include-cleaner gate" clang-tidy || tool_status=$?
+  require_tool "include-cleaner gate" clang-tidy run-clang-tidy || tool_status=$?
   if ((tool_status != 0)); then
     exit "$tool_status"
   fi
@@ -795,8 +840,14 @@ include_cleaner_gate() {
   fi
   local clang_tidy_dir
   clang_tidy_dir="$(prepare_clang_tidy_build_dir)" || exit $?
+  local jobs="${HYLEON_INCLUDE_CLEANER_JOBS:-8}"
+  jobs="$(python3 "$repo_root/scripts/check_tidy.py" memory jobs --requested "$jobs")" || exit 2
   echo "include-cleaner: analyzing ${#sources[@]} translation unit(s)"
-  clang-tidy -p "$clang_tidy_dir" --checks='-*,misc-include-cleaner' --warnings-as-errors='*' --quiet     -extra-arg=-Wno-unknown-warning-option     --config="{CheckOptions: {misc-include-cleaner.IgnoreHeaders: '.*(duckdb|vendor|arrow|libavcodec|libavformat|libavutil|libswscale|toml[+][+])/.*'}}"     "${sources[@]}"
+  run-clang-tidy -p "$clang_tidy_dir" -j "$jobs" -quiet \
+    -clang-tidy-binary clang-tidy -checks='-*,misc-include-cleaner' -warnings-as-errors='*' \
+    -extra-arg=-Wno-unknown-warning-option \
+    -config="{CheckOptions: {misc-include-cleaner.IgnoreHeaders: '.*(duckdb|vendor|arrow|libavcodec|libavformat|libavutil|libswscale|toml[+][+])/.*'}}" \
+    "${sources[@]}"
 }
 
 if (($# == 0)); then

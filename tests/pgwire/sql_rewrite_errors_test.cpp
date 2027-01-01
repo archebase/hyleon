@@ -98,7 +98,7 @@ std::string ChainedJsonCastOperand(size_t depth, const char* op) {
 }
 
 TEST_CASE("a JSON expression the rewrite cannot parse reports the operand contract",
-          "[pgwire_catalog_compat][rewrite]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   for (const char* const query :
        {"SELECT j #>> '{a}'", "SELECT j ?| ARRAY['a']", "SELECT j ?& ARRAY['a']",
         "SELECT 1 + 2 #> '{x}'", "SELECT j #> paths"}) {
@@ -116,7 +116,7 @@ TEST_CASE("a JSON expression the rewrite cannot parse reports the operand contra
 }
 
 TEST_CASE("a JSON rewrite that keeps editing past its pass budget reports the operand contract",
-          "[pgwire_catalog_compat][rewrite]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   const std::string query = OperandChain(300);
   SqlRewriteError failure;
   REQUIRE(RewritePostgresSql(query, RewriteScope{"hyleon"}, &failure).empty());
@@ -129,7 +129,7 @@ TEST_CASE("a JSON rewrite that keeps editing past its pass budget reports the op
 }
 
 TEST_CASE("an unbalanced JSON expression reports a syntax error",
-          "[pgwire_catalog_compat][rewrite]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   const std::string query = "SELECT j #> '{a}' + (1";
   REQUIRE_FALSE(TokenizeSql(query, SqlBrackets::ParenthesesAndSquares).balanced);
   SqlRewriteError failure;
@@ -143,7 +143,7 @@ TEST_CASE("an unbalanced JSON expression reports a syntax error",
 }
 
 TEST_CASE("a JSON operator with no right operand reports the operand contract instead of throwing",
-          "[pgwire_catalog_compat][rewrite]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   for (const char* const query :
        {"SELECT j #>", "SELECT j #> ", "SELECT j #>\n", "SELECT '{}'::jsonb #>"}) {
     INFO(query);
@@ -161,7 +161,7 @@ TEST_CASE("a JSON operator with no right operand reports the operand contract in
 }
 
 TEST_CASE("a JSON rewrite that produces unparsable SQL is skipped instead of throwing",
-          "[pgwire_catalog_compat][rewrite]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   const std::string query = "SELECT jsonb_array_elements('[]'::jsonb) x";
   SqlRewriteError failure;
   std::string rewritten;
@@ -171,7 +171,7 @@ TEST_CASE("a JSON rewrite that produces unparsable SQL is skipped instead of thr
 }
 
 TEST_CASE("a bare numeric cast below the nesting limit rewrites without reporting a failure",
-          "[pgwire_catalog_compat][rewrite]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   for (const size_t depth : {3, 20, 50}) {
     const std::string query = NestedNumericCast(depth);
     SqlRewriteError failure;
@@ -183,7 +183,7 @@ TEST_CASE("a bare numeric cast below the nesting limit rewrites without reportin
 }
 
 TEST_CASE("a chained round divisor nested deeper than the stack rewrites instead of crashing",
-          "[pgwire_catalog_compat][rewrite]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   const std::string query = ChainedCountDivisor(50000);
   SqlRewriteError failure;
   std::string rewritten;
@@ -194,7 +194,7 @@ TEST_CASE("a chained round divisor nested deeper than the stack rewrites instead
 }
 
 TEST_CASE("a numeric cast chain past the compatibility limit is refused at the limit",
-          "[pgwire_catalog_compat][rewrite]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   const std::string query = ChainedNumericCast(60000);
   SqlRewriteError failure;
   REQUIRE_NOTHROW(RewritePostgresSql(query, RewriteScope{"hyleon"}, &failure));
@@ -207,7 +207,7 @@ TEST_CASE("a numeric cast chain past the compatibility limit is refused at the l
 
 TEST_CASE(
     "an indexed numeric cast chain past the limit is refused instead of overflowing the stack",
-    "[pgwire_catalog_compat][rewrite]") {
+    "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   const std::string query = IndexedNumericCast(80000);
   SqlRewriteError failure;
   REQUIRE_NOTHROW(RewritePostgresSql(query, RewriteScope{"hyleon"}, &failure));
@@ -219,7 +219,7 @@ TEST_CASE(
 }
 
 TEST_CASE("a JSON operator on a long cast chain rewrites instead of overflowing the stack",
-          "[pgwire_catalog_compat][rewrite]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   for (const char* const op : {"?", "#>"}) {
     const std::string query = ChainedJsonCastOperand(150000, op);
     SqlRewriteError failure;
@@ -242,7 +242,7 @@ TEST_CASE("a JSON operator on a long cast chain rewrites instead of overflowing 
 }
 
 TEST_CASE("a flat numeric cast chain past the stack rewrites instead of crashing",
-          "[pgwire_catalog_compat][rewrite]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_rewrite][rewrite]") {
   const std::string query = SiblingNumericCast(60000);
   SqlRewriteError failure;
   std::string rewritten;

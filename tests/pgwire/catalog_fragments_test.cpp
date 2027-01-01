@@ -129,7 +129,7 @@ struct FragmentsFixture {
 }
 
 TEST_CASE("the metadata display caches fragments and rebuilds on version change",
-          "[pgwire_catalog_compat]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_fragments]") {
   FragmentsFixture fixture;
   TableInfo table;
   fixture.CreateTable(CatalogOwnership::Managed, "fragments_catalog", table);
@@ -210,7 +210,8 @@ TEST_CASE("the metadata display caches fragments and rebuilds on version change"
   REQUIRE((read_only_cached.fragments_version == 0));
 }
 
-TEST_CASE("fragment cache CAS resolves conflicts and missing tables", "[pgwire_catalog_compat]") {
+TEST_CASE("fragment cache CAS resolves conflicts and missing tables",
+          "[pgwire_catalog_compat][pgwire_catalog_compat_fragments]") {
   FragmentsFixture fixture;
   TableInfo table;
   fixture.CreateTable(CatalogOwnership::Managed, "cas_catalog", table);
@@ -263,7 +264,7 @@ TEST_CASE("fragment cache CAS resolves conflicts and missing tables", "[pgwire_c
 }
 
 TEST_CASE("a fragment cache entry that is not a JSON array reads as no fragments",
-          "[pgwire_catalog_compat]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_fragments]") {
   FragmentsFixture fixture;
   TableInfo table;
   fixture.CreateTable(CatalogOwnership::Managed, "invalid_fragments_catalog", table);
@@ -301,7 +302,8 @@ TEST_CASE("a fragment cache entry that is not a JSON array reads as no fragments
   REQUIRE((rows[0].disk_bytes == -1));
 }
 
-TEST_CASE("a fragment cache refresh failure is reported", "[pgwire_catalog_compat]") {
+TEST_CASE("a fragment cache refresh failure is reported",
+          "[pgwire_catalog_compat][pgwire_catalog_compat_fragments]") {
   FragmentsFixture fixture;
   auto source = hyleon::storage::CreateMetadataCatalogDisplaySource();
   ::hyleon::pgwire::SetCatalogDisplaySource(source);
@@ -321,7 +323,7 @@ TEST_CASE("a fragment cache refresh failure is reported", "[pgwire_catalog_compa
 }
 
 TEST_CASE("pg_attribute numbers the columns of a dropped table from one",
-          "[pgwire_catalog_compat]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_fragments]") {
   FragmentsFixture fixture;
   auto source = hyleon::storage::CreateMetadataCatalogDisplaySource();
   ::hyleon::pgwire::SetCatalogDisplaySource(source);
@@ -354,7 +356,8 @@ TEST_CASE("pg_attribute numbers the columns of a dropped table from one",
   REQUIRE((result->Collection().GetValue(1, 1).ToString() == std::string("camera")));
 }
 
-TEST_CASE("an index oid measures bytes only and lists no fragments", "[pgwire_catalog_compat]") {
+TEST_CASE("an index oid measures bytes only and lists no fragments",
+          "[pgwire_catalog_compat][pgwire_catalog_compat_fragments]") {
   FragmentsFixture fixture;
   auto source = hyleon::storage::CreateMetadataCatalogDisplaySource();
   ::hyleon::pgwire::SetCatalogDisplaySource(source);

@@ -36,7 +36,7 @@ void RequireLowerRangeFolds() {
 }
 
 TEST_CASE("ascii case folding maps only the ASCII letter ranges",
-          "[pgwire_catalog_compat][tokens]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_tokens][tokens]") {
   RequireUpperRangeFolds();
   RequireLowerRangeFolds();
   REQUIRE((FoldAscii(static_cast<char>(0xE4)) == static_cast<char>(0xE4)));
@@ -44,7 +44,7 @@ TEST_CASE("ascii case folding maps only the ASCII letter ranges",
 }
 
 TEST_CASE("ascii case folding leaves every non-letter byte alone",
-          "[pgwire_catalog_compat][tokens]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_tokens][tokens]") {
   const std::string_view others = "0123456789-_.@:/ \x7f";
   for (const char c : others) {
     INFO(c);
@@ -54,7 +54,7 @@ TEST_CASE("ascii case folding leaves every non-letter byte alone",
 }
 
 TEST_CASE("the ASCII letter predicates accept only the two letter ranges",
-          "[pgwire_catalog_compat][tokens]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_tokens][tokens]") {
   for (int value = 0; value <= 0xFF; value++) {
     const auto byte = static_cast<char>(static_cast<unsigned char>(value));
     INFO(value);
@@ -64,7 +64,8 @@ TEST_CASE("the ASCII letter predicates accept only the two letter ranges",
   }
 }
 
-TEST_CASE("FoldAscii and UnfoldAscii fold a whole string", "[pgwire_catalog_compat][tokens]") {
+TEST_CASE("FoldAscii and UnfoldAscii fold a whole string",
+          "[pgwire_catalog_compat][pgwire_catalog_compat_tokens][tokens]") {
   REQUIRE((FoldAscii("AbC-1_zZ") == "abc-1_zz"));
   REQUIRE((UnfoldAscii("AbC-1_zZ") == "ABC-1_ZZ"));
   REQUIRE(FoldAscii("").empty());
@@ -74,7 +75,7 @@ TEST_CASE("FoldAscii and UnfoldAscii fold a whole string", "[pgwire_catalog_comp
 }
 
 TEST_CASE("EqualFold compares without regard to ASCII letter case",
-          "[pgwire_catalog_compat][tokens]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_tokens][tokens]") {
   REQUIRE(EqualFold("select", "SELECT"));
   REQUIRE(EqualFold("MiXeD 1", "mixed 1"));
   REQUIRE(EqualFold("", ""));
@@ -86,7 +87,7 @@ TEST_CASE("EqualFold compares without regard to ASCII letter case",
 }
 
 TEST_CASE("StartsWithFold compares a prefix without regard to case",
-          "[pgwire_catalog_compat][tokens]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_tokens][tokens]") {
   REQUIRE(StartsWithFold("CREATE TABLE", "create"));
   REQUIRE(StartsWithFold("create table", "CREATE"));
   REQUIRE(StartsWithFold("anything", ""));
@@ -95,7 +96,8 @@ TEST_CASE("StartsWithFold compares a prefix without regard to case",
   REQUIRE_FALSE(StartsWithFold("", "x"));
 }
 
-TEST_CASE("ContainsFold searches without regard to case", "[pgwire_catalog_compat][tokens]") {
+TEST_CASE("ContainsFold searches without regard to case",
+          "[pgwire_catalog_compat][pgwire_catalog_compat_tokens][tokens]") {
   REQUIRE(ContainsFold("has JSONB here", "jsonb"));
   REQUIRE(ContainsFold("JSONB", "jsonb"));
   REQUIRE(ContainsFold("then numeric type", "NUMERIC"));

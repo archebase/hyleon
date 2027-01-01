@@ -1,6 +1,8 @@
 #include "hyleon/sql/operators/ai_filter.hpp"
 #include <utility>
 
+#include "hyleon/sql/operators/ai_physical_common.hpp"
+
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"

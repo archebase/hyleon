@@ -57,6 +57,16 @@ function(hyleon_add_test name)
   hyleon_record_targets(HYLEON_TEST_TARGETS hyleon_test_${name})
 endfunction()
 
+function(hyleon_add_cxx_split_test name suite tag labels)
+  hyleon_add_test(
+    ${name}
+    COMMAND $<TARGET_FILE:hyleon_tests> "[${suite}][${tag}]"
+    CATCH
+    DEPENDS hyleon_tests
+    TIMEOUT 300
+    LABELS ${labels})
+endfunction()
+
 set(HYLEON_CATCH_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/vendor/duckdb/third_party/catch")
 if(NOT EXISTS "${HYLEON_CATCH_INCLUDE_DIR}/catch.hpp")
   message(FATAL_ERROR "Catch2 is missing at ${HYLEON_CATCH_INCLUDE_DIR}; the DuckDB submodule "
@@ -71,7 +81,7 @@ set_property(GLOBAL PROPERTY HYLEON_CXX_TEST_LIBRARIES "")
 set_property(GLOBAL PROPERTY HYLEON_CXX_TEST_INCLUDE_DIRS "")
 set_property(GLOBAL PROPERTY HYLEON_CXX_TEST_SUITES "")
 function(hyleon_add_cxx_test_group name)
-  cmake_parse_arguments(ARG "" "DIRECTORY" "SOURCES;LIBRARIES;INCLUDE_DIRECTORIES;LABELS" ${ARGN})
+  cmake_parse_arguments(ARG "" "DIRECTORY" "SOURCES;LIBRARIES;INCLUDE_DIRECTORIES;LABELS;INTEGRATION_SUITES" ${ARGN})
   if(NOT ARG_LABELS)
     set(ARG_LABELS unit)
   endif()
@@ -138,14 +148,22 @@ function(hyleon_add_cxx_test_group name)
     list(FIND known_suites "${suite}" suite_index)
     if(suite_index EQUAL -1)
       set_property(GLOBAL APPEND PROPERTY HYLEON_CXX_TEST_SUITES "${suite}")
-      hyleon_add_test(
-        ${suite}
-        COMMAND $<TARGET_FILE:hyleon_tests> "[${suite}]"
-        CATCH
-        DEPENDS hyleon_tests
-        COMMENT "Running the ${suite} suite"
-        TIMEOUT 300
-        LABELS ${ARG_LABELS})
+      get_property(split_suites GLOBAL PROPERTY HYLEON_CXX_SPLIT_SUITES)
+      list(FIND split_suites "${suite}" split_index)
+      if(split_index EQUAL -1)
+        set(suite_labels "${ARG_LABELS}")
+        if(suite IN_LIST ARG_INTEGRATION_SUITES)
+          set(suite_labels integration)
+        endif()
+        hyleon_add_test(
+          ${suite}
+          COMMAND $<TARGET_FILE:hyleon_tests> "[${suite}]"
+          CATCH
+          DEPENDS hyleon_tests
+          COMMENT "Running the ${suite} suite"
+          TIMEOUT 300
+          LABELS ${suite_labels})
+      endif()
     endif()
   endforeach()
   if(suite_less_sources)

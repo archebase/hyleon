@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "hyleon/sql/operators/ai_physical_common.hpp"
 #include "hyleon/sql/operators/logical_ai_filter.hpp"
 #include "hyleon/sql/operators/logical_ai_projection.hpp"
 #include "sql/functions/ai/ai_internal.hpp"
