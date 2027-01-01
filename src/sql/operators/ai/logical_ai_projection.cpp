@@ -1,6 +1,7 @@
 #include "hyleon/sql/operators/logical_ai_projection.hpp"
 #include <utility>
 
+#include "hyleon/sql/operators/ai_physical_common.hpp"
 #include "hyleon/sql/operators/ai_projection.hpp"
 
 #include <string>

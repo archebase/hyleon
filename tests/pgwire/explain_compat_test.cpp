@@ -65,7 +65,7 @@ void RequireTimingRewrites(const std::string& query, const std::string& inner) {
 }
 
 TEST_CASE("EXPLAIN plans the same JSON and numeric rewrites as a bare query",
-          "[pgwire_catalog_compat][explain]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_explain][explain]") {
   CatalogCompatFixture fixture;
   for (const auto& query : ExplainedQueries()) {
     const auto inner = Rewrite(query);
@@ -76,7 +76,7 @@ TEST_CASE("EXPLAIN plans the same JSON and numeric rewrites as a bare query",
 }
 
 TEST_CASE("EXPLAIN accepts TIMING ON, which DuckDB does not parse",
-          "[pgwire_catalog_compat][explain]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_explain][explain]") {
   CatalogCompatFixture fixture;
   Query(fixture.connection, "CREATE TABLE timing_probe AS SELECT range AS id FROM range(16)");
   for (const char* const timing : {"on", "ON", "true", "TRUE", "yes", "t", "1"}) {
@@ -93,7 +93,7 @@ TEST_CASE("EXPLAIN accepts TIMING ON, which DuckDB does not parse",
 }
 
 TEST_CASE("EXPLAIN preserves ANALYZE and does not execute a plain plan",
-          "[pgwire_catalog_compat][explain]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_explain][explain]") {
   CatalogCompatFixture fixture;
   REQUIRE((!fixture.connection.Query("CREATE SEQUENCE explain_counter")->HasError()));
   const std::string query = "SELECT nextval('explain_counter'), '{\"x\":1}'::jsonb #> '{x}'";
@@ -110,7 +110,7 @@ TEST_CASE("EXPLAIN preserves ANALYZE and does not execute a plain plan",
 }
 
 TEST_CASE("EXPLAIN keeps its scope and does not reinterpret literals or other statements",
-          "[pgwire_catalog_compat][explain]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_explain][explain]") {
   const std::map<std::string, std::string, std::less<>> settings = {{"application_name", "probe"}};
   const ::hyleon::pgwire::RewriteScope scope{"hyleon", &settings};
   const std::string query = "SELECT current_setting('application_name')";

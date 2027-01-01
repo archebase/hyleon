@@ -16,7 +16,7 @@ using ::hyleon::storage::TransactionStillActive;
 }
 
 TEST_CASE("a transaction entry name carries the read version its file was named with",
-          "[pgwire_catalog_compat]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_tokens]") {
   REQUIRE((TransactionReadVersion("7-6c1a4c4e-2b16-4b5e-9c4e-1b4a6f0e9d22.txn") ==
            std::optional<uint64_t>(7)));
   REQUIRE((TransactionReadVersion("0-1.txn") == std::optional<uint64_t>(0)));
@@ -40,7 +40,7 @@ TEST_CASE("a transaction entry name carries the read version its file was named 
 }
 
 TEST_CASE("a transaction at the read version 64-bit maximum stays active for a later dataset",
-          "[pgwire_catalog_compat]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_tokens]") {
   constexpr auto kMaximum = std::numeric_limits<uint64_t>::max();
   REQUIRE(TransactionStillActive(kMaximum, 2));
   REQUIRE(TransactionStillActive(kMaximum - 1, 2));
@@ -53,7 +53,7 @@ TEST_CASE("a transaction at the read version 64-bit maximum stays active for a l
 }
 
 TEST_CASE("a dataset version reads only the decimal text after its last colon",
-          "[pgwire_catalog_compat]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_tokens]") {
   REQUIRE((DatasetVersionNumber("lance-version:000000000012") == std::optional<uint64_t>(12)));
   REQUIRE((DatasetVersionNumber("snapshot:a:7") == std::optional<uint64_t>(7)));
   REQUIRE((DatasetVersionNumber(":0") == std::optional<uint64_t>(0)));

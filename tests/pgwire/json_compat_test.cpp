@@ -85,7 +85,7 @@ void RequireArrayEvaluationOnce(JsonFixture& fixture) {
 }
 
 TEST_CASE("PostgreSQL JSON scalar types and values keep null distinctions",
-          "[pgwire_catalog_compat][json]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
   JsonFixture fixture;
   const std::vector<std::string> expected = {"object", "array",  "string",    "boolean",
                                              "null",   "number", "<SQL NULL>"};
@@ -99,7 +99,7 @@ TEST_CASE("PostgreSQL JSON scalar types and values keep null distinctions",
 }
 
 TEST_CASE("PostgreSQL JSON paths use runtime containers and preserve missing versus JSON null",
-          "[pgwire_catalog_compat][json]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
   JsonFixture fixture;
   const std::vector<std::pair<std::string, std::string>> cases = {
       {R"('{"a":{"b":[1,2]}}'::jsonb #> '{a,b}')", "[1,2]"},
@@ -126,7 +126,7 @@ TEST_CASE("PostgreSQL JSON paths use runtime containers and preserve missing ver
 }
 
 TEST_CASE("a JSON path literal with an extended string prefix decodes its escapes",
-          "[pgwire_catalog_compat][json]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
   JsonFixture fixture;
   const std::vector<std::pair<std::string, std::string>> cases = {
       {R"('{"a":1}'::jsonb #> E'{\x61}')", "1"},
@@ -140,7 +140,7 @@ TEST_CASE("a JSON path literal with an extended string prefix decodes its escape
 }
 
 TEST_CASE("an escaped array path element is a key, not the NULL keyword",
-          "[pgwire_catalog_compat][json]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
   JsonFixture fixture;
   const std::vector<std::pair<std::string, std::string>> cases = {
       {R"('{"NULL":6}'::jsonb #> '{\NULL}')", "6"},
@@ -157,7 +157,7 @@ TEST_CASE("an escaped array path element is a key, not the NULL keyword",
 
 TEST_CASE(
     "PostgreSQL JSON existence handles top-level strings and never treats numeric elements as text",
-    "[pgwire_catalog_compat][json]") {
+    "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
   JsonFixture fixture;
   const std::vector<std::string> expected = {"true",  "true",  "false",     "true",
                                              "false", "false", "<SQL NULL>"};
@@ -168,7 +168,7 @@ TEST_CASE(
 }
 
 TEST_CASE("ordinary object paths do not construct a recursive JSON relation",
-          "[pgwire_catalog_compat][json]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
   const auto rewritten = Rewrite("SELECT payload #> '{timeSegment,segments}' FROM records");
   REQUIRE(
       (rewritten.find("json_extract((payload), '/timeSegment/segments')") != std::string::npos));
@@ -195,7 +195,7 @@ TEST_CASE("ordinary object paths do not construct a recursive JSON relation",
 
 TEST_CASE(
     "the unchanged annotation LATERAL expression exposes the JSON value under its table alias",
-    "[pgwire_catalog_compat][json]") {
+    "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
   JsonFixture fixture;
   const auto result = fixture.Values(R"SQL(
     SELECT SUM((segment->>'endTime')::BIGINT - (segment->>'startTime')::BIGINT)
@@ -219,7 +219,7 @@ TEST_CASE(
 }
 
 TEST_CASE("JSON table expansion uses native unnest without losing values aliases or nulls",
-          "[pgwire_catalog_compat][json]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
   JsonFixture fixture;
   RequireUnnestRewrite();
   RequireUnnestValues(fixture);
@@ -229,7 +229,7 @@ TEST_CASE("JSON table expansion uses native unnest without losing values aliases
 }
 
 TEST_CASE("unsupported JSON expressions fail instead of changing operator precedence",
-          "[pgwire_catalog_compat][json]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
   for (const char* const query :
        {"SELECT a || b ? 'x'", "SELECT a + b #> '{x}'", "SELECT j #> paths",
         "SELECT j #> '{a,{b}}'", "SELECT j #>> '{a}'", "SELECT j ?| ARRAY['a']"}) {
@@ -256,7 +256,7 @@ TEST_CASE("unsupported JSON expressions fail instead of changing operator preced
 }
 
 TEST_CASE("report calendar labels and date filters keep the original PostgreSQL format",
-          "[pgwire_catalog_compat][date]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_json][date]") {
   JsonFixture fixture;
   REQUIRE((fixture.Values("SELECT to_char(DATE '2026-11-16','YYYY-MM-DD')") ==
            std::vector<std::string>{"2026-11-16"}));

@@ -1,7 +1,4 @@
-file(GLOB_RECURSE HYLEON_FORMAT_FILES CONFIGURE_DEPENDS ${HYLEON_CXX_HEADER_PATTERNS}
-     ${HYLEON_CXX_SOURCE_PATTERNS})
 file(GLOB_RECURSE HYLEON_TIDY_FILES CONFIGURE_DEPENDS ${HYLEON_CXX_SOURCE_PATTERNS})
-list(SORT HYLEON_FORMAT_FILES)
 list(SORT HYLEON_TIDY_FILES)
 
 find_program(CLANG_FORMAT_BIN NAMES clang-format clang-format-20 clang-format-19 clang-format-18)
@@ -31,16 +28,16 @@ if(hyleon_dev_tools_available)
 
 add_custom_target(
   hyleon_check_format
-  COMMAND "${CLANG_FORMAT_BIN}" --dry-run --Werror
-          "--style=file:${CMAKE_SOURCE_DIR}/scripts/lint/clang-format" ${HYLEON_FORMAT_FILES}
+  COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/check_format.py"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   COMMENT "Checking Hyleon source formatting"
   VERBATIM)
 hyleon_record_targets(HYLEON_CHECK_TARGETS hyleon_check_format)
 
 add_custom_target(
   hyleon_fix_format
-  COMMAND "${CLANG_FORMAT_BIN}" -i
-          "--style=file:${CMAKE_SOURCE_DIR}/scripts/lint/clang-format" ${HYLEON_FORMAT_FILES}
+  COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/check_format.py" --fix
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   COMMENT "Formatting Hyleon sources"
   VERBATIM)
 hyleon_record_targets(HYLEON_FIX_TARGETS hyleon_fix_format)
@@ -79,39 +76,14 @@ if(HYLEON_GIT_BIN)
     OUTPUT_STRIP_TRAILING_WHITESPACE)
   string(REPLACE "\n" ";" hyleon_py_files "${hyleon_py_files}")
 endif()
-set(hyleon_shared_py_files "")
-set(hyleon_driver_py_files "")
-foreach(hyleon_py_file IN LISTS hyleon_py_files)
-  if(hyleon_py_file MATCHES "^integration_test/driver/")
-    list(APPEND hyleon_driver_py_files "${hyleon_py_file}")
-  else()
-    list(APPEND hyleon_shared_py_files "${hyleon_py_file}")
-  endif()
-endforeach()
 if(NOT hyleon_py_files)
   message(STATUS "no Python file is tracked; the hyleon_check_python_sdk target is not created")
 elseif(HYLEON_RUFF_BIN OR HYLEON_UVX_BIN)
-  if(HYLEON_RUFF_BIN)
-    set(hyleon_ruff_prefix "${HYLEON_RUFF_BIN}")
-    set(hyleon_ruff_comment "Checking the Python SDK with ruff")
-  else()
-    set(hyleon_ruff_prefix "${HYLEON_UVX_BIN}" --from "ruff==0.17.6" ruff)
-    set(hyleon_ruff_comment "Checking the Python SDK with ruff through uvx")
-  endif()
-  set(hyleon_ruff_config "${CMAKE_SOURCE_DIR}/scripts/lint/ruff.toml")
-  set(hyleon_ruff_commands
-      COMMAND ${hyleon_ruff_prefix} check --config "${hyleon_ruff_config}" ${hyleon_shared_py_files}
-      COMMAND ${hyleon_ruff_prefix} format --check --config "${hyleon_ruff_config}" ${hyleon_shared_py_files})
-  if(hyleon_driver_py_files)
-    list(APPEND hyleon_ruff_commands
-        COMMAND ${hyleon_ruff_prefix} check ${hyleon_driver_py_files}
-        COMMAND ${hyleon_ruff_prefix} format --check ${hyleon_driver_py_files})
-  endif()
   add_custom_target(
     hyleon_check_python_sdk
-    ${hyleon_ruff_commands}
+    COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/check_python.py"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    COMMENT "${hyleon_ruff_comment}"
+    COMMENT "Checking the Python SDK with ruff"
     VERBATIM)
   hyleon_record_targets(HYLEON_CHECK_TARGETS hyleon_check_python_sdk)
 else()

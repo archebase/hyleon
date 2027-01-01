@@ -816,7 +816,7 @@ TEST_CASE("a call cancelled while the provider is silent returns InterruptExcept
   auto& db = fixture.Db();
   (void)db;
 
-  constexpr int64_t SILENT_MS = 3000;
+  constexpr int64_t SILENT_MS = 1000;
   constexpr int64_t INTERRUPT_AFTER_MS = 200;
 
   auto caller = fixture.PeerConnection();
@@ -859,7 +859,7 @@ TEST_CASE("a queued request cancelled behind a full gate returns in bounded time
     Execute(connection, "SET ai_secret='chatprovider'");
     Execute(connection, "SET ai_model='mock-model'");
     Execute(connection, "SET ai_max_concurrency=1");
-    auto result = connection.Query("SELECT ai_eval('GATEHOLD MOCK_DELAY_MS_3000')");
+    auto result = connection.Query("SELECT ai_eval('GATEHOLD MOCK_DELAY_MS_1000')");
     if (result->HasError()) {
       holder_error = result->GetError();
     }
@@ -910,7 +910,7 @@ TEST_CASE("a queued request behind a full gate stops at ai_total_timeout_s", "[a
   auto& db = fixture.Db();
   (void)db;
 
-  constexpr int64_t HOLD_MS = 3000;
+  constexpr int64_t HOLD_MS = 2000;
   constexpr int64_t WAITER_TIMEOUT_S = 1;
 
   std::string holder_error;

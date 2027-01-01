@@ -77,7 +77,7 @@ void VerifyIntegratedSumQuotientCommentIsKeptOnce(NumericFixture& fixture) {
 }
 
 TEST_CASE("integral SUM quotients stay decimal through CTE and FILTER projections",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   VerifyIntegratedSumQuotientCases(fixture);
   VerifyIntegratedSumQuotientCommentIsKeptOnce(fixture);
@@ -142,7 +142,7 @@ void VerifyUnsupportedProjectionQuotientsKeepTheirInput() {
 }
 
 TEST_CASE("projection quotient preserves null priority native floating inputs and bounds",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   VerifyEmptyProjectionQuotientIsNull(fixture);
   VerifyNativeInputProjectionQuotient(fixture);
@@ -216,7 +216,7 @@ void VerifyRoundedIntegralHourUnsupportedFormsStayOpaque() {
 }
 
 TEST_CASE("rounded integral hours per count keep the sequential PostgreSQL result",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   VerifyRoundedIntegralHourCases(fixture);
   VerifyRoundedIntegralHourWithoutDaysIsNull(fixture);
@@ -225,7 +225,7 @@ TEST_CASE("rounded integral hours per count keep the sequential PostgreSQL resul
 }
 
 TEST_CASE("bounded chained rounding matches PostgreSQL scale and denominator boundaries",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   struct Oracle {
     const char* numerator;
@@ -266,7 +266,7 @@ TEST_CASE("bounded chained rounding matches PostgreSQL scale and denominator bou
 }
 
 TEST_CASE("PG numeric SUM division keeps the original report values",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   fixture.Execute("CREATE TABLE samples(id INTEGER, seconds BIGINT)");
   fixture.Execute(
@@ -320,7 +320,7 @@ void VerifyEmptyRoundedScaleIsNull(NumericFixture& fixture) {
 }
 
 TEST_CASE("PG numeric supported rounding scales keep signed ties away from zero",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   fixture.Execute("CREATE TABLE samples(seconds BIGINT)");
   const std::vector<std::string> inputs = {"1800", "180", "18"};
@@ -335,7 +335,7 @@ TEST_CASE("PG numeric supported rounding scales keep signed ties away from zero"
 }
 
 TEST_CASE("PG numeric rewrite respects aliases comments and a signed divisor",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   fixture.Execute("CREATE TABLE samples(\"seconds\" BIGINT)");
   fixture.Execute("INSERT INTO samples VALUES (275705)");
@@ -352,7 +352,7 @@ TEST_CASE("PG numeric rewrite respects aliases comments and a signed divisor",
 }
 
 TEST_CASE("PG numeric rewrite does not alter explicit precision or opaque SQL",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   const std::vector<std::string> unchanged = {
       "SELECT ROUND((SUM(seconds)/3600.0)::numeric(18,3),2) FROM samples",
       "SELECT ROUND(CAST(SUM(seconds)/3600.0 AS decimal(38,6)),2) FROM samples",
@@ -377,7 +377,7 @@ TEST_CASE("PG numeric rewrite does not alter explicit precision or opaque SQL",
 }
 
 TEST_CASE("PG unsupported quotient forms only receive the bare cast compatibility",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   for (const std::string sql :
        {"SELECT private.round((SUM(seconds)/3600.0)::numeric,2) FROM samples",
         "SELECT ROUND((SUM(seconds)/3600)::numeric,2) FROM samples",
@@ -444,7 +444,7 @@ void VerifyHugeintBareCastBounds(NumericFixture& fixture) {
 }
 
 TEST_CASE("PG bare numeric casts preserve integer and declared decimal scale",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   VerifyIntegerBareCastKeepsDecimalZeroScale(fixture);
   VerifyDeclaredDecimalBareCastKeepsScale(fixture);
@@ -453,7 +453,7 @@ TEST_CASE("PG bare numeric casts preserve integer and declared decimal scale",
 }
 
 TEST_CASE("PG bare numeric float and text keep their existing fallback conversion",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   for (const std::string sql :
        {"SELECT CAST(1.23456 AS DOUBLE)::numeric", "SELECT CAST('1.23456' AS numeric)",
@@ -469,7 +469,7 @@ TEST_CASE("PG bare numeric float and text keep their existing fallback conversio
 }
 
 TEST_CASE("PG bare numeric casts keep complete prepared parameter tokens",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   const auto result =
       Rewrite("SELECT $1::int AS i, $2::text AS t, $3::numeric AS n, $4::boolean AS b");
   REQUIRE((result.find("\"__hyleon_internal_helpers\".main.__hyleon_numeric($3)") !=
@@ -483,7 +483,7 @@ TEST_CASE("PG bare numeric casts keep complete prepared parameter tokens",
 }
 
 TEST_CASE("PG unrounded quotient respects the original expression boundary",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   auto addition = fixture.Query("SELECT 10 + 12::numeric / 3600.0");
   INFO((addition->HasError() ? addition->GetError() : ""));
@@ -505,7 +505,7 @@ TEST_CASE("PG unrounded quotient respects the original expression boundary",
 }
 
 TEST_CASE("PG numeric aggregate aliases filters and rates avoid intermediate double rounding",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   const std::vector<std::pair<std::string, std::string>> cases = {
       {"SELECT ROUND((COALESCE(SUM(v),0)/3600.0)::numeric,2) FROM (VALUES(17::bigint)) t(v)",
@@ -550,7 +550,7 @@ TEST_CASE("PG numeric aggregate aliases filters and rates avoid intermediate dou
 }
 
 TEST_CASE("PG exact quotient preserves unrelated casts and other uses of the same CTE alias",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   auto result = fixture.Query(
       "WITH b AS (SELECT v::numeric amount FROM (VALUES(17::bigint)) t(v)) "
@@ -565,7 +565,7 @@ TEST_CASE("PG exact quotient preserves unrelated casts and other uses of the sam
 }
 
 TEST_CASE("PG expression quotient has explicit decimal scale and precision bounds",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   const std::vector<std::pair<std::string, std::string>> cases = {
       {"SELECT v::numeric/10000.0 FROM (VALUES(10001::bigint)) t(v)", "1.00010000000000000000"},
@@ -604,7 +604,7 @@ TEST_CASE("PG expression quotient has explicit decimal scale and precision bound
 }
 
 TEST_CASE("PG numeric permits a SELECT CTE trailing semicolon and multiple outputs",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   auto result = fixture.Query(
       "WITH samples AS (SELECT CAST(275705 AS BIGINT) AS seconds) "
@@ -617,7 +617,7 @@ TEST_CASE("PG numeric permits a SELECT CTE trailing semicolon and multiple outpu
 }
 
 TEST_CASE("PG numeric supports the signed integer column families",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   for (const std::string type : {"SMALLINT", "INTEGER", "BIGINT"}) {
     fixture.Execute("CREATE OR REPLACE TABLE samples(value " + type + ")");
@@ -630,7 +630,7 @@ TEST_CASE("PG numeric supports the signed integer column families",
 }
 
 TEST_CASE("PG numeric refuses floating-point and boolean SUM inputs",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   for (const std::string type : {"DOUBLE", "BOOLEAN"}) {
     fixture.Execute("CREATE OR REPLACE TABLE samples(value " + type + ")");
@@ -643,7 +643,7 @@ TEST_CASE("PG numeric refuses floating-point and boolean SUM inputs",
 }
 
 TEST_CASE("PG numeric accepts checked integral and fractional DECIMAL aliases",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   fixture.Execute("CREATE TABLE samples(value DECIMAL(31,10))");
   const std::vector<std::pair<std::string, std::string>> cases = {
@@ -733,7 +733,7 @@ void VerifyTextDifferenceInvalidInputsAreRefused(NumericFixture& fixture) {
 }
 
 TEST_CASE("integral text differences keep their units before a CTE aggregate",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   fixture.Execute("CREATE TABLE samples(stop VARCHAR,start VARCHAR)");
   VerifyTextDifferenceCases(fixture);
@@ -743,7 +743,7 @@ TEST_CASE("integral text differences keep their units before a CTE aggregate",
 }
 
 TEST_CASE("checked decimal aggregates do not evaluate an unused overflowing decimal SUM",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   fixture.Execute("CREATE TABLE samples(value DECIMAL(38,18))");
   fixture.Execute("INSERT INTO samples SELECT 9000000000000000000 FROM range(20)");
@@ -755,7 +755,7 @@ TEST_CASE("checked decimal aggregates do not evaluate an unused overflowing deci
 }
 
 TEST_CASE("PG numeric checks the finite PostgreSQL division range",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   fixture.Execute("CREATE TABLE samples(value BIGINT)");
   fixture.Execute("INSERT INTO samples VALUES (3599999999999999)");
@@ -781,7 +781,7 @@ TEST_CASE("PG numeric checks the finite PostgreSQL division range",
 }
 
 TEST_CASE("PG numeric bound arithmetic handles negative powers and an empty nonzero range",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   NumericFixture fixture;
   fixture.Execute("CREATE TABLE samples(value BIGINT)");
   fixture.Execute("INSERT INTO samples VALUES (123456789012345)");
@@ -804,7 +804,7 @@ TEST_CASE("PG numeric bound arithmetic handles negative powers and an empty nonz
 }
 
 TEST_CASE("integral numeric difference division keeps the pinned rewrite text",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   const std::string rewritten = Rewrite("SELECT (a::numeric - b::numeric) / 100.0 FROM t");
   REQUIRE((rewritten.find("__hyleon_integral_numeric") != std::string::npos));
   REQUIRE((rewritten == "SELECT decimal_division(CAST((\"__hyleon_internal_helpers\".main."
@@ -814,7 +814,7 @@ TEST_CASE("integral numeric difference division keeps the pinned rewrite text",
 }
 
 TEST_CASE("integral numeric difference division returns tokens on its own text",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   const std::string query = "SELECT (a::numeric - b::numeric) / 100.0 FROM t";
   const auto initial = TokenizeSql(query, SqlBrackets::ParenthesesAndSquares);
   const SqlText rewritten = RewriteRoundedNumericDivision(query, initial);
@@ -856,7 +856,7 @@ void VerifyIntegerQuotientSteps(const std::vector<IntegerQuotientScaleStep>& ste
 }
 
 TEST_CASE("integer quotient weights and scales come from the shared ladder",
-          "[pgwire_catalog_compat][numeric]") {
+          "[pgwire_catalog_compat][pgwire_catalog_compat_numeric][numeric]") {
   VerifyIntegerWeightBands();
   VerifyIntegerQuotientSteps(IntegerQuotientScaleSteps(0, 20),
                              {{-1, 20}, {0, 16}, {1, 12}, {2, 8}, {3, 4}, {4, 0}});

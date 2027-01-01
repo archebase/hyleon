@@ -870,7 +870,7 @@ TEST_CASE("a registry CREATE TABLE words an empty or non-constant option error b
 
 TEST_CASE("every open of a dataset returns a fresh handle and reports no cache hit",
           "[session_assertions]") {
-  PlanFixture fixture("dataset_no_cache");
+  PlanFixture fixture("dataset_no_cache_session");
   auto& db = fixture.Db();
   const auto dataset = fixture.Path("fresh.lance");
   Execute(db, "COPY (SELECT 1::BIGINT AS id) TO " + SqlLiteral(dataset) +

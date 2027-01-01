@@ -4,6 +4,7 @@
 #include "hyleon/sql/functions/ai.hpp"
 #include "hyleon/sql/functions/ai_image_arguments.hpp"
 #include "hyleon/sql/functions/ai_options.hpp"
+#include "hyleon/sql/operators/ai_physical_common.hpp"
 #include "hyleon/types/hyleon_types.hpp"
 #include "sql/functions/ai/ai_internal.hpp"
 

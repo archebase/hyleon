@@ -1018,7 +1018,8 @@ constexpr auto kCatalogRewriteChecks = std::to_array<CatalogRewriteCheck>({
     {"a failed compatibility probe refuses the installation", CheckInstallRefused},
 });
 
-TEST_CASE("the postgresql catalog a connection reaches", "[pgwire_catalog_compat]") {
+TEST_CASE("the postgresql catalog a connection reaches",
+          "[pgwire_catalog_compat][pgwire_catalog_compat_catalog]") {
   CatalogCompatFixture fixture{};
   auto& connection = fixture.connection;
 
@@ -1028,7 +1029,8 @@ TEST_CASE("the postgresql catalog a connection reaches", "[pgwire_catalog_compat
   }
 }
 
-TEST_CASE("a rewritten statement keeps its postgresql shape", "[pgwire_catalog_compat]") {
+TEST_CASE("a rewritten statement keeps its postgresql shape",
+          "[pgwire_catalog_compat][pgwire_catalog_compat_catalog]") {
   for (const CatalogRewriteCheck& check : kCatalogRewriteChecks) {
     INFO(check.name);
     check.run();
@@ -1041,7 +1043,8 @@ TEST_CASE("a rewritten statement keeps its postgresql shape", "[pgwire_catalog_c
   }
 }
 
-TEST_CASE("catalog views are scoped to the current database", "[pgwire_catalog_compat]") {
+TEST_CASE("catalog views are scoped to the current database",
+          "[pgwire_catalog_compat][pgwire_catalog_compat_catalog]") {
   CatalogCompatFixture fixture{};
   auto& connection = fixture.connection;
 
