@@ -49,7 +49,7 @@ TEST_CASE("stereo rectify gives horizontal epipolar lines", "[stereo_rectify]") 
   auto r = hyleon::sql::StereoRectifyPinhole(K1, K2, R, T, hyleon::sql::MakeStereoSize(640, 480));
 
   REQUIRE((std::abs(r.focal - 417.5) < 1e-9));
-  double const baseline = hyleon::sql::Norm3(T[0], T[1], T[2]);
+  double const baseline = hyleon::media::Norm3(T[0], T[1], T[2]);
   REQUIRE((std::abs(r.P2[3] - (-r.focal * baseline)) < 1e-9));
 
   std::array<double, 3> X = {0.2, -0.1, 1.0};

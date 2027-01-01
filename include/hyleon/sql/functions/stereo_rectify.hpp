@@ -21,10 +21,6 @@ struct RectifyResult {
   double cx, cy;
 };
 
-inline double Norm3(double x, double y, double z) {
-  return hyleon::media::Norm3(x, y, z);
-}
-
 inline void AtB3(std::span<const double, 9> A, std::span<const double, 3> b,
                  std::span<double, 3> out) {
   for (int i = 0; i < 3; i++) {
@@ -79,7 +75,7 @@ inline RectifyResult StereoRectifyPinhole(std::span<const double, 9> K1,
   std::array<double, 3> RtT{};
   AtB3(R, T, RtT);
   std::array<double, 3> e1 = {-RtT[0], -RtT[1], -RtT[2]};
-  double n = Norm3(e1[0], e1[1], e1[2]);
+  double n = hyleon::media::Norm3(e1[0], e1[1], e1[2]);
   if (!(n > 0.0)) {
     throw std::invalid_argument("the stereo baseline must be positive");
   }
@@ -92,7 +88,7 @@ inline RectifyResult StereoRectifyPinhole(std::span<const double, 9> K1,
   e2[0] -= dot * e1[0];
   e2[1] -= dot * e1[1];
   e2[2] -= dot * e1[2];
-  n = Norm3(e2[0], e2[1], e2[2]);
+  n = hyleon::media::Norm3(e2[0], e2[1], e2[2]);
   if (!(n > 0.0)) {
     throw std::invalid_argument("the stereo baseline must not be parallel to the optical axis");
   }
@@ -120,7 +116,7 @@ inline RectifyResult StereoRectifyPinhole(std::span<const double, 9> K1,
   r.cy = 0.5 * (height - 1);
   const double f = r.focal;
 
-  const double baseline = Norm3(T[0], T[1], T[2]);
+  const double baseline = hyleon::media::Norm3(T[0], T[1], T[2]);
   const double tx = -f * baseline;
   const std::array<double, 12> P1 = {f, 0, r.cx, 0, 0, f, r.cy, 0, 0, 0, 1, 0};
   const std::array<double, 12> P2 = {f, 0, r.cx, tx, 0, f, r.cy, 0, 0, 0, 1, 0};
@@ -174,7 +170,7 @@ inline void Inv3(std::span<const double, 9> A, std::span<double, 9> out) {
   const double g = A[6];
   const double h = A[7];
   const double i = A[8];
-  const double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+  const double det = Det3(A);
   if (!std::isfinite(det) || det == 0.0) {
     throw std::invalid_argument("the matrix to invert must be non-singular");
   }

@@ -114,11 +114,6 @@ inline std::span<const double> RequireFiniteValues(std::span<const double> value
   return values;
 }
 
-inline std::span<const double> RequireFiniteValues(const std::vector<double>& values,
-                                                   const char* what) {
-  return RequireFiniteValues(std::span<const double>(values), what);
-}
-
 inline void ImageShapeOf(const ImageValue& image, const char* what) {
   RequirePositiveImageShape(image.width, image.height, what);
 }
@@ -156,7 +151,8 @@ inline Projection3x3 ProjectionBlock(std::span<const double, 12> p) {
 }
 
 inline Projection3x3 ProjectionBlock(const std::vector<double>& p) {
-  return ProjectionBlock(std::span<const double, 12>(RequireFiniteValues(p, "p").data(), 12));
+  return ProjectionBlock(
+      std::span<const double, 12>(RequireFiniteValues(std::span<const double>(p), "p").data(), 12));
 }
 
 }
