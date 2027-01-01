@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -555,10 +556,11 @@ bool IsVideoEpisode(const McapSummary& summary, idx_t& video_topic_count) {
 
 bool ReadFmp4Int(const TableFunctionBindInput& input, const char* name, int64_t minimum,
                  int64_t maximum, int64_t& out) {
-  if (NamedArgument(input, name) == nullptr) {
+  const auto value = OptionalNamedArgument<int64_t>(input, name, duckdb::LogicalType::BIGINT);
+  if (!value) {
     return false;
   }
-  out = IntegerArgument(input, name, minimum);
+  out = *value;
   if (out < minimum || out > maximum) {
     throw InvalidInputException("mcap_images_fmp4: %s must be between %lld and %lld, %lld given",
                                 name, minimum, maximum, out);
@@ -593,11 +595,13 @@ void ReadFmp4Options(const TableFunctionBindInput& input, Fmp4EncodeOptions& out
   if (ReadFmp4Int(input, "keyint_min", 0, 1000000, value)) {
     out.keyint_min = static_cast<int32_t>(value);
   }
-  if (NamedArgument(input, "scenecut") != nullptr) {
-    out.scenecut = BooleanArgument(input, "scenecut", false);
+  if (const auto scenecut =
+          OptionalNamedArgument<bool>(input, "scenecut", duckdb::LogicalType::BOOLEAN)) {
+    out.scenecut = *scenecut;
   }
-  if (NamedArgument(input, "fps") != nullptr) {
-    const auto fps = DoubleArgument(input, "fps", 0);
+  if (const auto fps_value =
+          OptionalNamedArgument<double>(input, "fps", duckdb::LogicalType::DOUBLE)) {
+    const auto fps = *fps_value;
     if (!std::isfinite(fps) || fps < 0 || fps > 1000) {
       throw InvalidInputException(
           "mcap_images_fmp4: fps must be between 0 and 1000, %f given (0 derives it from the "
