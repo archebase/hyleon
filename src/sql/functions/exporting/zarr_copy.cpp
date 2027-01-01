@@ -86,6 +86,16 @@ std::string NodeName(const std::string& name, idx_t index) {
   return "column_" + std::to_string(index) + "_" + sanitized;
 }
 
+std::string UniqueNodeName(const std::string& name, idx_t column,
+                           const std::vector<std::string>& used) {
+  const auto base = NodeName(name, column);
+  auto node = base;
+  for (idx_t suffix = column; std::find(used.begin(), used.end(), node) != used.end(); suffix++) {
+    node = base + "_" + std::to_string(suffix);
+  }
+  return node;
+}
+
 void AppendUtf32(std::string& out, std::string_view text, idx_t width, const std::string& column) {
   idx_t written = 0;
   for (size_t index = 0; index < text.size();) {
@@ -406,14 +416,7 @@ unique_ptr<FunctionData> ZarrBind([[maybe_unused]] ClientContext& context,
           "COPY FORMAT zarr cannot write column %s: the type %s has no array representation", name,
           value_type.ToString());
     }
-    auto node = NodeName(name, column);
-    for (const auto& used : bind->nodes) {
-      if (used == node) {
-        node += "_";
-        node += std::to_string(column);
-      }
-    }
-    bind->nodes.push_back(std::move(node));
+    bind->nodes.push_back(UniqueNodeName(name, column, bind->nodes));
   }
   bind->chunk_rows =
       static_cast<idx_t>(BoundedIntegerOption(input.info, "chunk_rows", 1024, 1, kMaxChunkRows));

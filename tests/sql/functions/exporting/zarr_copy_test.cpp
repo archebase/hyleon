@@ -167,6 +167,26 @@ TEST_CASE("an array under a name a zarr node cannot hold is renamed", "[export_z
   REQUIRE((attrs.find("\"array\": \"column_2_a_b\"") != std::string::npos));
 }
 
+TEST_CASE("a renamed zarr array that collides again still gets its own node", "[export_zarr]") {
+  const ScratchPath path("/tmp/hyleon_export_zarr_secondary_node");
+  EngineFixture fixture;
+  auto& session = fixture.Session();
+  const auto copy = session.Query(
+      "COPY (SELECT 1.0::DOUBLE AS \"column_1_a_b_2\", 2.0::DOUBLE AS \"a?b\", "
+      "3.0::DOUBLE AS \"column_1_a_b\") TO '" +
+      path + "' (FORMAT zarr)");
+  if (copy->HasError()) {
+    FAIL(copy->GetError());
+  }
+  const auto attrs = ReadFile(path + "/.zattrs");
+  REQUIRE((attrs.find("\"array\": \"column_1_a_b_2\"") != std::string::npos));
+  REQUIRE((attrs.find("\"array\": \"column_1_a_b\"") != std::string::npos));
+  REQUIRE((attrs.find("\"array\": \"column_1_a_b_3\"") != std::string::npos));
+  RequireContains(path + "/column_1_a_b_2/.zarray", "\"shape\": [1]");
+  RequireContains(path + "/column_1_a_b/.zarray", "\"shape\": [1]");
+  RequireContains(path + "/column_1_a_b_3/.zarray", "\"shape\": [1]");
+}
+
 TEST_CASE("a zarr copy the writer refuses reports why", "[export_zarr]") {
   struct Refusal {
     const char* name;
