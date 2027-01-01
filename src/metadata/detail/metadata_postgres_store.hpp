@@ -259,6 +259,8 @@ private:
   mutable std::mutex broken_mutex_;
   std::string broken_reason_;
   bool session_transaction_ = false;
+  bool transaction_poisoned_ = false;
+  bool transaction_written_ = false;
 };
 
 }

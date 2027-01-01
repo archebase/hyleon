@@ -48,6 +48,8 @@ void PostgresMetadataStore::BeginSessionTransaction() {
   }
   const auto lease = Acquire();
   Execute(TransactionBeginStatement());
+  transaction_poisoned_ = false;
+  transaction_written_ = false;
   session_transaction_ = true;
 }
 
@@ -224,6 +226,8 @@ std::string PostgresMetadataStore::PgSqlState(PGresult* result) {
 }
 
 ::hyleon::common::FailureReport PostgresMetadataStore::RollbackTransaction() {
+  transaction_poisoned_ = false;
+  transaction_written_ = false;
   const auto state = TransactionState();
   if (state == MetadataTransactionState::Idle) {
     return {};
@@ -291,6 +295,22 @@ bool PostgresMetadataStore::TryExecuteCommit(std::string& failure) {
   if (!broken.empty()) {
     throw MetadataError(broken);
   }
+  if (transaction_poisoned_ && !transaction_written_ && !session_transaction_) {
+    const auto cleanup = RollbackTransaction();
+    transaction_poisoned_ = false;
+    transaction_written_ = false;
+    if (!cleanup.message.empty()) {
+      failure = cleanup.message;
+      return false;
+    }
+    return true;
+  }
+  if (transaction_poisoned_) {
+    failure = TransactionFailure(kCommitStatement, "",
+                                 "an earlier metadata statement aborted the transaction")
+                  .message;
+    return false;
+  }
   const std::string_view statement(kCommitStatement);
   PGresult* const result = PQexec(Conn(), statement.data());
   if (result == nullptr) {
@@ -298,12 +318,26 @@ bool PostgresMetadataStore::TryExecuteCommit(std::string& failure) {
     return false;
   }
   const PgResult wrapped(result);
-  if (PQresultStatus(result) != PGRES_COMMAND_OK) {
+  const char* const command = PQcmdStatus(result);
+  if (PQresultStatus(result) != PGRES_COMMAND_OK || command == nullptr ||
+      std::string_view(command) != "COMMIT") {
     const std::string code = PgSqlState(result);
-    const std::string detail = wrapped.Error();
+    const std::string detail =
+        PQresultStatus(result) == PGRES_COMMAND_OK
+            ? "PostgreSQL ended the transaction with " +
+                  std::string(command == nullptr ? "an unknown command" : command) +
+                  " instead of COMMIT"
+            : wrapped.Error();
     failure = TransactionFailure(statement, code, detail).message;
     return false;
   }
+  if (PQtransactionStatus(Conn()) != PQTRANS_IDLE) {
+    failure =
+        TransactionFailure(statement, "", "PostgreSQL did not return to idle after COMMIT").message;
+    return false;
+  }
+  transaction_poisoned_ = false;
+  transaction_written_ = false;
   return true;
 }
 

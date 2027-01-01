@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include <duckdb/main/valid_checker.hpp>
+
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
 
@@ -216,6 +218,8 @@ void DuckdbMetadataStore::BeginSessionTransaction() {
   }
   const auto lease = Acquire();
   Execute(TransactionBeginStatement());
+  transaction_poisoned_ = false;
+  transaction_written_ = false;
   session_transaction_ = true;
 }
 void DuckdbMetadataStore::CommitSessionTransaction() {
@@ -369,6 +373,8 @@ bool DuckdbMetadataStore::RebuildConnection(std::string& failure) {
                                    "the engine gave no reason", broken_reason_);
 }
 ::hyleon::common::FailureReport DuckdbMetadataStore::RollbackTransaction() {
+  transaction_poisoned_ = false;
+  transaction_written_ = false;
   if (!TransactionOpen()) {
     return {};
   }
@@ -417,9 +423,41 @@ bool DuckdbMetadataStore::TryExecute(const std::string& statement_text, std::str
   return true;
 }
 bool DuckdbMetadataStore::TryExecuteCommit(std::string& failure) {
+  if (transaction_poisoned_ && !transaction_written_ && !session_transaction_) {
+    const auto cleanup = RollbackTransaction();
+    transaction_poisoned_ = false;
+    transaction_written_ = false;
+    if (!cleanup.message.empty()) {
+      failure = cleanup.message;
+      return false;
+    }
+    return true;
+  }
+  if (transaction_poisoned_) {
+    failure = TransactionFailure(kCommitStatement, "",
+                                 "an earlier metadata statement aborted the transaction")
+                  .message;
+    return false;
+  }
+  if (TransactionOpen() &&
+      duckdb::ValidChecker::IsInvalidated(Conn().context->ActiveTransaction())) {
+    failure =
+        TransactionFailure(kCommitStatement, "",
+                           "the duckdb metadata transaction was aborted by an earlier statement")
+            .message;
+    return false;
+  }
   const std::string_view statement(kCommitStatement);
   auto result = Conn().Query(std::string(statement));
   if (result != nullptr && !result->HasError()) {
+    if (TransactionOpen()) {
+      failure = TransactionFailure(kCommitStatement, "",
+                                   "the duckdb metadata transaction stayed open after COMMIT")
+                    .message;
+      return false;
+    }
+    transaction_poisoned_ = false;
+    transaction_written_ = false;
     return true;
   }
   const ::hyleon::common::FailureReport reported =

@@ -146,15 +146,25 @@ DuckStatement DuckdbMetadataStore::Read(const char* statement, const MetadataPar
 MetadataWriteOutcome DuckdbMetadataStore::ExecuteWrite(std::string_view operation,
                                                        const char* statement,
                                                        const MetadataParams& params) {
+  const bool in_transaction = TransactionOpen();
   DuckStatement prepared(Slot(), statement);
   BindParams(prepared, params);
   if (!prepared.Run()) {
     const bool duplicate = prepared.IsDuplicate();
     const std::string error = prepared.Error();
     if (duplicate) {
+      if (in_transaction) {
+        transaction_poisoned_ = true;
+      }
       return MetadataWriteOutcome::Duplicate;
     }
+    if (in_transaction) {
+      transaction_poisoned_ = true;
+    }
     throw MetadataError("metadata: cannot " + std::string(operation) + ": " + error);
+  }
+  if (in_transaction) {
+    transaction_written_ = true;
   }
   const bool changed = prepared.ChangedRow(std::string(operation));
   return changed ? MetadataWriteOutcome::Changed : MetadataWriteOutcome::Unchanged;
