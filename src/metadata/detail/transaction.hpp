@@ -1,7 +1,9 @@
 #pragma once
 
 #include "failure.hpp"
+#include "format.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
+#include "sql_metadata.hpp"
 
 #include <cstdint>
 #include <exception>
@@ -148,8 +150,20 @@ TableUpdateResult SwapTablesOf(Backend& backend, int64_t first_id, int64_t secon
       [&backend](int64_t table_id, const std::string& name, int64_t expected_version) {
         return backend.RenameRow(table_id, name, expected_version);
       },
-      [&backend](auto&& body) {
-        RunMetadataTransaction(backend, std::forward<decltype(body)>(body));
+      [&backend, first_id, second_id](auto&& body) {
+        RunMetadataTransaction(backend, [&]() {
+          std::forward<decltype(body)>(body)();
+          const auto tsn = backend.NextCommitTsn();
+          for (const auto table_id : {first_id, second_id}) {
+            (void)backend.ExecuteWrite("close swapped table version", kObjectVersionCloseTableById,
+                                       {ParamNumber(tsn), ParamNumber(table_id)});
+          }
+          for (const auto table_id : {first_id, second_id}) {
+            (void)backend.ExecuteWrite("record swapped table version",
+                                       kObjectVersionInsertTableById,
+                                       {ParamNumber(tsn), ParamNumber(table_id)});
+          }
+        });
       });
 }
 

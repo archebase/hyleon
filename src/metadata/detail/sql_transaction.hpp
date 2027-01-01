@@ -12,6 +12,9 @@ inline constexpr const char* kTimestampOracleIncrement =
 inline constexpr const char* kTimestampOracleIncrementReturning =
     "UPDATE hyleon_timestamp_oracle SET last_commit_tsn = last_commit_tsn + 1 WHERE id = 1 "
     "RETURNING last_commit_tsn";
+
+inline constexpr const char* kTimestampOracleLock =
+    "SELECT last_commit_tsn FROM hyleon_timestamp_oracle WHERE id = 1 FOR UPDATE";
 inline constexpr const char* kTransactionInsertCommit =
     "INSERT INTO hyleon_commit (commit_tsn, committed_at_unix_seconds) VALUES ($1, $2) "
     "ON CONFLICT (commit_tsn) DO NOTHING";

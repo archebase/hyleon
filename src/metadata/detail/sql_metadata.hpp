@@ -129,6 +129,26 @@ inline constexpr const char* kObjectVersionCloseSchemaTablesById =
 inline constexpr const char* kObjectVersionCloseTableById =
     "UPDATE hyleon_object_version SET valid_to_tsn = $1 WHERE object_type = 'table' "
     "AND object_id = $2 AND valid_to_tsn = 0";
+inline constexpr const char* kObjectVersionCloseCatalogSchemas =
+    "UPDATE hyleon_object_version SET valid_to_tsn = $1 WHERE object_type = 'schema' "
+    "AND catalog_id = (SELECT id FROM hyleon_catalog WHERE name = $2) "
+    "AND valid_to_tsn = 0";
+inline constexpr const char* kObjectVersionCloseCatalogTables =
+    "UPDATE hyleon_object_version SET valid_to_tsn = $1 WHERE object_type = 'table' "
+    "AND catalog_id = (SELECT id FROM hyleon_catalog WHERE name = $2) "
+    "AND valid_to_tsn = 0";
+inline constexpr const char* kObjectVersionInsertCatalogSchemas =
+    "INSERT INTO hyleon_object_version (object_type, object_id, valid_from_tsn, "
+    "catalog_id, schema_id, name, location) SELECT 'schema', s.id, $1, s.catalog_id, 0, "
+    "s.name, s.location FROM hyleon_schema s WHERE s.catalog_id = "
+    "(SELECT id FROM hyleon_catalog WHERE name = $2 AND deleted = FALSE) AND s.deleted = FALSE";
+inline constexpr const char* kObjectVersionInsertCatalogTables =
+    "INSERT INTO hyleon_object_version (object_type, object_id, valid_from_tsn, "
+    "catalog_id, schema_id, name, location) SELECT 'table', t.id, $1, s.catalog_id, "
+    "t.schema_id, t.name, t.location FROM hyleon_table t JOIN hyleon_schema s "
+    "ON s.id = t.schema_id WHERE s.catalog_id = "
+    "(SELECT id FROM hyleon_catalog WHERE name = $2 AND deleted = FALSE) "
+    "AND s.deleted = FALSE AND t.deleted = FALSE";
 inline constexpr const char* kObjectVersionLookupSchema =
     "SELECT object_id, catalog_id, name, location FROM hyleon_object_version "
     "WHERE object_type = 'schema' AND catalog_id = $1 AND name = $2 "

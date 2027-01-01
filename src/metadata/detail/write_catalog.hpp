@@ -51,6 +51,12 @@ WriteResult MetadataWrites<Backend>::DropCatalog(Backend& backend, const std::st
     if (outcome == MetadataWriteOutcome::Changed) {
       const auto tsn = backend.NextCommitTsn();
       CloseIndexVersionsForCatalog(backend, name, tsn);
+      (void)backend.ExecuteWrite("close dropped catalog schema versions",
+                                 kObjectVersionCloseCatalogSchemas,
+                                 {ParamNumber(tsn), ParamText(name)});
+      (void)backend.ExecuteWrite("close dropped catalog table versions",
+                                 kObjectVersionCloseCatalogTables,
+                                 {ParamNumber(tsn), ParamText(name)});
     }
   });
   return ClassifyWriteOrAbsent(backend, outcome, "drop catalog '" + name + "'", kProbeCatalog,
@@ -84,7 +90,14 @@ WriteResult MetadataWrites<Backend>::RestoreCatalog(Backend& backend, const std:
           MetadataWriteOutcome::Duplicate) {
         throw MetadataRestoreNameClash{};
       }
-      RecordIndexVersionsForCatalog(backend, restored, backend.NextCommitTsn());
+      const auto tsn = backend.NextCommitTsn();
+      RecordIndexVersionsForCatalog(backend, restored, tsn);
+      (void)backend.ExecuteWrite("restore catalog schema versions",
+                                 kObjectVersionInsertCatalogSchemas,
+                                 {ParamNumber(tsn), ParamText(restored)});
+      (void)backend.ExecuteWrite("restore catalog table versions",
+                                 kObjectVersionInsertCatalogTables,
+                                 {ParamNumber(tsn), ParamText(restored)});
     });
   } catch (const MetadataRestoreNameClash&) {
     return WriteResult::Duplicate;
