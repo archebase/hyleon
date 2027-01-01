@@ -188,7 +188,7 @@ unique_ptr<FunctionData> LanceWriteBind(ClientContext& context, CopyFunctionBind
   bind_data->mode = mode;
   bind_data->data_storage_version = kLanceWriteCopyOptions().Read(info, "data_storage_version", "");
   if (bind_data->data_storage_version.empty() &&
-      info.options.find(Identifier("data_storage_version")) != info.options.end()) {
+      hyleon::extension::CopyOptionSupplied(info, "data_storage_version")) {
     throw BinderException("data_storage_version cannot be empty");
   }
   bind_data->max_rows_per_file = static_cast<uint64_t>(
@@ -197,7 +197,7 @@ unique_ptr<FunctionData> LanceWriteBind(ClientContext& context, CopyFunctionBind
       kLanceWriteCopyOptions().Read(info, "max_rows_per_group", kLanceDefaultMaxRowsPerGroup));
   bind_data->max_bytes_per_file = static_cast<uint64_t>(
       kLanceWriteCopyOptions().Read(info, "max_bytes_per_file", kLanceDefaultMaxBytesPerFile));
-  if (info.options.find(Identifier("normalize_vectors")) != info.options.end()) {
+  if (hyleon::extension::CopyOptionSupplied(info, "normalize_vectors")) {
     bind_data->normalize_vectors = kLanceWriteCopyOptions().Read(info, "normalize_vectors");
   }
   ApplyFragmentSizeSetting(context, *bind_data);
