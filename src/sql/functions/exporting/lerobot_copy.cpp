@@ -471,6 +471,11 @@ void LerobotFinalize(ClientContext& context, FunctionData& data, GlobalFunctionD
   const auto tasks_path = JoinStoragePath(state.path, kTasksPath);
   const auto stats_path = JoinStoragePath(state.path, kStatsPath);
   const auto info_path = JoinStoragePath(state.path, kInfoPath);
+  for (const auto& path : {data_path, episodes_path, tasks_path, stats_path, info_path}) {
+    if (fs.FileExists(path)) {
+      throw IOException("the export cannot write %s: the path already exists", path);
+    }
+  }
   EnsureDirectory(fs, JoinStoragePath(state.path, "data/chunk-000"));
   EnsureDirectory(fs, JoinStoragePath(state.path, "meta/episodes/chunk-000"));
 

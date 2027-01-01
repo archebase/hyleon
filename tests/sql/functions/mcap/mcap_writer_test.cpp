@@ -96,6 +96,12 @@ uint64_t ChunkRecordsSize(const std::string& payload) {
   return ReadU64(payload, 32 + compression_bytes);
 }
 
+std::string ChunkRecords(const std::string& payload) {
+  const auto compression_bytes = ReadU32(payload, 28);
+  const auto records_bytes = ReadU64(payload, 32 + compression_bytes);
+  return payload.substr(40 + compression_bytes, static_cast<std::size_t>(records_bytes));
+}
+
 std::vector<McapMessage> MessagesWithFreshIds(size_t count, bool by_schema) {
   std::vector<McapMessage> messages;
   messages.reserve(count);
@@ -343,6 +349,45 @@ TEST_CASE("a streamed container writes conforming statistics and chunk indexes",
   REQUIRE((chunk_index.chunk_start_offset == chunk.offset));
   REQUIRE((chunk_index.compressed_size == chunk_index.uncompressed_size));
   REQUIRE((chunk_index.uncompressed_size == ChunkRecordsSize(chunk.payload)));
+}
+
+TEST_CASE("a streamed container indexes messages at their record start", "[mcap_writer]") {
+  const ScratchPath path("/tmp/hyleon_mcap_writer_message_index_offsets.mcap");
+
+  EngineFileSystemFixture fixture;
+  auto& fs = fixture.FileSystem();
+  {
+    McapStreamWriter writer;
+    writer.Open(fs, path, {.profile = "", .library = "hyleon"}, false);
+    writer.Write(SchemaMessage(kVideoSchema, {"/cam_0", 100, "first"}));
+    writer.Write(SchemaMessage(kVideoSchema, {"/cam_0", 200, "second"}));
+    writer.Finish();
+  }
+
+  const auto file = ::hyleon::testing::ReadFile(path.c_str());
+  const auto records = ContainerRecords(file);
+  const auto chunk_records = ChunkRecords(RecordWithOpcode(records, 0x06).payload);
+  std::vector<uint64_t> message_offsets;
+  for (std::size_t cursor = 0; cursor < chunk_records.size();) {
+    const auto opcode = static_cast<uint8_t>(chunk_records[cursor]);
+    const auto length = ReadU64(chunk_records, cursor + 1);
+    if (opcode == 0x05) {
+      message_offsets.push_back(cursor);
+    }
+    cursor += kMcapRecordPrefixBytes + static_cast<std::size_t>(length);
+  }
+  REQUIRE((message_offsets.size() == 2));
+
+  const auto& index = RecordWithOpcode(records, 0x07).payload;
+  REQUIRE((::hyleon::testing::ReadU16(index, 0) == 1));
+  REQUIRE((ReadU32(index, 2) == 32));
+  const std::array<uint64_t, 2> expected_times = {100, 200};
+  for (std::size_t entry = 0; entry < expected_times.size(); entry++) {
+    const auto base = 6 + entry * 16;
+    REQUIRE((ReadU64(index, base) == expected_times[entry]));
+    REQUIRE((ReadU64(index, base + 8) == message_offsets[entry]));
+    REQUIRE((static_cast<uint8_t>(chunk_records[message_offsets[entry]]) == 0x05));
+  }
 }
 
 TEST_CASE("an append keeps its attachments and metadata records indexed", "[mcap_writer]") {

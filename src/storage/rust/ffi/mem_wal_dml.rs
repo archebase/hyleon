@@ -59,12 +59,17 @@ fn load_details(
     block_on_result(dataset.mem_wal_index_details(), code, what)
 }
 
-pub(super) fn compact_to_base(dataset: Arc<Dataset>, code: ErrorCode, what: &str) -> FfiResult<()> {
+pub(super) fn compact_to_base(
+    dataset: Arc<Dataset>,
+    code: ErrorCode,
+    what: &str,
+    visibility: Option<Arc<MemWalVisibility>>,
+) -> FfiResult<()> {
     let canonical_uri = dataset.uri().to_string();
     super::mem_wal::mem_wal_writer::invalidate_writer_cache(&canonical_uri);
-    let mut handle = Box::new(DatasetHandle::new(dataset));
+    let mut handle = Box::new(DatasetHandle::new(dataset).with_mem_wal_visibility(visibility));
     let options = CString::new(
-        r#"{"mem_wal_compaction":true,"index_maintenance":false,"retain_mem_wal_sstables":true}"#,
+        r#"{"mem_wal_compaction":true,"index_maintenance":false,"retain_mem_wal_sstables":true,"require_full_mem_wal_visibility":true}"#,
     )
     .map_err(|err| FfiError::new(code, format!("{what}: optimize options: {err}")))?;
     let mut metrics: *mut c_char = ptr::null_mut();

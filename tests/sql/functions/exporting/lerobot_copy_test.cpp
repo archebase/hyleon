@@ -293,6 +293,36 @@ TEST_CASE("a copy refuses a lerobot option it does not know", "[export_lerobot]"
       "Unrecognized option \"episode_indx\"");
 }
 
+TEST_CASE("a lerobot rerun into an existing episode leaves every file untouched",
+          "[export_lerobot]") {
+  const ScratchPath path("/tmp/hyleon_export_lerobot_rerun");
+  EngineFixture fixture;
+  auto& session = fixture.Session();
+  const auto first =
+      session.Query("COPY (SELECT * FROM (VALUES (1.0::DOUBLE), (2.0::DOUBLE)) t(value)) TO '" +
+                    path + "' (FORMAT lerobot, FPS 10)");
+  if (first->HasError()) {
+    FAIL(first->GetError());
+  }
+  const std::vector<std::string> files = {
+      "/data/chunk-000/file-000.parquet", "/meta/episodes/chunk-000/file-000.parquet",
+      "/meta/tasks.parquet", "/meta/stats.json", "/meta/info.json"};
+  std::vector<std::string> before;
+  for (const auto& file : files) {
+    before.push_back(ReadFile(std::string(path) + file));
+  }
+
+  const auto second = session.Query(
+      "COPY (SELECT * FROM (VALUES (9.0::DOUBLE), (8.0::DOUBLE), (7.0::DOUBLE)) t(value)) TO '" +
+      path + "' (FORMAT lerobot, FPS 10, EPISODE_INDEX 1)");
+  REQUIRE((second->HasError()));
+  REQUIRE((second->GetError().find("the path already exists") != std::string::npos));
+  for (std::size_t index = 0; index < files.size(); index++) {
+    INFO(files[index]);
+    REQUIRE((ReadFile(std::string(path) + files[index]) == before[index]));
+  }
+}
+
 TEST_CASE("a lerobot copy with ORDER_COLUMN writes frame i on row i", "[export_lerobot]") {
   const ScratchPath path("/tmp/hyleon_lerobot_order_column_rows");
   EngineFixture fixture;
