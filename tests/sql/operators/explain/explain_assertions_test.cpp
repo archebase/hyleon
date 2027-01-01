@@ -292,6 +292,40 @@ TEST_CASE("regexp_matches and SIMILAR TO filters are pushed into the scan",
       "Lance Pushed Filter Parts", "0");
 }
 
+TEST_CASE("regexp classes follow DuckDB ASCII semantics by staying in DuckDB",
+          "[explain_assertions]") {
+  PlanFixture fixture("pushdown_regexp_classes");
+  auto& db = fixture.Db();
+  const auto dataset = fixture.Quoted("regexp_classes.lance");
+  Execute(db,
+          R"(COPY (
+  SELECT * FROM (VALUES ('123'), ('abc'), (chr(233) || 'abc'), ('abc' || chr(233)),
+                        (chr(1642) || chr(1643)), (chr(178)), (chr(233)), ('a b'),
+                        ('a' || chr(160) || 'b'), ('_')) t(s)
+) TO )" + dataset +
+              PlanFixture::LanceWriteOptions("overwrite"));
+
+  const auto query = [&](const std::string& pattern) {
+    return "SELECT s FROM " + dataset + " WHERE regexp_matches(s, " + pattern + ") ORDER BY s";
+  };
+  RequireRows(db, query(R"('\d')"), {"123"});
+  RequireRows(db, query(R"('\w')"),
+              {"123", "_", "a b", "abc", "abc\xC3\xA9",
+               "a\xC2\xA0"
+               "b",
+               "\xC3\xA9"
+               "abc"});
+  RequireRows(db, query(R"('\s')"), {"a b"});
+  RequireRows(db, query(R"('\babc\b')"),
+              {"abc", "abc\xC3\xA9",
+               "\xC3\xA9"
+               "abc"});
+  RequireField(db,
+               ExplainPlan(db, PlanKind::Physical,
+                           "SELECT s FROM " + dataset + R"( WHERE regexp_matches(s, '\d'))"),
+               "Lance Pushed Filter Parts", "0");
+}
+
 TEST_CASE("string predicates are pushed into the exec IR", "[explain_assertions]") {
   PlanFixture fixture("pushdown_string_functions");
   auto& db = fixture.Db();

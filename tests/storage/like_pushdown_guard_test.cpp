@@ -36,6 +36,7 @@ using ::hyleon::sql::LanceLikeOperatorFlags;
 using ::hyleon::sql::LancePushdownColumnResolver;
 using ::hyleon::sql::LancePushdownTarget;
 using ::hyleon::sql::LancePushdownVerdict;
+using ::hyleon::sql::LanceRegexpPatternSupported;
 using ::hyleon::sql::TryBuildLanceExprFilterIR;
 using ::hyleon::sql::TryEncodeLanceExprIRColumnRef;
 using ::hyleon::sql::TryEncodeLanceExprIRLike;
@@ -388,5 +389,31 @@ TEST_CASE("lower and upper stay out of the scan because DataFusion maps Unicode 
     REQUIRE_FALSE(TryBuildLanceExprFilterIR(fixture.get, {"s"}, {LogicalType::VARCHAR}, false, *fn,
                                             ir, {LancePushdownTarget::ScanFilter, nullptr}));
     REQUIRE(ir.empty());
+  }
+}
+
+TEST_CASE("Regexp pushdown refuses patterns whose engine semantics differ from DuckDB",
+          "[lance_like_pushdown]") {
+  for (const auto* pattern : {"\\d", "\\w", "\\s", "\\babc\\b", "\\p{L}", "(?:abc)", "(?i)abc",
+                              "[a-z&&b]", "[a-z--b]", "[a-z~~b]", "[[:alpha:]]", "a\\.c"}) {
+    INFO("unsupported pattern: " << pattern);
+    REQUIRE_FALSE(LanceRegexpPatternSupported(pattern));
+  }
+  for (const auto* pattern : {"", "a.c", "^ali", "[0-9]{4}", "(abc)", "a|b", "a.*?c"}) {
+    INFO("supported pattern: " << pattern);
+    REQUIRE(LanceRegexpPatternSupported(pattern));
+  }
+
+  LanceLikeFixture const fixture;
+  for (const auto* pattern : {"\\d", "\\w", "\\s", "(?:abc)"}) {
+    auto fn = MakeLike("regexp_matches", pattern, nullptr);
+    INFO("pattern=" << pattern);
+    const LancePushdownVerdict gate =
+        CheckLancePushdown(*fn, ResolveColumnS(), LancePushdownTarget::ScanFilter);
+    REQUIRE_FALSE(gate.pushable);
+    REQUIRE((gate.reason == LancePushdownReject::PATTERN));
+    std::string ir;
+    REQUIRE_FALSE(TryBuildLanceExprFilterIR(fixture.get, {"s"}, {LogicalType::VARCHAR}, false, *fn,
+                                            ir, {LancePushdownTarget::ScanFilter, nullptr}));
   }
 }
