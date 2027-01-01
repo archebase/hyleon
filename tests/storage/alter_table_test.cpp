@@ -204,3 +204,30 @@ TEST_CASE("an autocommit ALTER TABLE keeps another transaction's uncommitted Mem
   Execute(peer, "INSERT INTO alter_db.public.t (id, v, tag) VALUES (3, 30, 'c')");
   REQUIRE((Scalar(peer, "SELECT count(*) || '|' || sum(v) FROM alter_db.public.t") == "2|40"));
 }
+
+TEST_CASE("a CREATE OR REPLACE TABLE inside an explicit transaction leaves the table intact",
+          "[alter_table]") {
+  PlanFixture fixture("create_or_replace_explicit_transaction");
+  auto& db = fixture.Db();
+  fixture.CreateCatalog("alter_db", "CREATE TABLE alter_db.public.t (id BIGINT, v BIGINT)");
+  Execute(db, "INSERT INTO alter_db.public.t VALUES (1, 10), (2, 20)");
+
+  Execute(db, "BEGIN TRANSACTION");
+  const auto live_error =
+      ExecuteExpectError(db, "CREATE OR REPLACE TABLE alter_db.public.t (id BIGINT)");
+  REQUIRE((live_error.find("autocommit") != std::string::npos));
+  Execute(db, "ROLLBACK");
+  REQUIRE((ColumnsOf(db) == "id,v"));
+  REQUIRE((Scalar(db, "SELECT count(*) || '|' || sum(v) FROM alter_db.public.t") == "2|30"));
+
+  Execute(db, "CREATE TABLE alter_db.public.old (id BIGINT)");
+  Execute(db, "INSERT INTO alter_db.public.old VALUES (7)");
+  Execute(db, "DROP TABLE alter_db.public.old");
+  Execute(db, "BEGIN TRANSACTION");
+  const auto tombstone_error =
+      ExecuteExpectError(db, "CREATE OR REPLACE TABLE alter_db.public.old (id BIGINT)");
+  REQUIRE((tombstone_error.find("autocommit") != std::string::npos));
+  Execute(db, "ROLLBACK");
+  Execute(db, "RESTORE TABLE alter_db.public.old");
+  REQUIRE((Scalar(db, "SELECT sum(id) FROM alter_db.public.old") == "7"));
+}

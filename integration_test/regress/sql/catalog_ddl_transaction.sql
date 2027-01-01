@@ -274,6 +274,12 @@ VACUUM TABLE ds_tx.public.t WITH (older_than_seconds = 0);
 
 ROLLBACK;
 
+BEGIN TRANSACTION;
+
+CREATE OR REPLACE TABLE ds_tx.public.t (a BIGINT);
+
+ROLLBACK;
+
 \set VERBOSITY default
 
 SELECT count(*) FROM ds_tx.public.t;

@@ -699,6 +699,10 @@ bool LanceSchemaEntry::PrepareRegistryCreateTable(ClientContext& context,
       throw CatalogException::EntryAlreadyExists(CatalogType::TABLE_ENTRY,
                                                  Identifier(setup.registry_table_name));
     }
+    if (!context.transaction.IsAutoCommit()) {
+      throw NotImplementedException(
+          "CREATE OR REPLACE TABLE of an existing table must run under autocommit");
+    }
     setup.registry_location = existing_row.location;
     setup.registry_replaces_row = true;
   } else {
@@ -712,6 +716,10 @@ bool LanceSchemaEntry::PrepareRegistryCreateTable(ClientContext& context,
       if (create_info.on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT) {
         ThrowLanceTombstoneExists("table", "records the dataset at \"" + tombstone.location + "\"",
                                   setup.registry_table_name);
+      }
+      if (!context.transaction.IsAutoCommit()) {
+        throw NotImplementedException(
+            "CREATE OR REPLACE TABLE of an existing table must run under autocommit");
       }
       setup.registry_location = tombstone.location;
       setup.registry_replaces_row = true;
