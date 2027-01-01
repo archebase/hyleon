@@ -29,31 +29,35 @@ using duckdb::InternalException;
 using duckdb::InvalidInputException;
 using duckdb::LogicalType;
 using duckdb::StringValue;
+using duckdb::Value;
 using duckdb::vector;
+
+inline const Value* CopyOptionValue(const CopyInfo& info, const std::string& name) {
+  const auto found = info.options.find(Identifier(name));
+  if (found == info.options.end() || found->second.empty() || found->second[0].IsNull()) {
+    return nullptr;
+  }
+  return &found->second[0];
+}
+
+inline bool CopyOptionSupplied(const CopyInfo& info, const std::string& name) {
+  return info.options.find(Identifier(name)) != info.options.end();
+}
 
 inline std::string StringOption(const CopyInfo& info, const std::string& name,
                                 const std::string& fallback) {
-  const auto found = info.options.find(Identifier(name));
-  if (found == info.options.end() || found->second.empty() || found->second[0].IsNull()) {
-    return fallback;
-  }
-  return StringValue::Get(found->second[0]);
+  const auto* value = CopyOptionValue(info, name);
+  return value == nullptr ? fallback : StringValue::Get(*value);
 }
 
 inline int64_t IntegerOption(const CopyInfo& info, const std::string& name, int64_t fallback) {
-  const auto found = info.options.find(Identifier(name));
-  if (found == info.options.end() || found->second.empty() || found->second[0].IsNull()) {
-    return fallback;
-  }
-  return BigIntValue::Get(found->second[0].DefaultCastAs(LogicalType::BIGINT));
+  const auto* value = CopyOptionValue(info, name);
+  return value == nullptr ? fallback : BigIntValue::Get(value->DefaultCastAs(LogicalType::BIGINT));
 }
 
 inline double DoubleOption(const CopyInfo& info, const std::string& name, double fallback) {
-  const auto found = info.options.find(Identifier(name));
-  if (found == info.options.end() || found->second.empty() || found->second[0].IsNull()) {
-    return fallback;
-  }
-  return DoubleValue::Get(found->second[0].DefaultCastAs(LogicalType::DOUBLE));
+  const auto* value = CopyOptionValue(info, name);
+  return value == nullptr ? fallback : DoubleValue::Get(value->DefaultCastAs(LogicalType::DOUBLE));
 }
 
 inline int64_t BoundedIntegerOption(const CopyInfo& info, const std::string& name, int64_t fallback,
@@ -77,11 +81,8 @@ inline double BoundedDoubleOption(const CopyInfo& info, const std::string& name,
 }
 
 inline bool BoolOption(const CopyInfo& info, const std::string& name) {
-  const auto found = info.options.find(Identifier(name));
-  if (found == info.options.end() || found->second.empty() || found->second[0].IsNull()) {
-    return false;
-  }
-  return BooleanValue::Get(found->second[0].DefaultCastAs(LogicalType::BOOLEAN));
+  const auto* value = CopyOptionValue(info, name);
+  return value != nullptr && BooleanValue::Get(value->DefaultCastAs(LogicalType::BOOLEAN));
 }
 
 struct CopyOptionEntry {
