@@ -212,6 +212,7 @@ void Session::Bind(const BindMessage& message, MessageSink& sink) {
   }
   if (replaces_unnamed_portal &&
       !DecodeBindParameters(*statement, message.params, ignored_values, sink)) {
+    extended_failed_ = true;
     return;
   }
   if (portals_.find(message.portal) == portals_.end()) {
@@ -508,18 +509,21 @@ bool Session::RunPortal(Portal& portal, Statement& statement, int32_t max_rows, 
   ::hyleon::pgwire::TruncateStatementScope const scope(*connection_.context,
                                                        statement.truncate_statement);
   const duckdb::StatementType statement_type = statement.handle->GetStatementType();
-  if (!portal.started &&
+  const bool newly_started = !portal.started;
+  if (newly_started &&
       RefuseWriteInReadOnlyTransaction(statement_type, statement.writes, statement.sql, sink)) {
     NoteStatement(statement_type, statement.text, false);
     portal.failed = true;
     return false;
   }
-  if (!portal.started && !StartPortal(portal, statement, statement_type, sink)) {
+  if (newly_started && !StartPortal(portal, statement, statement_type, sink)) {
     portal.failed = true;
     return false;
   }
   if (portal.exhausted) {
-    AppendCommandComplete(out_, StatementTag(statement, 0, 0));
+    if (!newly_started) {
+      AppendCommandComplete(out_, StatementTag(statement, 0, 0));
+    }
     return true;
   }
 
