@@ -640,9 +640,10 @@ bool Session::TrySetConfig(std::string_view name, std::string_view value, bool i
     return false;
   }
   if (state_ == TransactionState::InTransaction && before.available) {
-    const EngineSettingSnapshot after = CurrentEngineSetting(connection_, definition->name);
+    const EngineSettingSnapshot after =
+        is_local ? EngineSettingSnapshot{} : CurrentEngineSetting(connection_, definition->name);
     RememberEngineTransactionSetting(definition->name, before.value, before.is_null, is_local,
-                                     after.value, after.available);
+                                     after.value, !is_local && after.available);
   }
   result = std::string(value);
   return true;

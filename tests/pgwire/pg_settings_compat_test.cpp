@@ -725,6 +725,22 @@ TEST_CASE("set_config publishes reported settings and restores local and reset v
   REQUIRE((reset.MessageCount('S') == 1));
 }
 
+TEST_CASE("set_config search_path local scope reverts on commit", "[pgwire_settings]") {
+  const SettingsDeployment deployment;
+  auto session = StartFor(deployment);
+  REQUIRE((SqlStateOf(*session, "CREATE SCHEMA scratch").empty()));
+  const std::string initial = TextOf(*session, "SHOW search_path");
+  REQUIRE((SqlStateOf(*session, "BEGIN").empty()));
+  REQUIRE((TextOf(*session, "SELECT set_config('search_path', 'scratch', true)") == "scratch"));
+  REQUIRE((SqlStateOf(*session, "COMMIT").empty()));
+  REQUIRE((TextOf(*session, "SHOW search_path") == initial));
+  REQUIRE((SqlStateOf(*session, "BEGIN").empty()));
+  REQUIRE((TextOf(*session, "SELECT set_config('search_path', 'main', false)") == "main"));
+  REQUIRE((TextOf(*session, "SELECT set_config('search_path', 'scratch', true)") == "scratch"));
+  REQUIRE((SqlStateOf(*session, "COMMIT").empty()));
+  REQUIRE((TextOf(*session, "SHOW search_path") == "hyleon.main"));
+}
+
 TEST_CASE("current_setting reads known values and honors missing_ok", "[pgwire_settings]") {
   const SettingsDeployment deployment;
   auto session = StartFor(deployment);
