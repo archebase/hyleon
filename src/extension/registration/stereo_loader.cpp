@@ -143,8 +143,8 @@ CalibrationInputs ReadCalibrationInputs(DataChunk& args, idx_t row) {
                                      "left camera d");
   hyleon::media::RequireFiniteValues(std::span(inputs.D2).first(distortion_length),
                                      "right camera d");
-  hyleon::media::RequireFiniteValues(left_camera.p, "left camera p");
-  hyleon::media::RequireFiniteValues(right_camera.p, "right camera p");
+  hyleon::media::RequireFiniteValues(std::span<const double>(left_camera.p), "left camera p");
+  hyleon::media::RequireFiniteValues(std::span<const double>(right_camera.p), "right camera p");
   RequirePositiveFocal(inputs.K1, "left camera k");
   RequirePositiveFocal(inputs.K2, "right camera k");
   RequireInvertibleBlock(inputs.K1, "left camera k");

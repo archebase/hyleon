@@ -124,7 +124,7 @@ TEST_CASE("a non-finite list reports the offending index", "[camera_geometry]") 
   const vector<double> finite = {1.0, 2.0, 3.0, 4.0};
 
   try {
-    RequireFiniteValues(broken, "left camera k");
+    RequireFiniteValues(std::span<const double>(broken), "left camera k");
     FAIL("a NaN sample must be refused");
   } catch (const std::invalid_argument& error) {
     const string message(error.what());
@@ -132,7 +132,7 @@ TEST_CASE("a non-finite list reports the offending index", "[camera_geometry]") 
     REQUIRE(Mentions(message, "index 2"));
   }
 
-  const auto values = RequireFiniteValues(finite, "left camera k");
+  const auto values = RequireFiniteValues(std::span<const double>(finite), "left camera k");
   REQUIRE((values.data() == finite.data()));
   REQUIRE((values.size() == finite.size()));
 }
