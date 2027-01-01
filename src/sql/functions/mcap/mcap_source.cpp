@@ -50,7 +50,8 @@ uint64_t McapObjectSize(const LanceObjectLocation& location) {
 }
 
 void VisitMcapObjectRecords(const LanceObjectLocation& location, uint64_t object_size,
-                            const std::function<bool(const McapRecord&)>& visit) {
+                            const std::function<bool(const McapRecord&)>& visit,
+                            const std::function<void(uint64_t, uint64_t)>& on_chunk) {
   uint64_t next_offset = 0;
   uint64_t required_bytes = 0;
   do {
@@ -58,17 +59,24 @@ void VisitMcapObjectRecords(const LanceObjectLocation& location, uint64_t object
     length = std::min(length, object_size - next_offset);
     const auto window = ReadMcapObjectRange(location, next_offset, length);
     bool stopped = false;
-    const auto progress =
-        VisitMcapRecordWindow(window, next_offset, object_size, [&](const McapRecord& record) {
+    const auto progress = VisitMcapRecordWindow(
+        window, next_offset, object_size,
+        [&](const McapRecord& record) {
           stopped = !visit(record);
           return !stopped;
-        });
+        },
+        on_chunk);
     if (stopped || progress.finished) {
       return;
     }
     next_offset = progress.next_offset;
     required_bytes = progress.required_bytes;
   } while (next_offset < object_size);
+}
+
+void VisitMcapObjectRecords(const LanceObjectLocation& location, uint64_t object_size,
+                            const std::function<bool(const McapRecord&)>& visit) {
+  VisitMcapObjectRecords(location, object_size, visit, {});
 }
 
 }

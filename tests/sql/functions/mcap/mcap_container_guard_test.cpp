@@ -693,6 +693,39 @@ TEST_CASE("a chunk is decompressed within the size it declares", "[mcap_containe
   }
 }
 
+TEST_CASE("a chunk cursor owns its decoded records across batches", "[mcap_container_guard]") {
+  const auto first = MessageRecord(4);
+  const auto second = MessageRecord(5);
+  auto record = ChunkRecord({.uncompressed_size = first.size() + second.size(),
+                             .compression = "zstd",
+                             .compressed = ZstdFrame(first + second)});
+  hyleon::sql::McapChunkCursor cursor;
+  hyleon::sql::OpenMcapChunkCursor(record, 777, cursor);
+  record.clear();
+
+  std::vector<uint16_t> first_batch;
+  hyleon::sql::VisitMcapChunkCursor(cursor, [&](const hyleon::sql::McapRecord& visited) {
+    REQUIRE((visited.chunk_offset == 777));
+    REQUIRE((visited.byte_offset == 0));
+    first_batch.push_back(visited.channel_id);
+    return false;
+  });
+  REQUIRE((first_batch.size() == 1));
+  REQUIRE((first_batch[0] == 4));
+  REQUIRE_FALSE(cursor.finished);
+
+  std::vector<uint16_t> second_batch;
+  hyleon::sql::VisitMcapChunkCursor(cursor, [&](const hyleon::sql::McapRecord& visited) {
+    REQUIRE((visited.chunk_offset == 777));
+    REQUIRE((visited.byte_offset == first.size()));
+    second_batch.push_back(visited.channel_id);
+    return true;
+  });
+  REQUIRE((second_batch.size() == 1));
+  REQUIRE((second_batch[0] == 5));
+  REQUIRE(cursor.finished);
+}
+
 TEST_CASE("an lz4 frame is decoded block by block", "[mcap_container_guard]") {
   const auto first = MessageRecord(4);
   const auto second = MessageRecord(5);

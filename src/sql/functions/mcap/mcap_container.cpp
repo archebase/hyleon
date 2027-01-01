@@ -241,28 +241,50 @@ struct RecordWalkParams {
 };
 
 RecordWalk WalkRecords(std::string_view data, const RecordWalkParams& params,
-                       const std::function<bool(McapRecord&)>& visit);
+                       const std::function<bool(McapRecord&)>& visit,
+                       const std::function<void(uint64_t, uint64_t)>& on_chunk = {});
+
+struct ChunkPayloadView {
+  uint64_t message_start_time = 0;
+  uint64_t message_end_time = 0;
+  uint64_t uncompressed_size = 0;
+  uint32_t uncompressed_crc = 0;
+  std::string_view compression;
+  std::string_view compressed;
+};
+
+ChunkPayloadView ParseChunkPayload(std::string_view payload) {
+  McapPayloadReader cursor(payload);
+  ChunkPayloadView fields;
+  fields.message_start_time = cursor.U64();
+  fields.message_end_time = cursor.U64();
+  fields.uncompressed_size = cursor.U64();
+  fields.uncompressed_crc = cursor.U32();
+  fields.compression = cursor.String();
+  const auto records_size = cursor.U64();
+  fields.compressed = cursor.Take(static_cast<size_t>(records_size));
+  if (fields.message_end_time < fields.message_start_time) {
+    throw InvalidInputException("mcap: chunk time range is inverted (%llu..%llu)",
+                                fields.message_start_time, fields.message_end_time);
+  }
+  return fields;
+}
+
+std::string_view DecodeChunkPayload(const ChunkPayloadView& fields, std::string& owned) {
+  auto records =
+      DecodeChunk(fields.compression, fields.compressed, fields.uncompressed_size, owned);
+  if (fields.uncompressed_crc != 0 && Crc32(records) != fields.uncompressed_crc) {
+    throw InvalidInputException("mcap: chunk CRC-32 mismatch (recorded %08x, computed %08x)",
+                                fields.uncompressed_crc, Crc32(records));
+  }
+  return records;
+}
 
 bool VisitChunk(std::string_view payload, int depth, const std::function<bool(McapRecord&)>& visit,
                 uint64_t chunk_offset) {
-  McapPayloadReader cursor(payload);
-  const auto message_start_time = cursor.U64();
-  const auto message_end_time = cursor.U64();
-  const auto uncompressed_size = cursor.U64();
-  const auto uncompressed_crc = cursor.U32();
-  const auto compression = cursor.String();
-  const auto records_size = cursor.U64();
-  const auto compressed = cursor.Take(static_cast<size_t>(records_size));
-  if (message_end_time < message_start_time) {
-    throw InvalidInputException("mcap: chunk time range is inverted (%llu..%llu)",
-                                message_start_time, message_end_time);
-  }
+  const auto fields = ParseChunkPayload(payload);
   std::string decoded;
-  const auto records = DecodeChunk(compression, compressed, uncompressed_size, decoded);
-  if (uncompressed_crc != 0 && Crc32(records) != uncompressed_crc) {
-    throw InvalidInputException("mcap: chunk CRC-32 mismatch (recorded %08x, computed %08x)",
-                                uncompressed_crc, Crc32(records));
-  }
+  const auto records = DecodeChunkPayload(fields, decoded);
   return WalkRecords(
              records,
              {.file_size = records.size(), .chunk_offset = chunk_offset, .depth = depth + 1}, visit)
@@ -342,7 +364,8 @@ bool VisitStatistics(std::string_view payload, const McapRecordPosition& positio
 }
 
 RecordWalk WalkRecords(std::string_view data, const RecordWalkParams& params,
-                       const std::function<bool(McapRecord&)>& visit) {
+                       const std::function<bool(McapRecord&)>& visit,
+                       const std::function<void(uint64_t, uint64_t)>& on_chunk) {
   const auto base_offset = params.base_offset;
   const auto file_size = params.file_size;
   const auto chunk_offset = params.chunk_offset;
@@ -409,6 +432,10 @@ RecordWalk WalkRecords(std::string_view data, const RecordWalkParams& params,
         keep_going = VisitMessage(payload, position, visit);
         break;
       case kMcapOpChunk:
+        if (on_chunk) {
+          on_chunk(base_offset + record_start,
+                   static_cast<uint64_t>(kMcapRecordPrefixBytes) + length);
+        }
         keep_going = VisitChunk(payload, depth, visit, base_offset + record_start);
         break;
       case kMcapOpStatistics:
@@ -434,7 +461,8 @@ void VisitRecords(std::string_view data, int depth, const std::function<void(Mca
               [&](McapRecord& record) {
                 visit(record);
                 return true;
-              });
+              },
+              {});
 }
 
 }
@@ -693,26 +721,54 @@ void IndexDataSection(const LanceObjectLocation& location, uint64_t object_size,
   std::map<uint16_t, std::string> names;
   std::map<uint16_t, std::string> encodings;
   std::map<uint16_t, std::string> datas;
+  std::set<uint16_t> existing_schema_ids;
+  for (const auto& schema : summary.schemas) {
+    existing_schema_ids.insert(schema.schema_id);
+    names.emplace(schema.schema_id, schema.name);
+    encodings.emplace(schema.schema_id, schema.encoding);
+    datas.emplace(schema.schema_id, schema.data);
+  }
   std::set<uint16_t> channel_ids;
-  VisitMcapObjectRecords(location, object_size, [&](const McapRecord& record) {
-    if (record.kind == McapRecord::Kind::Schema) {
-      names.emplace(record.schema_id, std::string(record.name));
-      encodings.emplace(record.schema_id, std::string(record.schema_encoding));
-      datas.emplace(record.schema_id, std::string(record.schema_data));
-      return true;
-    }
-    if (record.kind != McapRecord::Kind::Channel || !channel_ids.insert(record.channel_id).second) {
-      return true;
-    }
-    McapChannelSummary channel;
-    channel.channel_id = record.channel_id;
-    channel.schema_id = record.schema_id;
-    channel.topic = std::string(record.topic);
-    channel.message_encoding = std::string(record.message_encoding);
-    channel.metadata = record.metadata;
-    summary.channels.push_back(std::move(channel));
-    return true;
-  });
+  for (const auto& channel : summary.channels) {
+    channel_ids.insert(channel.channel_id);
+  }
+  std::set<uint64_t> chunk_offsets;
+  for (const auto& chunk : summary.chunks) {
+    chunk_offsets.insert(chunk.chunk_start_offset);
+  }
+  VisitMcapObjectRecords(
+      location, object_size,
+      [&](const McapRecord& record) {
+        if (record.kind == McapRecord::Kind::Schema) {
+          if (names.find(record.schema_id) == names.end()) {
+            names.emplace(record.schema_id, std::string(record.name));
+            encodings.emplace(record.schema_id, std::string(record.schema_encoding));
+            datas.emplace(record.schema_id, std::string(record.schema_data));
+          }
+          return true;
+        }
+        if (record.kind != McapRecord::Kind::Channel ||
+            !channel_ids.insert(record.channel_id).second) {
+          return true;
+        }
+        McapChannelSummary channel;
+        channel.channel_id = record.channel_id;
+        channel.schema_id = record.schema_id;
+        channel.topic = std::string(record.topic);
+        channel.message_encoding = std::string(record.message_encoding);
+        channel.metadata = record.metadata;
+        summary.channels.push_back(std::move(channel));
+        return true;
+      },
+      [&](uint64_t chunk_start_offset, uint64_t chunk_length) {
+        if (!chunk_offsets.insert(chunk_start_offset).second) {
+          return;
+        }
+        McapChunkSummary chunk;
+        chunk.chunk_start_offset = chunk_start_offset;
+        chunk.chunk_length = chunk_length;
+        summary.chunks.push_back(std::move(chunk));
+      });
   for (auto& channel : summary.channels) {
     const auto name = names.find(channel.schema_id);
     if (name != names.end()) {
@@ -720,6 +776,9 @@ void IndexDataSection(const LanceObjectLocation& location, uint64_t object_size,
     }
   }
   for (const auto& schema : names) {
+    if (existing_schema_ids.find(schema.first) != existing_schema_ids.end()) {
+      continue;
+    }
     McapSchemaRecord record;
     record.schema_id = schema.first;
     record.name = schema.second;
@@ -731,16 +790,50 @@ void IndexDataSection(const LanceObjectLocation& location, uint64_t object_size,
 
 void VisitMcapChunkRecord(std::string_view record, uint64_t chunk_file_offset,
                           const std::function<void(const McapRecord&)>& visit) {
+  McapChunkCursor cursor;
+  OpenMcapChunkCursor(record, chunk_file_offset, cursor);
+  VisitMcapChunkCursor(cursor, [&](const McapRecord& visited) {
+    visit(visited);
+    return true;
+  });
+}
+
+void OpenMcapChunkCursor(std::string_view record, uint64_t chunk_file_offset,
+                         McapChunkCursor& cursor) {
   McapRecordPrefix prefix;
   if (!TryReadMcapRecordPrefix(record, 0, prefix) || prefix.opcode != kMcapOpChunk) {
     throw InvalidInputException("mcap: the bytes at a chunk offset are not a chunk record");
   }
-  McapPayloadReader cursor(record.substr(kMcapRecordPrefixBytes));
-  const auto mutable_visit = [&](McapRecord& visited) {
-    visit(visited);
-    return true;
-  };
-  VisitChunk(cursor.Take(static_cast<size_t>(prefix.length)), 0, mutable_visit, chunk_file_offset);
+  McapPayloadReader record_cursor(record.substr(kMcapRecordPrefixBytes));
+  const auto payload = record_cursor.Take(static_cast<size_t>(prefix.length));
+  const auto fields = ParseChunkPayload(payload);
+  std::string decoded;
+  const auto records = DecodeChunkPayload(fields, decoded);
+  if (fields.compression.empty()) {
+    cursor.records.assign(records.data(), records.size());
+  } else {
+    cursor.records = std::move(decoded);
+  }
+  cursor.chunk_file_offset = chunk_file_offset;
+  cursor.next_offset = 0;
+  cursor.finished = false;
+}
+
+void VisitMcapChunkCursor(McapChunkCursor& cursor,
+                          const std::function<bool(const McapRecord&)>& visit) {
+  if (cursor.finished) {
+    return;
+  }
+  const auto data =
+      std::string_view(cursor.records).substr(static_cast<size_t>(cursor.next_offset));
+  const auto walk = WalkRecords(data,
+                                {.base_offset = cursor.next_offset,
+                                 .file_size = cursor.records.size(),
+                                 .chunk_offset = cursor.chunk_file_offset,
+                                 .depth = 1},
+                                [&](McapRecord& record) { return visit(record); });
+  cursor.next_offset = walk.next_offset;
+  cursor.finished = walk.finished;
 }
 
 void VisitMcapRecords(std::string_view file, const std::function<void(const McapRecord&)>& visit) {
@@ -753,11 +846,12 @@ void VisitMcapRecords(std::string_view file, const std::function<void(const Mcap
 
 McapRecordWindow VisitMcapRecordWindow(std::string_view window, uint64_t window_offset,
                                        uint64_t file_size,
-                                       const std::function<bool(const McapRecord&)>& visit) {
+                                       const std::function<bool(const McapRecord&)>& visit,
+                                       const std::function<void(uint64_t, uint64_t)>& on_chunk) {
   const auto walk = WalkRecords(
       window,
       {.base_offset = window_offset, .file_size = file_size, .leading_magic = window_offset == 0},
-      [&](McapRecord& visited) { return visit(visited); });
+      [&](McapRecord& visited) { return visit(visited); }, on_chunk);
   McapRecordWindow result;
   result.next_offset = walk.next_offset;
   result.required_bytes = walk.required_bytes;
