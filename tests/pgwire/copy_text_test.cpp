@@ -239,6 +239,32 @@ TEST_CASE("COPY FROM text loads every row and leaves no open transaction", "[pgw
   REQUIRE((result->Collection().GetValue(1, 2).ToString() == "three"));
 }
 
+TEST_CASE("COPY FROM text keeps field values that start or end with a double quote",
+          "[pgwire_copy_text]") {
+  CopyInSession session(CopyInto("t", CopyOptions::Format::Text));
+  session.Write("1\t\"abc\n2\t\"abc\"\n3\t\"\n4\t\"\"\n");
+  session.Load(4);
+  auto result = session.Query("SELECT b FROM t ORDER BY a");
+  REQUIRE((result->RowCount() == 4));
+  REQUIRE((result->Collection().GetValue(0, 0).ToString() == "\"abc"));
+  REQUIRE((result->Collection().GetValue(0, 1).ToString() == "\"abc\""));
+  REQUIRE((result->Collection().GetValue(0, 2).ToString() == "\""));
+  REQUIRE((result->Collection().GetValue(0, 3).ToString() == "\"\""));
+}
+
+TEST_CASE("COPY FROM csv keeps double quotes that are part of the field value",
+          "[pgwire_copy_text]") {
+  CopyInSession session(CopyInto("t", CopyOptions::Format::Csv));
+  session.Write("1,\"\"\"abc\"\n2,\"\"\"abc\"\"\"\n3,\"\"\"\"\n4,\"\"\"\"\"\"\n");
+  session.Load(4);
+  auto result = session.Query("SELECT b FROM t ORDER BY a");
+  REQUIRE((result->RowCount() == 4));
+  REQUIRE((result->Collection().GetValue(0, 0).ToString() == "\"abc"));
+  REQUIRE((result->Collection().GetValue(0, 1).ToString() == "\"abc\""));
+  REQUIRE((result->Collection().GetValue(0, 2).ToString() == "\""));
+  REQUIRE((result->Collection().GetValue(0, 3).ToString() == "\"\""));
+}
+
 TEST_CASE("COPY FROM text keeps no rows when a later row has an unparsable value",
           "[pgwire_copy_text]") {
   CopyInSession session(CopyInto("t", CopyOptions::Format::Text));

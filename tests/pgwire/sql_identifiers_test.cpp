@@ -231,7 +231,10 @@ TEST_CASE("the copy rewrite and the merge rewrite quote a column name the same w
 
   REQUIRE((CopyRoundTrip("plain") == "plain"));
   REQUIRE((CopyRoundTrip("a\"b") == "a\"b"));
-  REQUIRE((CopyRoundTrip("\"q\"\"r\"") == "q\"r"));
+  REQUIRE((CopyRoundTrip("\"q\"\"r\"") == "\"q\"\"r\""));
+  REQUIRE((CopyRoundTrip("\"q\"") == "\"q\""));
+  REQUIRE((CopyRoundTrip("\"q") == "\"q"));
+  REQUIRE((CopyRoundTrip("\"") == "\""));
   REQUIRE(CopyRoundTrip("").empty());
   REQUIRE((CopyRoundTrip("two words") == "two words"));
 }

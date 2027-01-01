@@ -213,31 +213,7 @@ inline void AppendQuotedIdentifier(std::string_view name, std::string& out) {
 }
 
 inline void AppendCopyQuotedField(std::string_view value, std::string& out) {
-  out.push_back('"');
-  if (!value.empty() && value.front() == '"') {
-    const bool terminated = value.size() >= 2 && value.back() == '"';
-    const std::string_view body = terminated ? value.substr(1, value.size() - 2) : value.substr(1);
-    for (size_t index = 0; index < body.size(); index++) {
-      if (body[index] == '"' && index + 1 < body.size() && body[index + 1] == '"') {
-        out.push_back('"');
-        out.push_back('"');
-        index++;
-        continue;
-      }
-      if (body[index] == '"') {
-        out.push_back('"');
-      }
-      out.push_back(body[index]);
-    }
-  } else {
-    for (const char ch : value) {
-      if (ch == '"') {
-        out.push_back('"');
-      }
-      out.push_back(ch);
-    }
-  }
-  out.push_back('"');
+  AppendDoubleQuoted(value, out);
 }
 
 }

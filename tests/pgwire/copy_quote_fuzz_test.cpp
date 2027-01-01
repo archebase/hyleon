@@ -9,11 +9,16 @@
 namespace {
 
 using ::hyleon::pgwire::AppendCopyQuotedField;
-using ::hyleon::pgwire::AppendQuotedIdentifier;
 
 std::string ReferenceQuoteField(std::string_view value) {
-  std::string quoted;
-  AppendQuotedIdentifier(value, quoted);
+  std::string quoted(1, '"');
+  for (const char ch : value) {
+    quoted.push_back(ch);
+    if (ch == '"') {
+      quoted.push_back('"');
+    }
+  }
+  quoted.push_back('"');
   return quoted;
 }
 
@@ -102,7 +107,7 @@ std::string RandomValue(SplitMix64& rng) {
 
 }
 
-TEST_CASE("the copy field quoting matches the two step identifier quoting byte for byte",
+TEST_CASE("the copy field quoting matches raw CSV field quoting byte for byte",
           "[pgwire_identifiers]") {
   const uint64_t cases = 200000;
   SplitMix64 rng(0x5EED1234ULL);
@@ -124,22 +129,22 @@ TEST_CASE("the copy field quoting matches the two step identifier quoting byte f
   REQUIRE((mismatches == 0));
 }
 
-TEST_CASE("the copy field quoting keeps the quoting behavior it had before",
+TEST_CASE("the copy field quoting wraps raw values and doubles every inner quote",
           "[pgwire_identifiers]") {
   REQUIRE((CopyQuotedField("") == "\"\""));
   REQUIRE((CopyQuotedField("plain") == "\"plain\""));
   REQUIRE((CopyQuotedField("a\"b") == "\"a\"\"b\""));
-  REQUIRE((CopyQuotedField("\"plain\"") == "\"plain\""));
-  REQUIRE((CopyQuotedField("\"a\"\"b\"") == "\"a\"\"b\""));
-  REQUIRE((CopyQuotedField("\"\"") == "\"\""));
+  REQUIRE((CopyQuotedField("\"plain\"") == "\"\"\"plain\"\"\""));
+  REQUIRE((CopyQuotedField("\"a\"\"b\"") == "\"\"\"a\"\"\"\"b\"\"\""));
+  REQUIRE((CopyQuotedField("\"\"") == Quotes(6)));
   REQUIRE((CopyQuotedField(Quotes(0)) == Quotes(2)));
-  REQUIRE((CopyQuotedField(Quotes(1)) == Quotes(2)));
-  REQUIRE((CopyQuotedField(Quotes(2)) == Quotes(2)));
-  REQUIRE((CopyQuotedField(Quotes(3)) == Quotes(4)));
-  REQUIRE((CopyQuotedField(Quotes(4)) == Quotes(4)));
-  REQUIRE((CopyQuotedField(Quotes(5)) == Quotes(6)));
-  REQUIRE((CopyQuotedField(Quotes(6)) == Quotes(6)));
-  REQUIRE((CopyQuotedField("\"unterminated") == "\"unterminated\""));
+  REQUIRE((CopyQuotedField(Quotes(1)) == Quotes(4)));
+  REQUIRE((CopyQuotedField(Quotes(2)) == Quotes(6)));
+  REQUIRE((CopyQuotedField(Quotes(3)) == Quotes(8)));
+  REQUIRE((CopyQuotedField(Quotes(4)) == Quotes(10)));
+  REQUIRE((CopyQuotedField(Quotes(5)) == Quotes(12)));
+  REQUIRE((CopyQuotedField(Quotes(6)) == Quotes(14)));
+  REQUIRE((CopyQuotedField("\"unterminated") == "\"\"\"unterminated\""));
   REQUIRE((CopyQuotedField("a\"") == "\"a\"\"\""));
   REQUIRE((CopyQuotedField("a\"b\"c") == "\"a\"\"b\"\"c\""));
   REQUIRE((CopyQuotedField("\t\n\\") == "\"\t\n\\\""));
