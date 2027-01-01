@@ -368,6 +368,9 @@ private:
     bool session_layer = false;
     bool had_session_layer_value = false;
     std::string session_layer_value;
+    bool session_layer_updated = false;
+    bool session_layer_updated_is_set = false;
+    std::string session_layer_updated_value;
   };
   using TransactionSettingUndoMap = std::map<std::string, TransactionSettingUndo, std::less<>>;
 
