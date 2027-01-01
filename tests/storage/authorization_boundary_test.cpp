@@ -1,3 +1,4 @@
+#include "../../src/pgwire/detail/session_helpers.hpp"
 #include "hyleon/auth/access_control.hpp"
 #include "hyleon/pgwire/session_identity.hpp"
 #include "hyleon/testing/plan_assertions.hpp"
@@ -53,8 +54,37 @@ TEST_CASE("ordinary roles cannot reach privileged builtin table functions or set
   require_denied("SET enable_profiling = 'json'");
   require_denied("SET profiling_output = " + fixture.Quoted("profile.json"));
   require_denied("SET custom_extension_repository = 'https://example.invalid'");
+  require_denied("SET GLOBAL threads = 1");
+  require_denied("RESET GLOBAL threads");
 
   REQUIRE((ScalarCount(db, "SELECT count(*) FROM range(3)") == 3));
   REQUIRE((ScalarCount(
                db, "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'secret_table'") == 1));
+}
+
+TEST_CASE("demoting a superuser immediately revokes COPY server file access",
+          "[authorization_boundary]") {
+  PlanFixture fixture("authorization_demotion");
+  auto& db = fixture.Db();
+  fixture.CreateRegistryDatabase("authorization_demotion_db");
+  Execute(db, "CREATE ROLE probe_boss LOGIN SUPERUSER PASSWORD 'boss-password'");
+  auto& store = hyleon::auth::RequireMetadataStore(*db.context);
+  int64_t role_id = 0;
+  for (const auto& role : store.ListRoles()) {
+    if (role.name == "probe_boss") {
+      role_id = role.id;
+    }
+  }
+  REQUIRE((role_id > 0));
+  hyleon::pgwire::InstallSessionIdentity(*db.context, role_id, "probe_boss", true);
+  REQUIRE((hyleon::auth::IsSuperuser(*db.context)));
+  REQUIRE((hyleon::pgwire::CopyFileAccessAllowed(*db.context)));
+
+  Execute(db, "ALTER ROLE probe_boss NOSUPERUSER");
+  REQUIRE((!hyleon::auth::IsSuperuser(*db.context)));
+  REQUIRE((!hyleon::pgwire::CopyFileAccessAllowed(*db.context)));
+
+  const auto error =
+      ExecuteExpectError(db, "COPY (SELECT 1) TO '" + fixture.Path("leak.csv") + "'");
+  REQUIRE((error.find("requires a superuser") != std::string::npos));
 }

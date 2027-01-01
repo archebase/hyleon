@@ -622,6 +622,11 @@ void AuthorizeOperator(AuthorizationState& state, LogicalOperator& op, SkipTarge
             state, "operation", 0, "SUPERUSER",
             "changing setting \"" + set.name.GetIdentifierName() + "\" requires a superuser");
       }
+      if (set.scope == duckdb::SetScope::GLOBAL) {
+        ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                         "changing setting \"" + set.name.GetIdentifierName() +
+                             "\" globally requires a superuser");
+      }
       break;
     }
     case LogicalOperatorType::LOGICAL_RESET: {
@@ -630,6 +635,11 @@ void AuthorizeOperator(AuthorizationState& state, LogicalOperator& op, SkipTarge
         ThrowStateDenied(
             state, "operation", 0, "SUPERUSER",
             "resetting setting \"" + reset.name.GetIdentifierName() + "\" requires a superuser");
+      }
+      if (reset.scope == duckdb::SetScope::GLOBAL) {
+        ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                         "resetting setting \"" + reset.name.GetIdentifierName() +
+                             "\" globally requires a superuser");
       }
       break;
     }

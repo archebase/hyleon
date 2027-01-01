@@ -152,6 +152,16 @@ GRANT FOO ON TABLE perm_acl_db.public.events TO perm_acl_reader;
 GRANT SELECT ON DATABASE perm_acl_db TO perm_acl_reader;
 DROP ROLE perm_acl_owner;
 
+CREATE ROLE perm_acl_demoted LOGIN SUPERUSER PASSWORD 'demoted-secret';
+\c - perm_acl_demoted
+ALTER ROLE CURRENT_USER NOSUPERUSER;
+COPY (SELECT 1) TO '/tmp/hyleon-pg-regress/scratch/permissions_acl/out.csv' (FORMAT CSV);
+SET allow_system_table_mods = 'on';
+SET GLOBAL threads = 1;
+RESET GLOBAL threads;
+\c - hyleon
+DROP ROLE perm_acl_demoted;
+
 DROP DATABASE perm_acl_db;
 PURGE DATABASE perm_acl_db;
 DROP ROLE perm_acl_reader;
