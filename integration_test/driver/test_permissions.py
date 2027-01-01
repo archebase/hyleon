@@ -151,3 +151,30 @@ async def test_scram_role_login_and_revoke_role_membership(scram_connection: asy
     finally:
         await client.close()
     await _cleanup(scram_connection, schema, [member, group])
+
+
+async def test_startup_options_cannot_set_superuser_settings(connection: asyncpg.Connection) -> None:
+    role = _name("driver_startup_option")
+    await connection.execute(f'CREATE ROLE "{role}" WITH LOGIN')
+    try:
+        settings = server_settings("HYLEON_PGWIRE")
+        assert settings is not None
+        settings = dict(settings)
+        settings["user"] = role
+        await _expect_sqlstate(
+            asyncpg.connect(
+                **settings,
+                server_settings={"options": "-c temp_directory=/tmp/hyleon-driver-startup-option"},
+            ),
+            "42501",
+        )
+        client = await asyncpg.connect(
+            **settings,
+            server_settings={"options": "-c application_name=startup_option_ok"},
+        )
+        try:
+            assert await client.fetchval("SHOW application_name") == "startup_option_ok"
+        finally:
+            await client.close()
+    finally:
+        await connection.execute(f'DROP ROLE "{role}"')

@@ -220,13 +220,13 @@ bool Session::Start(const std::string& application_name, MessageSink& sink) {
   if (!SelectStartupCatalog(sink)) {
     return false;
   }
+  ::hyleon::pgwire::InstallSessionIdentity(*connection_.context, options_.role_id, options_.user,
+                                           options_.superuser);
   if (!ApplyStartupOptions(sink)) {
     return false;
   }
 
   defaults_ = settings_;
-  ::hyleon::pgwire::InstallSessionIdentity(*connection_.context, options_.role_id, options_.user,
-                                           options_.superuser);
   return true;
 }
 
