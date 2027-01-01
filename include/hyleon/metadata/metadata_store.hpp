@@ -188,6 +188,8 @@ public:
                                               const std::string& error) = 0;
 
   virtual bool VisibleDatasetVersion(int64_t table_id, int64_t snapshot_tsn, int64_t& version) = 0;
+  virtual bool HasActiveWriter(int64_t table_id, const std::string& except_txid = {}) = 0;
+  virtual bool HasActiveWriterInCatalog(const std::string& catalog_name) = 0;
   virtual void PrepareTransaction(const std::string& txid, int64_t snapshot_tsn,
                                   const std::vector<TransactionParticipant>& participants) = 0;
   virtual int64_t CommitPreparedTransaction(

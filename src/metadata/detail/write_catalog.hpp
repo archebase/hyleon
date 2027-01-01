@@ -38,6 +38,8 @@ WriteResult MetadataWrites<Backend>::DropCatalog(Backend& backend, const std::st
   const auto now = NowIso8601();
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   RunMetadataTransaction(backend, [&]() {
+    MetadataWrites<Backend>::RequireNoRow(backend, kTransactionActiveParticipantInCatalog,
+                                          {ParamText(name)}, "check active participant");
     outcome =
         backend.ExecuteWrite("drop catalog", kDeleteCatalog, {ParamText(now), ParamText(name)});
     backend.ExecuteWrite("drop catalog indexes", kDeleteCatalogIndexes,

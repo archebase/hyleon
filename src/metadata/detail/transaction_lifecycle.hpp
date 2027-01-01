@@ -202,6 +202,9 @@ struct TransactionLifecycle {
       };
       std::vector<PlannedVisibility> planned_visibility;
       for (const auto& participant : participants) {
+        Writes::RequireNoRow(backend, kTransactionTableVersionChangedAfterSnapshot,
+                             {ParamNumber(participant.table_id), ParamNumber(snapshot_tsn)},
+                             "check table changes after snapshot");
         auto latest = backend.Read(kTransactionLatestVersion, {ParamNumber(participant.table_id)},
                                    "read the latest visible dataset version");
         const bool has_latest = latest.Rows() > 0;
@@ -363,6 +366,8 @@ private:
                              "check target table name");
       }
       require_table_unchanged(table_id);
+      Writes::RequireNoRow(backend, kTransactionActiveParticipant,
+                           {ParamNumber(table_id), ParamText(txid)}, "check active participant");
       (void)backend.ExecuteWrite("close renamed table version", kObjectVersionCloseTableById,
                                  {ParamNumber(commit_tsn), ParamNumber(table_id)});
       (void)backend.ExecuteWrite("commit pending rename table", kTransactionCommitRenameTable,
@@ -398,7 +403,7 @@ private:
         const std::vector<int64_t> table_ids = ReadIdColumn(tables, "schema table id");
         for (const auto id : table_ids) {
           require_table_unchanged(id);
-          Writes::RequireNoRow(backend, kTransactionActiveBaseParticipant,
+          Writes::RequireNoRow(backend, kTransactionActiveParticipant,
                                {ParamNumber(id), ParamText(txid)}, "check active base participant");
         }
       }
@@ -419,7 +424,7 @@ private:
     } else if (action == "CREATE_INDEX") {
       Writes::RequireRow(backend, kProbeTableById, {ParamNumber(table_id)}, "check table");
       require_table_unchanged(table_id);
-      Writes::RequireNoRow(backend, kTransactionActiveBaseParticipant,
+      Writes::RequireNoRow(backend, kTransactionActiveParticipant,
                            {ParamNumber(table_id), ParamText(txid)},
                            "check active base participant");
       if (!replace_existing) {
@@ -450,7 +455,7 @@ private:
         }
       }
       require_table_unchanged(table_id);
-      Writes::RequireNoRow(backend, kTransactionActiveBaseParticipant,
+      Writes::RequireNoRow(backend, kTransactionActiveParticipant,
                            {ParamNumber(table_id), ParamText(txid)},
                            "check active base participant");
       (void)backend.ExecuteWrite("close dropped index version", kCloseIndexVersionById,
@@ -466,7 +471,7 @@ private:
                          {ParamNumber(table_id), ParamNumber(schema_id), ParamText(name)},
                          "check live table");
       require_table_unchanged(table_id);
-      Writes::RequireNoRow(backend, kTransactionActiveBaseParticipant,
+      Writes::RequireNoRow(backend, kTransactionActiveParticipant,
                            {ParamNumber(table_id), ParamText(txid)},
                            "check active base participant");
       (void)backend.ExecuteWrite("close dropped table version", kObjectVersionCloseTableById,

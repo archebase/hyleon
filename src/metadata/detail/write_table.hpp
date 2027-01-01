@@ -45,6 +45,12 @@ WriteResult MetadataWrites<Backend>::ReplaceTable(Backend& backend, int64_t sche
   MetadataWriteOutcome outcome = MetadataWriteOutcome::Unchanged;
   try {
     RunMetadataTransaction(backend, [&]() {
+      TableInfo existing;
+      if (backend.ReadTable(schema_id, name, existing)) {
+        MetadataWrites<Backend>::RequireNoRow(backend, kTransactionActiveParticipantByTable,
+                                              {ParamNumber(existing.id)},
+                                              "check active participant");
+      }
       const auto close_tsn = backend.NextCommitTsn();
       CloseTableVersions(backend, schema_id, name, close_tsn);
       CloseIndexVersionsForTableName(backend, schema_id, name, close_tsn);

@@ -62,6 +62,9 @@ void LanceReserveAppendOnlyMemWalBase(ClientContext& context, const LanceTableEn
 string LanceCrossDatasetConflictMessage();
 [[noreturn]] void ThrowLanceCrossDatasetConflict();
 bool LanceIsMetadataConflict(const ::hyleon::metadata::MetadataError& error);
+
+void LanceRequireNoActiveWriter(ClientContext& context, Catalog& catalog,
+                                ::hyleon::metadata::MetadataStore& store, int64_t table_id);
 void LanceThrowIfOptimisticConflict(const string& message);
 void LanceRefreshAutoCommitSnapshot(ClientContext& context, Catalog& catalog,
                                     ::hyleon::metadata::MetadataStore& store);

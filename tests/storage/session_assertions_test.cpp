@@ -736,6 +736,96 @@ TEST_CASE("concurrent autocommit MemWAL inserts and updates commit without confl
   Execute(db, "DETACH si_cc");
 }
 
+TEST_CASE("DDL rejects active writers instead of orphaning their commits", "[session_assertions]") {
+  PlanFixture fixture("ddl_writer_conflict");
+  auto& db = fixture.Db();
+  Execute(db, "SET hyleon_metadata_backend = 'duckdb'");
+  Execute(db, "SET hyleon_metadata_path = " + SqlLiteral(fixture.Path("metadata.duckdb")));
+  Execute(db, "CREATE DATABASE ddl_cc LOCATION " + SqlLiteral(fixture.Path("lake")));
+  Execute(db, "CREATE SCHEMA ddl_cc.s1");
+  Execute(db, "CREATE TABLE ddl_cc.s1.t (id BIGINT PRIMARY KEY, v BIGINT)");
+  Execute(db, "INSERT INTO ddl_cc.s1.t VALUES (1, 10)");
+
+  auto writer = fixture.PeerConnection();
+  auto ddl = fixture.PeerConnection();
+  Execute(ddl, "SET hyleon_metadata_backend = 'duckdb'");
+  Execute(ddl, "SET hyleon_metadata_path = " + SqlLiteral(fixture.Path("metadata.duckdb")));
+  const auto require_conflict = [&](const std::string& sql) {
+    INFO("DDL statement: " << sql);
+    ExecuteExpectErrorContaining(
+        ddl, sql, std::vector<std::string>{"Cross-dataset transaction conflict", "40001"});
+  };
+
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO ddl_cc.s1.t VALUES (2, 20)");
+  require_conflict("DROP TABLE ddl_cc.s1.t");
+  Execute(writer, "COMMIT");
+  RequireRows(db, "SELECT count(*), sum(v) FROM ddl_cc.s1.t", {"2|30"});
+
+  Execute(db, "CREATE TABLE ddl_cc.s1.t_mod (id BIGINT PRIMARY KEY, v BIGINT)");
+  Execute(db, "INSERT INTO ddl_cc.s1.t_mod VALUES (1, 10), (2, 20)");
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "UPDATE ddl_cc.s1.t_mod SET v = v + 1 WHERE id = 1");
+  require_conflict("DROP TABLE ddl_cc.s1.t_mod");
+  Execute(writer, "COMMIT");
+  RequireRows(db, "SELECT id, v FROM ddl_cc.s1.t_mod ORDER BY id", {"1|11", "2|20"});
+
+  Execute(db, "CREATE SCHEMA ddl_cc.s2");
+  Execute(db, "CREATE TABLE ddl_cc.s2.t (id BIGINT PRIMARY KEY)");
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO ddl_cc.s2.t VALUES (1)");
+  require_conflict("DROP SCHEMA ddl_cc.s2");
+  Execute(writer, "COMMIT");
+  RequireRows(db, "SELECT count(*) FROM ddl_cc.s2.t", {"1"});
+
+  Execute(db, "CREATE TABLE ddl_cc.s1.t_idx (id BIGINT PRIMARY KEY, v BIGINT)");
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO ddl_cc.s1.t_idx VALUES (1, 10)");
+  require_conflict("CREATE INDEX idx_t_ddl ON ddl_cc.s1.t_idx USING BTREE (id)");
+  Execute(writer, "COMMIT");
+  Execute(ddl, "CREATE INDEX idx_t_ddl ON ddl_cc.s1.t_idx USING BTREE (id)");
+  RequireRows(db, "SELECT count(*) FROM ddl_cc.s1.t_idx", {"1"});
+  REQUIRE(
+      (IndexNames(ShowIndexes(db, "ddl_cc.s1.t_idx")) == std::vector<std::string>{"idx_t_ddl"}));
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "UPDATE ddl_cc.s1.t_idx SET v = 20 WHERE id = 1");
+  require_conflict("DROP INDEX idx_t_ddl");
+  Execute(writer, "COMMIT");
+  Execute(ddl, "DROP INDEX idx_t_ddl");
+  RequireRows(db, "SELECT id, v FROM ddl_cc.s1.t_idx", {"1|20"});
+
+  Execute(db, "CREATE TABLE ddl_cc.s1.t_rep (id BIGINT PRIMARY KEY, v BIGINT)");
+  Execute(db, "INSERT INTO ddl_cc.s1.t_rep VALUES (1, 10)");
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO ddl_cc.s1.t_rep VALUES (2, 20)");
+  require_conflict("CREATE OR REPLACE TABLE ddl_cc.s1.t_rep (id BIGINT PRIMARY KEY, v BIGINT)");
+  Execute(writer, "COMMIT");
+  RequireRows(db, "SELECT count(*), sum(v) FROM ddl_cc.s1.t_rep", {"2|30"});
+  Execute(ddl, "CREATE OR REPLACE TABLE ddl_cc.s1.t_rep (id BIGINT PRIMARY KEY, v BIGINT)");
+  RequireRows(db, "SELECT count(*) FROM ddl_cc.s1.t_rep", {"0"});
+
+  Execute(db, "CREATE TABLE ddl_cc.s1.t_ren (id BIGINT PRIMARY KEY)");
+  Execute(db, "INSERT INTO ddl_cc.s1.t_ren VALUES (1)");
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO ddl_cc.s1.t_ren VALUES (2)");
+  require_conflict("ALTER TABLE ddl_cc.s1.t_ren RENAME TO t_ren2");
+  Execute(writer, "COMMIT");
+  RequireRows(db, "SELECT count(*) FROM ddl_cc.s1.t_ren", {"2"});
+  Execute(ddl, "ALTER TABLE ddl_cc.s1.t_ren RENAME TO t_ren2");
+  RequireRows(db, "SELECT count(*) FROM ddl_cc.s1.t_ren2", {"2"});
+
+  Execute(db, "CREATE DATABASE ddl_cc_drop LOCATION " + SqlLiteral(fixture.Path("lake_drop")));
+  Execute(db, "CREATE TABLE ddl_cc_drop.public.t_drop (id BIGINT PRIMARY KEY)");
+  Execute(writer, "BEGIN TRANSACTION");
+  Execute(writer, "INSERT INTO ddl_cc_drop.public.t_drop VALUES (1)");
+  require_conflict("DROP DATABASE ddl_cc_drop");
+  Execute(writer, "COMMIT");
+  RequireRows(db, "SELECT count(*) FROM ddl_cc_drop.public.t_drop", {"1"});
+  Execute(ddl, "DROP DATABASE ddl_cc_drop");
+
+  Execute(db, "DETACH ddl_cc");
+}
+
 TEST_CASE("a variable length array column takes the list the table declares",
           "[session_assertions]") {
   PlanFixture fixture("variable_length_array_insert");

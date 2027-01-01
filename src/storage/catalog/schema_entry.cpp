@@ -703,6 +703,7 @@ bool LanceSchemaEntry::PrepareRegistryCreateTable(ClientContext& context,
       throw NotImplementedException(
           "CREATE OR REPLACE TABLE of an existing table must run under autocommit");
     }
+    LanceRequireNoActiveWriter(context, catalog, *RegistryCatalog()->store, existing_row.id);
     setup.registry_location = existing_row.location;
     setup.registry_replaces_row = true;
   } else {
@@ -721,6 +722,7 @@ bool LanceSchemaEntry::PrepareRegistryCreateTable(ClientContext& context,
         throw NotImplementedException(
             "CREATE OR REPLACE TABLE of an existing table must run under autocommit");
       }
+      LanceRequireNoActiveWriter(context, catalog, *RegistryCatalog()->store, tombstone.id);
       setup.registry_location = tombstone.location;
       setup.registry_replaces_row = true;
     }

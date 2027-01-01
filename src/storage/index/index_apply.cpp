@@ -413,6 +413,13 @@ void ExecuteIndexApply(ClientContext& context, const LanceIndexApplyBindData& bi
   RequireLanceTableOwner(context, table_row.id, bind_data.catalog, bind_data.schema,
                          bind_data.table, "CREATE INDEX");
 
+  const bool records_ddl =
+      (bind_data.mode == "create" && bind_data.is_replace) ||
+      (!bind_data.had_existing && (bind_data.mode == "create" || bind_data.mode == "append"));
+  if (records_ddl) {
+    LanceRequireNoActiveWriter(context, table->catalog, store, table_row.id);
+  }
+
   const auto snapshot_tsn = LanceEnsureTransactionSnapshot(context, table->catalog, store);
   const string dataset_path = table->DatasetUri();
   auto& table_catalog = table->catalog;
@@ -474,8 +481,7 @@ void ExecuteIndexApply(ClientContext& context, const LanceIndexApplyBindData& bi
   LanceInvalidateDatasetCacheForTable(context, *table);
   alter.Finish(context, dataset_path);
 
-  if ((bind_data.mode == "create" && bind_data.is_replace) ||
-      (!bind_data.had_existing && (bind_data.mode == "create" || bind_data.mode == "append"))) {
+  if (records_ddl) {
     IndexInfo existing_index;
     const bool exists = snapshot_tsn > 0 ? store.GetIndexAtSnapshot(bind_data.index_name,
                                                                     snapshot_tsn, existing_index)
