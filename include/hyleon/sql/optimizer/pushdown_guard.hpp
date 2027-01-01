@@ -57,6 +57,8 @@ bool LanceExecCastIsReproducible(const LogicalType& from, const LogicalType& to)
 
 bool LanceRegexpFlagsSupported(const string& flags);
 
+bool LanceRegexpPatternSupported(const string& pattern);
+
 struct LanceLikeOperatorFlags {
   bool case_insensitive = false;
   bool has_escape = false;

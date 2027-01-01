@@ -318,7 +318,10 @@ bool TryBuildLanceFilterIRRegexpFunction(const string& name, const BoundFunction
     return false;
   }
   string pattern_ir;
-  if (!TryEncodeLanceFilterIRVarcharConstant(*children[1], pattern_ir)) {
+  string pattern;
+  if (!TryEncodeLanceFilterIRVarcharConstant(*children[1], pattern_ir) ||
+      !LanceTryGetNonNullVarcharConstant(*children[1], pattern) ||
+      !LanceRegexpPatternSupported(pattern)) {
     return false;
   }
   bool const has_flags = children.size() == 3;

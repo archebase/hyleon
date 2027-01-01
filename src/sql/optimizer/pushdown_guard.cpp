@@ -167,6 +167,37 @@ bool LanceRegexpFlagsSupported(const string& flags) {
   });
 }
 
+bool LanceRegexpPatternSupported(const string& pattern) {
+  bool in_class = false;
+  for (size_t index = 0; index < pattern.size(); index++) {
+    const char ch = pattern[index];
+    if (ch == '\\') {
+      return false;
+    }
+    const bool set_operator =
+        index + 1 < pattern.size() &&
+        ((ch == '&' && pattern[index + 1] == '&') || (ch == '-' && pattern[index + 1] == '-') ||
+         (ch == '~' && pattern[index + 1] == '~'));
+    if (set_operator) {
+      return false;
+    }
+    if (in_class) {
+      if (ch == ']') {
+        in_class = false;
+      } else if (ch == '[') {
+        return false;
+      }
+      continue;
+    }
+    if (ch == '[') {
+      in_class = true;
+    } else if (ch == '(' && index + 1 < pattern.size() && pattern[index + 1] == '?') {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool LanceLikeOperatorOf(const string& name, LanceLikeOperatorFlags& out_flags) {
   if (name == "~~") {
     out_flags = {false, false};
@@ -427,6 +458,9 @@ struct LancePushdownWalk {
     }
     string pattern;
     if (!LanceTryGetNonNullVarcharConstant(*children[1], pattern)) {
+      return Reject(expr, LancePushdownReject::PATTERN);
+    }
+    if (!LanceRegexpPatternSupported(pattern)) {
       return Reject(expr, LancePushdownReject::PATTERN);
     }
     if (children.size() == 3) {
