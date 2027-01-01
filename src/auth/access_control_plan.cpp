@@ -98,23 +98,39 @@ bool IsNonHyleonInternalTable(const TableCatalogEntry& entry) {
 
 bool IsSensitiveSetting(std::string_view raw_name) {
   const std::string name = ::hyleon::common::FoldAscii(raw_name);
-  if (StartsWith(name, "hyleon_")) {
+  if (StartsWith(name, "hyleon_") || StartsWith(name, "active_grammar") ||
+      StartsWith(name, "allow_") || StartsWith(name, "allowed_") ||
+      StartsWith(name, "autoinstall_") || StartsWith(name, "autoload_") ||
+      StartsWith(name, "custom_extension") || StartsWith(name, "extension_") ||
+      StartsWith(name, "secret_") || StartsWith(name, "profiling_") ||
+      StartsWith(name, "profile_") || StartsWith(name, "logging_") || StartsWith(name, "log_") ||
+      StartsWith(name, "enabled_log") || StartsWith(name, "disabled_log") ||
+      StartsWith(name, "external_file_cache_") || StartsWith(name, "http_")) {
     return true;
   }
-  if (name == "active_grammar_extensions" || StartsWith(name, "active_grammar")) {
-    return true;
-  }
-  if (StartsWith(name, "allow_") || StartsWith(name, "autoinstall_") ||
-      StartsWith(name, "autoload_") || StartsWith(name, "extension_") ||
-      StartsWith(name, "secret_")) {
-    return true;
-  }
-  if (name == "enable_external_access" || name == "enable_macros" || name == "home_directory" ||
-      name == "temp_directory" || name == "dynamic_library_path" ||
-      name == "storage_compatibility_version" || name == "default_secret_storage") {
-    return true;
-  }
-  return false;
+  static const std::unordered_set<std::string> sensitive = {
+      "cache_local_files",
+      "debug_force_external",
+      "debug_local_file_system_delay_ms",
+      "default_secret_storage",
+      "disabled_filesystems",
+      "dynamic_library_path",
+      "enable_external_access",
+      "enable_external_file_cache",
+      "enable_http_metadata_cache",
+      "enable_logging",
+      "enable_macros",
+      "enable_profiling",
+      "file_search_path",
+      "home_directory",
+      "lock_configuration",
+      "max_temp_directory_size",
+      "storage_compatibility_version",
+      "temp_directory",
+      "temp_file_encryption",
+      "validate_external_file_cache",
+  };
+  return sensitive.contains(name);
 }
 
 bool IsExternalTableFunction(const std::string& name) {
@@ -137,6 +153,72 @@ bool IsExternalTableFunction(const std::string& name) {
   }
   if (name.find("secret") != std::string::npos || name.find("attach") != std::string::npos) {
     return true;
+  }
+  return false;
+}
+
+bool IsSafeBuiltinTableFunction(const std::string& name) {
+  static const std::unordered_set<std::string> allowed = {
+      "duckdb_approx_database_count",
+      "duckdb_available_metrics",
+      "duckdb_columns",
+      "duckdb_connection_count",
+      "duckdb_constraints",
+      "duckdb_coordinate_systems",
+      "duckdb_databases",
+      "duckdb_dependencies",
+      "duckdb_dialects",
+      "duckdb_eviction_queues",
+      "duckdb_extension_repositories",
+      "duckdb_extensions",
+      "duckdb_functions",
+      "duckdb_grammar_extensions",
+      "duckdb_indexes",
+      "duckdb_keywords",
+      "duckdb_memory",
+      "duckdb_optimizers",
+      "duckdb_schemas",
+      "duckdb_secret_type_parameters",
+      "duckdb_secret_types",
+      "duckdb_sequences",
+      "duckdb_settings",
+      "duckdb_tables",
+      "duckdb_triggers",
+      "duckdb_types",
+      "duckdb_variables",
+      "duckdb_views",
+      "generate_series",
+      "hyleon_functions",
+      "icu_calendar_names",
+      "json_each",
+      "json_tree",
+      "pg_timezone_names",
+      "pragma_collations",
+      "pragma_database_size",
+      "pragma_metadata_info",
+      "pragma_platform",
+      "pragma_show",
+      "pragma_storage_info",
+      "pragma_table_info",
+      "pragma_user_agent",
+      "pragma_version",
+      "query",
+      "query_table",
+      "range",
+      "repeat",
+      "repeat_row",
+      "summary",
+      "unnest",
+  };
+  return allowed.contains(name);
+}
+
+bool IsDeclaredTableFunction(MetadataStore& store, const std::string& folded_name) {
+  for (const auto& function : store.ListFunctions()) {
+    if (function.return_type.starts_with("TABLE(") &&
+        ::hyleon::common::FoldAscii(function.name) == folded_name) {
+      return true;
+    }
   }
   return false;
 }
@@ -328,7 +410,8 @@ void AuthorizeLogicalGet(AuthorizationState& state, const duckdb::LogicalGet& ge
     ThrowStateDenied(state, "operation", 0, "SUPERUSER",
                      "direct Lance access through \"" + raw_name + "\" requires a superuser");
   }
-  if (IsExternalTableFunction(name)) {
+  if (IsExternalTableFunction(name) ||
+      (!IsSafeBuiltinTableFunction(name) && !IsDeclaredTableFunction(*state.store, name))) {
     ThrowStateDenied(state, "operation", 0, "SUPERUSER",
                      "external table function \"" + raw_name + "\" requires a superuser");
   }
