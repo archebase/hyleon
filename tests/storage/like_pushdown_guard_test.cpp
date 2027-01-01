@@ -239,6 +239,29 @@ TEST_CASE("The gate and the encoder agree on every bare LIKE", "[lance_like_push
   }
 }
 
+TEST_CASE("A bare LIKE doubles literal backslashes for the escape Lance always applies",
+          "[lance_like_pushdown]") {
+  LanceLikeFixture const fixture;
+  const std::vector<std::pair<std::string, std::string>> patterns = {
+      {"a\\%c", "a\\\\%c"},
+      {"a\\\\b", "a\\\\\\\\b"},
+      {"end\\", "end\\\\"},
+  };
+  for (const auto* name : {"~~", "~~*"}) {
+    for (const auto& [pattern, rewritten] : patterns) {
+      INFO(name << " pattern=" << pattern);
+      auto like = MakeLike(name, pattern, nullptr);
+      const LancePushdownVerdict gate =
+          CheckLancePushdown(*like, ResolveColumnS(), LancePushdownTarget::ScanFilter);
+      REQUIRE(gate.pushable);
+      LanceLikeOperatorFlags flags;
+      REQUIRE(LanceLikeOperatorOf(name, flags));
+      flags.has_escape = true;
+      REQUIRE((fixture.Encode(*like) == ExpectedLikeIR(flags, rewritten, "\\")));
+    }
+  }
+}
+
 TEST_CASE("An escape that is not one character is refused by both sides", "[lance_like_pushdown]") {
   LanceLikeFixture const fixture;
   for (const auto* name : kLikeOperators) {
@@ -305,9 +328,6 @@ TEST_CASE("An escape-free LIKE names its own arity", "[lance_like_pushdown]") {
 }
 
 TEST_CASE("Every pushdown function name maps to its own kind", "[lance_like_pushdown]") {
-  for (const auto* name : {"lower", "upper"}) {
-    REQUIRE((LancePushdownFunctionKindOf(name) == LancePushdownFunctionKind::CASE));
-  }
   for (const auto* name : {"prefix", "suffix", "starts_with", "ends_with", "contains"}) {
     REQUIRE((LancePushdownFunctionKindOf(name) == LancePushdownFunctionKind::PREFIX));
   }
@@ -317,7 +337,7 @@ TEST_CASE("Every pushdown function name maps to its own kind", "[lance_like_push
   for (const auto* name : kLikeOperators) {
     REQUIRE((LancePushdownFunctionKindOf(name) == LancePushdownFunctionKind::LIKE));
   }
-  for (const auto* name : {"abs", "", "startswith", "regexp_like"}) {
+  for (const auto* name : {"lower", "upper", "abs", "", "startswith", "regexp_like"}) {
     REQUIRE((LancePushdownFunctionKindOf(name) == LancePushdownFunctionKind::UNSUPPORTED));
   }
 }
@@ -334,8 +354,7 @@ TEST_CASE("The gate and the encoder accept every supported function kind",
           "[lance_like_pushdown]") {
   LanceLikeFixture const fixture;
   const std::vector<std::pair<std::string, size_t>> shapes = {
-      {"lower", 1},    {"upper", 1},          {"prefix", 2},
-      {"suffix", 2},   {"starts_with", 2},    {"ends_with", 2},
+      {"prefix", 2},   {"suffix", 2},         {"starts_with", 2},      {"ends_with", 2},
       {"contains", 2}, {"regexp_matches", 2}, {"regexp_full_match", 2}};
   for (const auto& [name, arity] : shapes) {
     std::vector<duckdb::unique_ptr<duckdb::Expression>> children;
@@ -350,5 +369,24 @@ TEST_CASE("The gate and the encoder accept every supported function kind",
     INFO(gate.ToString());
     REQUIRE(gate.pushable);
     REQUIRE_FALSE(fixture.Encode(*fn).empty());
+  }
+}
+
+TEST_CASE("lower and upper stay out of the scan because DataFusion maps Unicode case differently",
+          "[lance_like_pushdown]") {
+  LanceLikeFixture const fixture;
+  for (const auto* name : {"lower", "upper"}) {
+    std::vector<duckdb::unique_ptr<duckdb::Expression>> children;
+    children.emplace_back(duckdb::make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0));
+    auto fn = MakeFunction(name, std::move(children));
+    INFO("name=" << name);
+    const LancePushdownVerdict gate =
+        CheckLancePushdown(*fn, ResolveColumnS(), LancePushdownTarget::ScanFilter);
+    REQUIRE_FALSE(gate.pushable);
+    REQUIRE((gate.reason == LancePushdownReject::FUNCTION));
+    std::string ir;
+    REQUIRE_FALSE(TryBuildLanceExprFilterIR(fixture.get, {"s"}, {LogicalType::VARCHAR}, false, *fn,
+                                            ir, {LancePushdownTarget::ScanFilter, nullptr}));
+    REQUIRE(ir.empty());
   }
 }
