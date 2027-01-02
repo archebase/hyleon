@@ -554,6 +554,16 @@ TEST_CASE("LIMIT, OFFSET and TABLESAMPLE are pushed into the scan", "[explain_as
   Execute(db, "SELECT count(*) FROM " + dataset + " TABLESAMPLE SYSTEM (100 PERCENT)");
 }
 
+TEST_CASE("LIMIT and OFFSET stay above a volatile or throwing projection", "[explain_assertions]") {
+  PlanFixture fixture("scan_limit_projection");
+  auto& db = fixture.Db();
+  const auto dataset = "'" + LanceTestData("test_data.lance") + "'";
+  Execute(db, "CREATE SEQUENCE limit_sequence");
+
+  RequireRows(db, "SELECT nextval('limit_sequence') AS n FROM " + dataset + " LIMIT 2 OFFSET 1",
+              {"2", "3"});
+}
+
 TEST_CASE("rowid point lookups use the single-threaded take scanner", "[explain_assertions]") {
   PlanFixture fixture("scan_rowid_take_scanner");
   auto& db = fixture.Db();

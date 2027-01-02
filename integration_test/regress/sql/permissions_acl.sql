@@ -162,6 +162,26 @@ RESET GLOBAL threads;
 \c - hyleon
 DROP ROLE perm_acl_demoted;
 
+CREATE ROLE perm_acl_copy_writer LOGIN;
+CREATE ROLE perm_acl_copy_reader LOGIN;
+GRANT CONNECT ON DATABASE perm_acl_db TO perm_acl_copy_writer;
+GRANT CONNECT ON DATABASE perm_acl_db TO perm_acl_copy_reader;
+GRANT USAGE ON SCHEMA perm_acl_db.public TO perm_acl_copy_writer;
+GRANT USAGE ON SCHEMA perm_acl_db.public TO perm_acl_copy_reader;
+GRANT INSERT ON TABLE perm_acl_db.public.events TO perm_acl_copy_writer;
+GRANT SELECT ON TABLE perm_acl_db.public.events TO perm_acl_copy_reader;
+\c - perm_acl_copy_writer
+COPY perm_acl_db.public.events (id, label) FROM STDIN;
+10	from_copy
+\.
+\c - perm_acl_copy_reader
+COPY perm_acl_db.public.events (id, label) FROM STDIN;
+\.
+\c - hyleon
+SELECT count(*) FROM perm_acl_db.public.events WHERE id = 10 AND label = 'from_copy';
+DROP ROLE perm_acl_copy_writer;
+DROP ROLE perm_acl_copy_reader;
+
 DROP DATABASE perm_acl_db;
 PURGE DATABASE perm_acl_db;
 DROP ROLE perm_acl_reader;

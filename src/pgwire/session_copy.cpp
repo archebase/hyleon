@@ -6,8 +6,11 @@
 #include <cerrno>
 #include <cstddef>
 #include <duckdb/common/enums/statement_type.hpp>
+#include <duckdb/common/sql_identifier.hpp>
 #include <duckdb/common/typedefs.hpp>
 #include <duckdb/main/connection.hpp>
+#include <duckdb/main/table_description.hpp>
+#include <duckdb/parser/qualified_name.hpp>
 #include <fstream>
 #include <ios>
 #include <memory>
@@ -55,6 +58,96 @@ std::unique_ptr<CopyInWriter> StartCopyInWriter(duckdb::Connection& connection,
   return writer;
 }
 
+bool ResolveCopyColumnsFromCatalog(duckdb::Connection& connection, const CopyRequest& statement,
+                                   std::vector<CopyTargetColumn>& columns) {
+  duckdb::QualifiedName qualified;
+  std::string parse_error;
+  if (!duckdb::QualifiedName::TryParse(statement.source, qualified, parse_error)) {
+    return false;
+  }
+  const auto path_size = qualified.Path().size();
+  duckdb::unique_ptr<duckdb::TableDescription> description;
+  if (path_size == 1) {
+    description = connection.TableInfo(qualified.Name());
+  } else if (path_size == 2) {
+    description = connection.TableInfo(qualified.Schema(), qualified.Name());
+  } else if (path_size == 3) {
+    description = connection.TableInfo(qualified.Catalog(), qualified.Schema(), qualified.Name());
+  } else {
+    return false;
+  }
+  if (!description || description->columns.empty()) {
+    return false;
+  }
+
+  const auto append_column = [&](const duckdb::ColumnDefinition& column) {
+    CopyTargetColumn target;
+    target.name = column.Name().GetIdentifierName();
+    target.type = column.Type();
+    target.type_oid = MapLogicalType(target.type).oid;
+    columns.push_back(std::move(target));
+  };
+  if (statement.columns.empty()) {
+    for (const auto& column : description->columns) {
+      append_column(column);
+    }
+    return true;
+  }
+  for (const auto& requested : statement.columns) {
+    duckdb::QualifiedName column_name;
+    if (!duckdb::QualifiedName::TryParse(requested, column_name, parse_error) ||
+        column_name.Path().size() != 1) {
+      columns.clear();
+      return false;
+    }
+    const auto found = std::find_if(description->columns.begin(), description->columns.end(),
+                                    [&](const duckdb::ColumnDefinition& column) {
+                                      return column.Name() == column_name.Name();
+                                    });
+    if (found == description->columns.end()) {
+      columns.clear();
+      return false;
+    }
+    append_column(*found);
+  }
+  return true;
+}
+
+bool ProbeCopyInsertPrivilege(duckdb::Connection& connection, const CopyRequest& statement,
+                              const std::vector<CopyTargetColumn>& columns,
+                              FailureReport& failure) {
+  std::string sql = "INSERT INTO " + statement.source;
+  if (!statement.columns.empty()) {
+    sql += " (" +
+           duckdb::StringUtil::Join(statement.columns, ", ",
+                                    [](const std::string& column) { return column; }) +
+           ")";
+  } else {
+    std::string names;
+    for (size_t index = 0; index < columns.size(); index++) {
+      if (index > 0) {
+        names += ", ";
+      }
+      names += duckdb::SQLQuotedIdentifier::ToString(duckdb::Identifier(columns[index].name));
+    }
+    sql += " (" + names + ")";
+  }
+  sql += " VALUES (";
+  for (size_t index = 0; index < columns.size(); index++) {
+    if (index > 0) {
+      sql += ", ";
+    }
+    sql += "NULL";
+  }
+  sql += ")";
+  auto handle = connection.Prepare(sql);
+  if (Failed(handle.get())) {
+    failure = DescribeFailure(handle.get());
+    return false;
+  }
+  return true;
+}
+
 }
 
 Session::CopyOutcome Session::TryStartCopyIn(std::string_view sql, bool extended,
@@ -94,6 +187,11 @@ Session::CopyOutcome Session::StartCopyIn(const CopyRequest& parsed, bool extend
   }
   std::vector<CopyTargetColumn> columns;
   if (!ResolveCopyColumns(statement, columns, sink)) {
+    return CopyOutcome::Failed;
+  }
+  FailureReport insert_failure;
+  if (!ProbeCopyInsertPrivilege(connection_, statement, columns, insert_failure)) {
+    ReportError(insert_failure, sink);
     return CopyOutcome::Failed;
   }
   if (statement.direction == CopyDirection::FromFile) {
@@ -168,6 +266,9 @@ Session::CopyOutcome Session::CopyInFromFile(const CopyRequest& statement,
 
 bool Session::ResolveCopyColumns(const CopyRequest& statement,
                                  std::vector<CopyTargetColumn>& columns, MessageSink& sink) {
+  if (ResolveCopyColumnsFromCatalog(connection_, statement, columns)) {
+    return true;
+  }
   std::string sql = "SELECT ";
   if (statement.columns.empty()) {
     sql += "*";
