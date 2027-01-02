@@ -186,6 +186,31 @@ def test_catalog_override_types_are_validated(config_path, entry, match):
         resolve_config(config_path, catalogs=[entry])
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"metadata_path": 7}, "metadata_path=... must be a string"),
+        ({"metadata_dsn": 7}, "metadata_dsn=... must be a string"),
+        ({"role": 7}, "role must be a string"),
+        ({"password": 7}, "password must be a string"),
+        ({"memory_limit": 7}, "memory_limit must be a string"),
+        ({"temp_directory": 7}, "temp_directory must be a string"),
+        ({"settings": []}, "settings=... must be a mapping"),
+        ({"settings": {1: "x"}}, "settings keys must be strings"),
+        ({"settings": {"x": []}}, "settings value for 'x' must be a string"),
+    ],
+)
+def test_explicit_scalar_override_types_are_validated(kwargs, match):
+    with pytest.raises(ConfigurationError, match=match):
+        resolve_config(**kwargs)
+
+
+@pytest.mark.parametrize("catalogs", ["analytics", 123, {"name": "analytics"}])
+def test_catalogs_override_must_be_a_sequence(catalogs):
+    with pytest.raises(ConfigurationError, match="catalogs=... must be a sequence"):
+        resolve_config(catalogs=catalogs)
+
+
 def test_config_repr_redacts_dsn_password_and_credentials(config_path):
     config = resolve_config(config_path)
     text = repr(config)
