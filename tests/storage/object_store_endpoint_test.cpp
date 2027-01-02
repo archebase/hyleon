@@ -1,7 +1,9 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/testing/plan_fixture.hpp"
 
+#include <filesystem>
 #include <string>
 #include "catch.hpp"
 
@@ -74,4 +76,26 @@ TEST_CASE("a field path joins segments and escapes backticks", "[object_store_en
 TEST_CASE("a field path without segments is an internal error", "[object_store_endpoint]") {
   const duckdb::vector<std::string> segments;
   REQUIRE_THROWS_AS(FormatLanceFieldPath(segments), InternalException);
+}
+
+TEST_CASE("claiming a fresh storage location reports that it wrote the ownership record",
+          "[object_store_endpoint]") {
+  ::hyleon::testing::PlanFixture fixture("ownership_claim");
+  auto& db = fixture.Db();
+  const std::string location = fixture.Path("owned_location");
+  std::filesystem::create_directories(location);
+  ::hyleon::testing::Execute(db, "BEGIN TRANSACTION");
+
+  REQUIRE((ClaimLanceStorageLocation(*db.context, {location, "owner_db"})));
+  std::string owner;
+  REQUIRE((TryReadLanceCatalogOwner(*db.context, location, owner)));
+  REQUIRE((owner == "owner_db"));
+
+  REQUIRE_FALSE(ClaimLanceStorageLocation(*db.context, {location, "owner_db"}));
+  REQUIRE_THROWS(ClaimLanceStorageLocation(*db.context, {location, "other_db"}));
+
+  ReleaseLanceCatalogOwnership(*db.context, location, "owner_db");
+  std::string missing;
+  REQUIRE_FALSE(TryReadLanceCatalogOwner(*db.context, location, missing));
+  ::hyleon::testing::Execute(db, "COMMIT");
 }

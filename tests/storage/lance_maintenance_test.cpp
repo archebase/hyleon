@@ -1,5 +1,7 @@
 #include "duckdb.hpp"
 #include "duckdb/main/connection.hpp"
+#include "hyleon/auth/access_control.hpp"
+#include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
@@ -104,4 +106,29 @@ TEST_CASE("Maintenance names a dataset path that has no catalog table entry",
   const auto vacuum = QueryRowsAsText(db, "VACUUM " + dataset);
   REQUIRE((!vacuum.empty()));
   REQUIRE((vacuum.front().rfind("vacuum|", 0) == 0));
+}
+
+TEST_CASE("bare OPTIMIZE processes every table past the first result batch",
+          "[lance_maintenance]") {
+  PlanFixture fixture("lance_maintenance_all_tables_batch");
+  auto& db = fixture.Db();
+  fixture.CreateRegistryDatabase("maint_batch");
+  Execute(db, "USE maint_batch");
+  Execute(db, "CREATE TABLE maint_batch.public.seed (id BIGINT)");
+
+  auto& store = hyleon::auth::RequireMetadataStore(*db.context);
+  hyleon::metadata::CatalogInfo catalog;
+  REQUIRE(store.GetCatalog("maint_batch", catalog));
+  hyleon::metadata::SchemaInfo schema;
+  REQUIRE(store.GetSchema(catalog.id, "public", schema));
+  hyleon::metadata::TableInfo seed;
+  REQUIRE(store.GetTable(schema.id, "seed", seed));
+  for (int index = 0; index < 2048; index++) {
+    hyleon::metadata::TableInfo table;
+    REQUIRE((store.CreateTable(schema.id, "batch_" + std::to_string(index), seed.location, "",
+                               table) == hyleon::metadata::WriteResult::Changed));
+  }
+
+  const auto rows = QueryRowsAsText(db, "OPTIMIZE");
+  REQUIRE((rows.size() == 2049));
 }
