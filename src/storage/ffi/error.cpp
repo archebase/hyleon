@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include "hyleon/storage/ffi/lance_ffi.hpp"
@@ -141,12 +142,14 @@ string EncodeLanceMetadataValue(const string& value) {
   if (value.find_first_of("\t\n") == string::npos && value.find('\0') == string::npos) {
     return value;
   }
-  static constexpr char kHex[] = "0123456789abcdef";
   string encoded(kEncodedMetadataPrefix);
   encoded.reserve(encoded.size() + value.size() * 2);
+  const auto hex_digit = [](unsigned char digit) -> char {
+    return static_cast<char>(digit < 10 ? '0' + digit : 'a' + (digit - 10));
+  };
   for (const unsigned char byte : value) {
-    encoded.push_back(kHex[byte >> 4U]);
-    encoded.push_back(kHex[byte & 0x0fU]);
+    encoded.push_back(hex_digit(byte >> 4U));
+    encoded.push_back(hex_digit(byte & 0x0fU));
   }
   return encoded;
 }

@@ -121,14 +121,34 @@ int hyleon_result_next_batch(hyleon_result* result, struct ArrowSchema** out_sch
         duckdb_data_chunk chunk = duckdb_fetch_chunk(result->result);
         if (chunk == nullptr) {
           const char* const text = duckdb_result_error(&result->result);
-          result->finished = true;
           if (text != nullptr) {
+            result->finished = true;
             RecordError(state, err,
                         ::hyleon::c_api::OperationErrorText("hyleon_result_next_batch", text));
             return -1;
           }
-          RecordSuccess(state);
-          return 0;
+          const idx_t column_count = duckdb_column_count(&result->result);
+          if (result->emitted_batch || column_count == 0) {
+            result->finished = true;
+            RecordSuccess(state);
+            return 0;
+          }
+          std::vector<duckdb_logical_type> types(column_count);
+          for (idx_t column = 0; column < column_count; column++) {
+            types[column] = duckdb_column_logical_type(&result->result, column);
+          }
+          chunk = duckdb_create_data_chunk(types.data(), column_count);
+          for (auto& type : types) {
+            duckdb_destroy_logical_type(&type);
+          }
+          if (chunk == nullptr) {
+            result->finished = true;
+            RecordError(
+                state, err,
+                "hyleon_result_next_batch: could not build an empty batch for the result schema");
+            return -1;
+          }
+          duckdb_data_chunk_set_size(chunk, 0);
         }
 
         const idx_t column_count = duckdb_column_count(&result->result);
@@ -188,6 +208,7 @@ int hyleon_result_next_batch(hyleon_result* result, struct ArrowSchema** out_sch
 
         *out_schema = schema;
         *out_array = array;
+        result->emitted_batch = true;
         RecordSuccess(state);
         return 1;
       });

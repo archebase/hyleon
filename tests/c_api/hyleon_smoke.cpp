@@ -121,6 +121,25 @@ void RunResultChecks(hyleon_handle* handle) {
   ReleaseBatch(schema, array);
   Expect(hyleon_result_next_batch(result, &schema, &array, &error) == 0, "end of data");
   hyleon_result_destroy(result);
+
+  error = nullptr;
+  result = nullptr;
+  Expect(hyleon_query_begin(handle, "SELECT 1 AS answer WHERE FALSE", &result, &error) == 0,
+         "zero-row query_begin");
+  schema = nullptr;
+  array = nullptr;
+  Expect(hyleon_result_next_batch(result, &schema, &array, &error) == 1,
+         "a zero-row result still emits one empty batch carrying its schema");
+  if (schema != nullptr && array != nullptr) {
+    Expect(array->length == 0, "zero-row batch length is 0");
+    Expect(array->n_children == 1, "zero-row batch has one column");
+    const auto& zero_child = *schema->children[0];
+    Expect(std::strcmp(zero_child.name, "answer") == 0, "zero-row batch keeps the column name");
+    ReleaseBatch(schema, array);
+  }
+  Expect(hyleon_result_next_batch(result, &schema, &array, &error) == 0,
+         "the zero-row stream ends after its empty batch");
+  hyleon_result_destroy(result);
 }
 
 void RunPreparedChecks(hyleon_handle* handle, hyleon_result*& result, ArrowSchema*& schema,
