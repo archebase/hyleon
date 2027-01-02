@@ -174,79 +174,82 @@ void InstallIdentityMacros(duckdb::Connection& connection, const std::string& ro
 extern "C" {
 
 int hyleon_authenticate(hyleon_handle* handle, const char* role, const char* password, char** err) {
-  return AbiBoundary<int>(
-      "hyleon_authenticate", handle != nullptr ? handle->state.get() : nullptr, err, 1,
-      [&]() -> int {
-        ClearPointer(err);
-        hyleon_handle_state* const state = handle != nullptr ? handle->state.get() : nullptr;
-        if (handle == nullptr || role == nullptr || password == nullptr) {
-          RecordError(state, err, "hyleon_authenticate: handle, role and password are required");
-          return 1;
-        }
-        std::lock_guard<std::mutex> const lock(state->mutex);
-        if (state->closed.load(std::memory_order_acquire)) {
-          RecordError(state, err, "hyleon_authenticate: the connection is closed");
-          return 1;
-        }
-        duckdb::Connection* const connection = ConnectionOf(handle);
-        duckdb::ClientContext* const context = ContextOf(handle);
-        if (connection == nullptr || context == nullptr) {
-          RecordError(state, err, "hyleon_authenticate: the connection has no context");
-          return 1;
-        }
-        const std::string role_name(role);
-        const std::string password_text(password);
-        const auto log_failure = [&](std::string_view sqlstate) {
-          ::hyleon::pgwire::LogAuthEvent(false, role_name, "scram-sha-256", "embedded", sqlstate);
-        };
-        if (role_name.empty()) {
-          log_failure("28000");
-          RecordError(state, err, "hyleon_authenticate: 28000: role is required");
-          return 1;
-        }
-        if (password_text.empty()) {
-          log_failure("28P01");
-          RecordError(state, err, "hyleon_authenticate: 28P01: password is required");
-          return 1;
-        }
-        RoleRecord found;
-        try {
-          {
-            AdminGuard const guard(*context);
-            if (!FindRole(*connection, role_name, found)) {
-              if (CountRoles(*connection) != 0) {
-                throw std::runtime_error("28000: role \"" + role_name + "\" does not exist");
-              }
-              const std::string verifier = ::hyleon::pgwire::GenerateScramVerifier(password_text);
-              BootstrapRole(*connection, role_name, verifier);
-              if (!FindRole(*connection, role_name, found)) {
-                throw std::runtime_error("28000: role \"" + role_name +
-                                         "\" does not exist after bootstrap");
-              }
-            }
+  const std::shared_ptr<HandleControl> control = AcquireHandle(handle);
+  hyleon_handle_state* const state = control != nullptr ? control->state.get() : nullptr;
+  return AbiBoundary<int>("hyleon_authenticate", state, err, 1, [&]() -> int {
+    ClearPointer(err);
+    if (handle == nullptr || role == nullptr || password == nullptr) {
+      RecordError(state, err, "hyleon_authenticate: handle, role and password are required");
+      return 1;
+    }
+    if (control == nullptr || state == nullptr) {
+      RecordError(nullptr, err, "hyleon_authenticate: the connection is closed");
+      return 1;
+    }
+    std::lock_guard<std::mutex> const lock(state->mutex);
+    if (state->closed.load(std::memory_order_acquire)) {
+      RecordError(state, err, "hyleon_authenticate: the connection is closed");
+      return 1;
+    }
+    duckdb::Connection* const connection = ConnectionOf(control.get());
+    duckdb::ClientContext* const context = ContextOf(control.get());
+    if (connection == nullptr || context == nullptr) {
+      RecordError(state, err, "hyleon_authenticate: the connection has no context");
+      return 1;
+    }
+    const std::string role_name(role);
+    const std::string password_text(password);
+    const auto log_failure = [&](std::string_view sqlstate) {
+      ::hyleon::pgwire::LogAuthEvent(false, role_name, "scram-sha-256", "embedded", sqlstate);
+    };
+    if (role_name.empty()) {
+      log_failure("28000");
+      RecordError(state, err, "hyleon_authenticate: 28000: role is required");
+      return 1;
+    }
+    if (password_text.empty()) {
+      log_failure("28P01");
+      RecordError(state, err, "hyleon_authenticate: 28P01: password is required");
+      return 1;
+    }
+    RoleRecord found;
+    try {
+      {
+        AdminGuard const guard(*context);
+        if (!FindRole(*connection, role_name, found)) {
+          if (CountRoles(*connection) != 0) {
+            throw std::runtime_error("28000: role \"" + role_name + "\" does not exist");
           }
-          if (!found.can_login) {
-            throw std::runtime_error("28000: role \"" + role_name + "\" is not allowed to log in");
+          const std::string verifier = ::hyleon::pgwire::GenerateScramVerifier(password_text);
+          BootstrapRole(*connection, role_name, verifier);
+          if (!FindRole(*connection, role_name, found)) {
+            throw std::runtime_error("28000: role \"" + role_name +
+                                     "\" does not exist after bootstrap");
           }
-          if (!found.has_verifier ||
-              !::hyleon::pgwire::VerifyScramPassword(found.verifier, password_text)) {
-            throw std::runtime_error("28P01: password authentication failed for role \"" +
-                                     role_name + "\"");
-          }
-          {
-            AdminGuard const guard(*context);
-            InstallIdentityMacros(*connection, role_name);
-            InstallEmbeddedCatalogCompatibility(*connection, *context, role_name);
-          }
-        } catch (const std::exception& error) {
-          const std::string_view message(error.what());
-          log_failure(message.find("28P01") != std::string_view::npos ? "28P01" : "28000");
-          throw;
         }
-        ::hyleon::pgwire::InstallSessionIdentity(*context, found.id, role_name, found.superuser);
-        ::hyleon::pgwire::LogAuthEvent(true, role_name, "scram-sha-256", "embedded", "00000");
-        RecordSuccessWithSlot(state, err);
-        return 0;
-      });
+      }
+      if (!found.can_login) {
+        throw std::runtime_error("28000: role \"" + role_name + "\" is not allowed to log in");
+      }
+      if (!found.has_verifier ||
+          !::hyleon::pgwire::VerifyScramPassword(found.verifier, password_text)) {
+        throw std::runtime_error("28P01: password authentication failed for role \"" + role_name +
+                                 "\"");
+      }
+      {
+        AdminGuard const guard(*context);
+        InstallIdentityMacros(*connection, role_name);
+        InstallEmbeddedCatalogCompatibility(*connection, *context, role_name);
+      }
+    } catch (const std::exception& error) {
+      const std::string_view message(error.what());
+      log_failure(message.find("28P01") != std::string_view::npos ? "28P01" : "28000");
+      throw;
+    }
+    ::hyleon::pgwire::InstallSessionIdentity(*context, found.id, role_name, found.superuser);
+    ::hyleon::pgwire::LogAuthEvent(true, role_name, "scram-sha-256", "embedded", "00000");
+    RecordSuccessWithSlot(state, err);
+    return 0;
+  });
 }
 }

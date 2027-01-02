@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 
 #include <atomic>
 #include "c_api/detail/embedding_internal.hpp"
@@ -60,7 +61,7 @@ hyleon_handle* hyleon_open(const char* db_path_or_null, int threads, const char*
       return nullptr;
     }
 
-    std::unique_ptr<hyleon_handle> handle(new hyleon_handle());
+    auto handle = std::make_shared<HandleControl>();
     const char* const path =
         (db_path_or_null != nullptr && db_path_or_null[0] != '\0') ? db_path_or_null : nullptr;
     char* open_error = nullptr;
@@ -83,87 +84,93 @@ hyleon_handle* hyleon_open(const char* db_path_or_null, int threads, const char*
       return nullptr;
     }
     duckdb_connection_get_arrow_options(handle->connection, &handle->state->arrow_options);
-    return handle.release();
+    return RegisterHandle(std::move(handle));
   });
 }
 
 void hyleon_close(hyleon_handle* handle) {
   GuardAbiVoid([&]() {
-    if (handle == nullptr) {
+    const std::shared_ptr<HandleControl> control = UnregisterHandle(handle);
+    if (control == nullptr) {
       return;
     }
-    handle->state->closed.store(true, std::memory_order_release);
-    delete handle;
+    std::lock_guard<std::mutex> const lock(control->state->mutex);
+    control->state->closed.store(true, std::memory_order_release);
   });
 }
 
 int hyleon_execute_setup(hyleon_handle* handle, const char* sql, char** err) {
-  return AbiBoundary<int>(
-      "hyleon_execute_setup", handle != nullptr ? handle->state.get() : nullptr, err, 1,
-      [&]() -> int {
-        ClearPointer(err);
-        hyleon_handle_state* const state = handle != nullptr ? handle->state.get() : nullptr;
-        if (handle == nullptr || sql == nullptr) {
-          RecordError(state, err, "hyleon_execute_setup: handle and sql are required");
-          return 1;
-        }
-        std::lock_guard<std::mutex> const lock(state->mutex);
-        if (state->closed.load(std::memory_order_acquire)) {
-          RecordError(state, err, "hyleon_execute_setup: the connection is closed");
-          return 1;
-        }
-        duckdb::ClientContext* const context = ContextOf(handle);
-        if (context == nullptr) {
-          RecordError(state, err, "hyleon_execute_setup: the connection has no context");
-          return 1;
-        }
-        AdminGuard const guard(*context);
-        QueryResultGuard result;
-        if (duckdb_query(handle->connection, sql, result.Get()) == DuckDBError) {
-          const char* const text = duckdb_result_error(result.Get());
-          RecordError(state, err,
-                      ::hyleon::c_api::OperationErrorText("hyleon_execute_setup", text));
-          return 1;
-        }
-        RecordSuccess(state);
-        return 0;
-      });
+  const std::shared_ptr<HandleControl> control = AcquireHandle(handle);
+  hyleon_handle_state* const state = control != nullptr ? control->state.get() : nullptr;
+  return AbiBoundary<int>("hyleon_execute_setup", state, err, 1, [&]() -> int {
+    ClearPointer(err);
+    if (handle == nullptr || sql == nullptr) {
+      RecordError(state, err, "hyleon_execute_setup: handle and sql are required");
+      return 1;
+    }
+    if (control == nullptr || state == nullptr) {
+      RecordError(nullptr, err, "hyleon_execute_setup: the connection is closed");
+      return 1;
+    }
+    std::lock_guard<std::mutex> const lock(state->mutex);
+    if (state->closed.load(std::memory_order_acquire)) {
+      RecordError(state, err, "hyleon_execute_setup: the connection is closed");
+      return 1;
+    }
+    duckdb::ClientContext* const context = ContextOf(control.get());
+    if (context == nullptr) {
+      RecordError(state, err, "hyleon_execute_setup: the connection has no context");
+      return 1;
+    }
+    AdminGuard const guard(*context);
+    QueryResultGuard result;
+    if (duckdb_query(control->connection, sql, result.Get()) == DuckDBError) {
+      const char* const text = duckdb_result_error(result.Get());
+      RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_execute_setup", text));
+      return 1;
+    }
+    RecordSuccess(state);
+    return 0;
+  });
 }
 
 int hyleon_query_begin_setup(hyleon_handle* handle, const char* sql, hyleon_result** out,
                              char** err) {
-  return AbiBoundary<int>(
-      "hyleon_query_begin_setup", handle != nullptr ? handle->state.get() : nullptr, err, 1,
-      [&]() -> int {
-        ClearPointer(err);
-        ClearPointer(out);
-        hyleon_handle_state* const state = handle != nullptr ? handle->state.get() : nullptr;
-        if (handle == nullptr || sql == nullptr || out == nullptr) {
-          RecordError(state, err, "hyleon_query_begin_setup: handle, sql and out are required");
-          return 1;
-        }
-        PendingResult result(handle->state);
-        std::lock_guard<std::mutex> const lock(state->mutex);
-        if (state->closed.load(std::memory_order_acquire)) {
-          RecordError(state, err, "hyleon_query_begin_setup: the connection is closed");
-          return 1;
-        }
-        duckdb::ClientContext* const context = ContextOf(handle);
-        if (context == nullptr) {
-          RecordError(state, err, "hyleon_query_begin_setup: the connection has no context");
-          return 1;
-        }
-        AdminGuard const guard(*context);
-        if (duckdb_query(handle->connection, sql, &result.Get()->result) == DuckDBError) {
-          const char* const text = duckdb_result_error(&result.Get()->result);
-          RecordError(state, err,
-                      ::hyleon::c_api::OperationErrorText("hyleon_query_begin_setup", text));
-          return 1;
-        }
-        RecordSuccess(state);
-        *out = result.Release();
-        return 0;
-      });
+  const std::shared_ptr<HandleControl> control = AcquireHandle(handle);
+  hyleon_handle_state* const state = control != nullptr ? control->state.get() : nullptr;
+  return AbiBoundary<int>("hyleon_query_begin_setup", state, err, 1, [&]() -> int {
+    ClearPointer(err);
+    ClearPointer(out);
+    if (handle == nullptr || sql == nullptr || out == nullptr) {
+      RecordError(state, err, "hyleon_query_begin_setup: handle, sql and out are required");
+      return 1;
+    }
+    if (control == nullptr) {
+      RecordError(nullptr, err, "hyleon_query_begin_setup: the connection is closed");
+      return 1;
+    }
+    PendingResult result(control->state);
+    std::lock_guard<std::mutex> const lock(state->mutex);
+    if (state->closed.load(std::memory_order_acquire)) {
+      RecordError(state, err, "hyleon_query_begin_setup: the connection is closed");
+      return 1;
+    }
+    duckdb::ClientContext* const context = ContextOf(control.get());
+    if (context == nullptr) {
+      RecordError(state, err, "hyleon_query_begin_setup: the connection has no context");
+      return 1;
+    }
+    AdminGuard const guard(*context);
+    if (duckdb_query(control->connection, sql, &result.Get()->result) == DuckDBError) {
+      const char* const text = duckdb_result_error(&result.Get()->result);
+      RecordError(state, err,
+                  ::hyleon::c_api::OperationErrorText("hyleon_query_begin_setup", text));
+      return 1;
+    }
+    RecordSuccess(state);
+    *out = result.Release();
+    return 0;
+  });
 }
 
 const char* hyleon_version(void) {
@@ -181,10 +188,17 @@ const char* hyleon_version(void) {
 
 const char* hyleon_last_error(hyleon_handle* handle) {
   return GuardAbiQuiet<const char*>("", [&]() -> const char* {
+    const std::shared_ptr<HandleControl> control = AcquireHandle(handle);
+    if (control == nullptr) {
+      if (handle == nullptr) {
+        return "";
+      }
+      return "the connection is closed";
+    }
     if (handle == nullptr) {
       return "";
     }
-    return handle->state->last_error.c_str();
+    return control->state->last_error.c_str();
   });
 }
 
