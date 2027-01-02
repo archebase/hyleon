@@ -3881,6 +3881,32 @@ void RunTransactionDdlAndGc(MetadataStore& store) {
     int64_t orphan_version = 0;
     REQUIRE(!store.VisibleDatasetVersion(orphan_id, snapshot, orphan_version));
   }
+  {
+    TableInfo tombstone;
+    REQUIRE((store.CreateTable(schema.id, "tombstone", "/tmp/txn-coord/tombstone.lance", "s1",
+                               tombstone) == WriteResult::Changed));
+    ::hyleon::metadata::TransactionParticipant const tombstone_write{
+        tombstone.id, 1, 2, "/tmp/txn-coord/tombstone.lance", false, "", "base_write"};
+    store.EnsureTransaction("tx-coord-tombstone-abort", snapshot);
+    store.PrepareTableWrite("tx-coord-tombstone-abort", snapshot, tombstone_write);
+    REQUIRE((store.DropTable(schema.id, "tombstone") == WriteResult::Changed));
+    store.AbortPreparedTransaction("tx-coord-tombstone-abort");
+    std::vector<::hyleon::metadata::GcTask> tombstone_tasks;
+    store.ClaimGcTasks("tombstone-owner", 100, 60, tombstone_tasks);
+    bool orphan_dataset_task = false;
+    for (const auto& task : tombstone_tasks) {
+      if (task.kind == "dataset_path" && task.table_id == tombstone.id) {
+        orphan_dataset_task = true;
+      }
+      store.DeleteGcTask(task.task_id, "tombstone-owner");
+    }
+    REQUIRE_FALSE(orphan_dataset_task);
+    int64_t tombstone_version = 0;
+    REQUIRE(store.VisibleDatasetVersion(tombstone.id, snapshot, tombstone_version));
+    REQUIRE((tombstone_version == 1));
+    TableInfo dropped;
+    REQUIRE(store.GetDeletedTable(schema.id, "tombstone", dropped));
+  }
   int64_t version = 0;
   REQUIRE(store.VisibleDatasetVersion(table_id, snapshot, version));
   REQUIRE((version == 7));

@@ -223,6 +223,9 @@ inline constexpr const char* kProbeTableDropped =
 inline constexpr const char* kProbeTableById =
     "SELECT id FROM hyleon_table WHERE id = $1 AND deleted = FALSE";
 
+inline constexpr const char* kProbeTableByIdIncludingDropped =
+    "SELECT id FROM hyleon_table WHERE id = $1";
+
 inline constexpr const char* kProbeIndexById =
     "SELECT id FROM hyleon_index WHERE id = $1 AND deleted = FALSE";
 

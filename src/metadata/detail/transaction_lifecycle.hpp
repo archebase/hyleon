@@ -74,8 +74,9 @@ struct TransactionLifecycle {
                                     "list created table artifacts");
         for (decltype(created.Rows()) row = 0; row < created.Rows(); row++) {
           const auto table_id = created.Int64At(row, 0, "created table id");
-          auto live = backend.Read(kProbeTableById, {ParamNumber(table_id)}, "check live table");
-          if (live.Rows() > 0) {
+          auto existing = backend.Read(kProbeTableByIdIncludingDropped, {ParamNumber(table_id)},
+                                       "check table existence");
+          if (existing.Rows() > 0) {
             continue;
           }
           const auto path = created.TextAt(row, 1);
