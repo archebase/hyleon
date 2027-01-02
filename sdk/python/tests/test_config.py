@@ -145,6 +145,47 @@ def test_unknown_object_store_option_is_rejected():
         resolve_config(object_store={"bucket": "x"})
 
 
+@pytest.mark.parametrize(
+    ("option", "value", "match"),
+    [
+        ("path_style_access", "false", "object_store.path_style_access must be a boolean"),
+        ("allow_http", "false", "object_store.allow_http must be a boolean"),
+        ("region", 1, "object_store.region must be a string"),
+    ],
+)
+def test_object_store_override_types_are_validated(option, value, match):
+    with pytest.raises(ConfigurationError, match=match):
+        resolve_config(object_store={option: value})
+
+
+@pytest.mark.parametrize(
+    ("entry", "match"),
+    [
+        ({"name": 7}, "catalog name must be a string"),
+        ({"name": "analytics", "location": 7}, "catalog location must be a string"),
+        (
+            {"name": "analytics", "read_only": "false"},
+            "catalog read_only must be a boolean",
+        ),
+        (
+            {"name": "analytics", "ownership": 7},
+            "catalog ownership must be a string",
+        ),
+        (
+            {"name": "analytics", "catalog_id": "1"},
+            "catalog catalog_id must be an integer",
+        ),
+        (
+            {"name": "analytics", "catalog_id": True},
+            "catalog catalog_id must be an integer",
+        ),
+    ],
+)
+def test_catalog_override_types_are_validated(config_path, entry, match):
+    with pytest.raises(ConfigurationError, match=match):
+        resolve_config(config_path, catalogs=[entry])
+
+
 def test_config_repr_redacts_dsn_password_and_credentials(config_path):
     config = resolve_config(config_path)
     text = repr(config)
