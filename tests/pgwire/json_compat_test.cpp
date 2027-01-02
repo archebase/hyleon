@@ -98,6 +98,24 @@ TEST_CASE("PostgreSQL JSON scalar types and values keep null distinctions",
            std::vector<std::string>{"{}"}));
 }
 
+TEST_CASE("json_build_object accepts arbitrary even argument lists",
+          "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
+  JsonFixture fixture;
+  REQUIRE((fixture.Values("SELECT json_build_object('a', 1)::text") ==
+           std::vector<std::string>{"{\"a\":1}"}));
+  REQUIRE((fixture.Values("SELECT json_build_object('a', 1, 'b', 'x', 'c', NULL, 'd', true, "
+                          "'e', [1, 2], 'f', coalesce(NULL, 2.5))::text") ==
+           std::vector<std::string>{
+               "{\"a\":1,\"b\":\"x\",\"c\":null,\"d\":true,\"e\":[1,2],\"f\":2.5}"}));
+  REQUIRE((fixture.Values("SELECT json_build_object(1, 'one')::text") ==
+           std::vector<std::string>{"{\"1\":\"one\"}"}));
+  REQUIRE((fixture.Values("SELECT json_build_object()::text") == std::vector<std::string>{"{}"}));
+  REQUIRE((fixture.Values("SELECT pg_catalog.json_build_object('a', 1)::text") ==
+           std::vector<std::string>{"{\"a\":1}"}));
+  auto odd = fixture.connection.Query(Rewrite("SELECT json_build_object('a', 1, 'b')"));
+  REQUIRE((odd->HasError()));
+}
+
 TEST_CASE("PostgreSQL JSON paths use runtime containers and preserve missing versus JSON null",
           "[pgwire_catalog_compat][pgwire_catalog_compat_json][json]") {
   JsonFixture fixture;

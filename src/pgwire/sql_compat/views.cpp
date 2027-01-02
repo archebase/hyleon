@@ -520,6 +520,102 @@ bool DropQualifiedDefaultCollation(TokenView& tokens) {
   return changed;
 }
 
+bool JsonBuildObjectRewrite(TokenView& tokens) {
+  bool changed = false;
+  for (size_t index = 0; index < tokens.size(); index++) {
+    if (!IsWordAt(tokens, index, "json_build_object")) {
+      continue;
+    }
+    const size_t open = NextSignificantToken(tokens, index + 1);
+    if (!IsTextAt(tokens, open, "(")) {
+      continue;
+    }
+    const size_t close = tokens.PairOf(open);
+    if (close == SqlTokens::kMissing || !IsTextAt(tokens, close, ")")) {
+      continue;
+    }
+    size_t previous = tokens.size();
+    for (size_t cursor = index; cursor > 0;) {
+      cursor--;
+      if (!tokens[cursor].text.empty() &&
+          (tokens[cursor].word || !StartsWithSpace(tokens[cursor].text))) {
+        previous = cursor;
+        break;
+      }
+    }
+    if (previous < tokens.size() && tokens[previous].word &&
+        (EqualFold(tokens[previous].text, "function") ||
+         EqualFold(tokens[previous].text, "macro"))) {
+      continue;
+    }
+    if (previous < tokens.size() && IsTextAt(tokens, previous, ".")) {
+      size_t schema = tokens.size();
+      for (size_t cursor = previous; cursor > 0;) {
+        cursor--;
+        if (!tokens[cursor].text.empty() &&
+            (tokens[cursor].word || !StartsWithSpace(tokens[cursor].text))) {
+          schema = cursor;
+          break;
+        }
+      }
+      if (schema < tokens.size() && tokens[schema].word) {
+        EraseTokens(tokens, schema, previous);
+      }
+    }
+    tokens.SetText(index, "json_object");
+    std::vector<std::pair<size_t, size_t>> arguments;
+    size_t argument_first = SqlTokens::kMissing;
+    size_t argument_last = SqlTokens::kMissing;
+    const auto finish_argument = [&]() {
+      if (argument_first != SqlTokens::kMissing) {
+        arguments.emplace_back(argument_first, argument_last);
+        argument_first = SqlTokens::kMissing;
+        argument_last = SqlTokens::kMissing;
+      }
+    };
+    for (size_t position = open + 1; position < close; position++) {
+      const std::string_view text = tokens[position].text;
+      if (text.empty() || StartsWithSpace(text) || text.starts_with("--") ||
+          text.starts_with("/*")) {
+        continue;
+      }
+      if (IsTextAt(tokens, position, ",")) {
+        finish_argument();
+        continue;
+      }
+      if (IsTextAt(tokens, position, "(") || IsTextAt(tokens, position, "[")) {
+        const size_t partner = tokens.PairOf(position);
+        if (partner != SqlTokens::kMissing && partner < close) {
+          if (argument_first == SqlTokens::kMissing) {
+            argument_first = position;
+          }
+          argument_last = partner;
+          position = partner;
+          continue;
+        }
+      }
+      if (argument_first == SqlTokens::kMissing) {
+        argument_first = position;
+      }
+      argument_last = position;
+    }
+    finish_argument();
+    for (size_t argument = 0; argument < arguments.size(); argument += 2) {
+      const auto [first, last] = arguments[argument];
+      const std::string first_text(tokens[first].text);
+      if (first == last) {
+        tokens.SetText(first, "CAST(" + first_text + " AS VARCHAR)");
+      } else {
+        const std::string last_text(tokens[last].text);
+        tokens.SetText(first, "CAST((" + first_text);
+        tokens.SetText(last, last_text + ") AS VARCHAR)");
+      }
+    }
+    changed = true;
+  }
+  return changed;
+}
+
 }  // namespace
 
 std::string RewritePostgresSql(std::string_view sql, RewriteScope scope,
@@ -568,6 +664,7 @@ std::string RewritePostgresSql(std::string_view sql, const CopySyntax& syntax, R
   bool changed = RewriteQualifiedOperators(tokens);
   changed = DropQualifiedDefaultCollation(tokens) || changed;
   changed = RewriteRegistrationCasts(tokens) || changed;
+  changed = JsonBuildObjectRewrite(tokens) || changed;
   const Words words = CollectWords(tokens);
 
   std::vector<bool> dropped(tokens.size(), false);
