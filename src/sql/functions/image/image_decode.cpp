@@ -48,7 +48,9 @@ hyleon::media::AvFramePtr DecodeFirstFrame(const string& data) {
                                    {"cannot decode the image: the bytes carry no video stream",
                                     "cannot decode the image: the stream carries no known decoder",
                                     "cannot decode the image: configure the decoder",
-                                    "cannot decode the image: open the decoder"});
+                                    "cannot decode the image: open the decoder"},
+                                   static_cast<int64_t>(hyleon::media::kMaxDecodedPixels),
+                                   "cannot decode the image");
 
   hyleon::media::AvFramePtr frame(hyleon::media::AllocOrThrow(av_frame_alloc(), "FFmpeg frame"));
   hyleon::media::AvPacketPtr packet(

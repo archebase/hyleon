@@ -217,6 +217,29 @@ TEST_CASE("an object location identity drops every key the redaction rules call 
   }
 }
 
+TEST_CASE("an object location identity keeps delimiters inside parts distinct",
+          "[secret_redaction]") {
+  hyleon::storage::LanceObjectLocation first;
+  first.uri = "/tmp/a";
+  first.keys = {"b|x"};
+  first.values = {"y"};
+  hyleon::storage::LanceObjectLocation second;
+  second.uri = "/tmp/a|b";
+  second.keys = {"x"};
+  second.values = {"y"};
+  REQUIRE((first.Identity() != second.Identity()));
+
+  hyleon::storage::LanceObjectLocation value_collision;
+  value_collision.uri = "s3://bucket/prefix";
+  value_collision.keys = {"x"};
+  value_collision.values = {"y|z=w"};
+  hyleon::storage::LanceObjectLocation option_collision;
+  option_collision.uri = "s3://bucket/prefix";
+  option_collision.keys = {"x", "z"};
+  option_collision.values = {"y", "w"};
+  REQUIRE((value_collision.Identity() != option_collision.Identity()));
+}
+
 TEST_CASE("a stored secret value is redacted exactly when the redaction rule says so",
           "[secret_redaction]") {
   duckdb::KeyValueSecret secret({"scope"}, duckdb::Identifier("lance"),

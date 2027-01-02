@@ -338,13 +338,35 @@ LanceResolvedStorageOptions LanceResolvedStorageOptions::ForTable(ClientContext&
   return LanceTableStorageOptionsBuilder(context, table).Resolve();
 }
 
+namespace {
+
+string EscapeLanceIdentityPart(const string& part) {
+  string escaped;
+  escaped.reserve(part.size());
+  for (const char character : part) {
+    if (character == '%') {
+      escaped += "%25";
+    } else if (character == '|') {
+      escaped += "%7C";
+    } else if (character == '=') {
+      escaped += "%3D";
+    } else {
+      escaped.push_back(character);
+    }
+  }
+  return escaped;
+}
+
+}
+
 string LanceObjectLocation::Identity() const {
-  string identity = uri;
+  string identity = EscapeLanceIdentityPart(uri);
   for (idx_t index = 0; index < keys.size() && index < values.size(); index++) {
     if (ShouldRedactSecretKey(keys[index])) {
       continue;
     }
-    identity += "|" + keys[index] + "=" + values[index];
+    identity +=
+        "|" + EscapeLanceIdentityPart(keys[index]) + "=" + EscapeLanceIdentityPart(values[index]);
   }
   return identity;
 }

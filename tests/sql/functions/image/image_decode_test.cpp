@@ -108,6 +108,68 @@ string MakePng(int32_t width, int32_t height) {
   return png;
 }
 
+string MakeOversizedPng(int32_t width, int32_t height) {
+  z_stream stream{};
+  REQUIRE((deflateInit(&stream, Z_DEFAULT_COMPRESSION) == Z_OK));
+  string row(1 + static_cast<size_t>(width), '\0');
+  std::array<unsigned char, 65536> buffer{};
+  string compressed;
+  for (int32_t y = 0; y < height; y++) {
+    stream.next_in = reinterpret_cast<Bytef*>(row.data());
+    stream.avail_in = static_cast<uInt>(row.size());
+    while (stream.avail_in > 0) {
+      stream.next_out = buffer.data();
+      stream.avail_out = buffer.size();
+      if (deflate(&stream, Z_NO_FLUSH) != Z_OK) {
+        FAIL("deflate failed while building the oversized PNG");
+      }
+      compressed.append(reinterpret_cast<const char*>(buffer.data()),
+                        buffer.size() - stream.avail_out);
+    }
+  }
+  stream.next_in = nullptr;
+  stream.avail_in = 0;
+  for (;;) {
+    stream.next_out = buffer.data();
+    stream.avail_out = buffer.size();
+    const int status = deflate(&stream, Z_FINISH);
+    if (status != Z_OK && status != Z_STREAM_END) {
+      FAIL("deflate failed while finishing the oversized PNG");
+    }
+    compressed.append(reinterpret_cast<const char*>(buffer.data()),
+                      buffer.size() - stream.avail_out);
+    if (status == Z_STREAM_END) {
+      break;
+    }
+  }
+  deflateEnd(&stream);
+
+  const auto write_be32 = ::hyleon::common::WriteBigEndianU32;
+  string png("\x89PNG\r\n\x1a\n", 8);
+  const auto append_chunk = [&png, &write_be32](const char* type, const string& payload) {
+    write_be32(png, static_cast<uint32_t>(payload.size()));
+    const auto crc_start = png.size();
+    png.append(type, 4);
+    png += payload;
+    const auto crc = crc32(crc32(0, nullptr, 0),
+                           const_uchar_ptr_cast(std::string_view(png).substr(crc_start).data()),
+                           static_cast<uInt>(png.size() - crc_start));
+    write_be32(png, static_cast<uint32_t>(crc));
+  };
+  string header;
+  write_be32(header, static_cast<uint32_t>(width));
+  write_be32(header, static_cast<uint32_t>(height));
+  header.push_back(8);
+  header.push_back(0);
+  header.push_back(0);
+  header.push_back(0);
+  header.push_back(0);
+  append_chunk("IHDR", header);
+  append_chunk("IDAT", compressed);
+  append_chunk("IEND", string());
+  return png;
+}
+
 void RequireResizeRefused(const string& encoded, int32_t long_side, int32_t quality) {
   REQUIRE_THROWS_AS(ResizeEncodedImage(encoded, {long_side, quality}), InvalidInputException);
 }
@@ -244,6 +306,13 @@ TEST_CASE("image_resize refuses what it cannot read and options out of range", "
   RequireResizeRefused("not an image", 64, 85);
   RequireResizeOptionsRefused();
   RequireUnreadableResizeNamed();
+}
+
+TEST_CASE("a compressed image above the decoded pixel limit is refused before decoding",
+          "[image_decode]") {
+  const auto png = MakeOversizedPng(16385, 16384);
+  REQUIRE_THROWS_AS(DecodeImageToPlane(ImageFrame("png", png), "gray8"), InvalidInputException);
+  REQUIRE_THROWS_AS(ResizeEncodedImage(png, {64, 85}), InvalidInputException);
 }
 
 TEST_CASE("an encoded image format is sniffed from its magic bytes", "[image_decode]") {

@@ -17,7 +17,8 @@ struct DecoderOpenErrors {
 };
 
 inline AvCodecContextPtr OpenDecoder(AVFormatContext* format_context, int& video_stream_index,
-                                     const DecoderOpenErrors& errors) {
+                                     const DecoderOpenErrors& errors, int64_t max_pixels = 0,
+                                     const char* pixel_limit_what = nullptr) {
   const AVCodec* decoder = nullptr;
   const auto stream_index =
       av_find_best_stream(format_context, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0);
@@ -36,6 +37,13 @@ inline AvCodecContextPtr OpenDecoder(AVFormatContext* format_context, int& video
                 static_cast<size_t>(format_context->nb_streams))[static_cast<size_t>(stream_index)];
   CheckAvCodec(avcodec_parameters_to_context(codec_context.get(), stream->codecpar),
                errors.copy_parameters);
+  if (max_pixels > 0) {
+    if (codec_context->width > 0 && codec_context->height > 0) {
+      CheckDecodedPixelBudget({codec_context->width, codec_context->height},
+                              pixel_limit_what == nullptr ? errors.open : pixel_limit_what);
+    }
+    codec_context->max_pixels = max_pixels;
+  }
   CheckAvCodec(avcodec_open2(codec_context.get(), decoder, nullptr), errors.open);
   return codec_context;
 }
