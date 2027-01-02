@@ -9,6 +9,7 @@ Explicit connect() arguments override values from the configuration file.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -306,6 +307,10 @@ def _catalog_from_argument(spec, path):
 
 def _resolve_metadata(metadata, path, metadata_backend, metadata_dsn, metadata_path):
     _check_keys(metadata, "metadata_store", ALLOWED_METADATA_KEYS, path)
+    if metadata_dsn is not None and not isinstance(metadata_dsn, str):
+        raise ConfigurationError("metadata_dsn=... must be a string")
+    if metadata_path is not None and not isinstance(metadata_path, str):
+        raise ConfigurationError("metadata_path=... must be a string")
     explicit_dsn = metadata_dsn is not None
     dsn = metadata_dsn if explicit_dsn else _string(metadata, "dsn", "metadata_store", path)
     raw_backend = (
@@ -394,6 +399,24 @@ def resolve_config(
     password=None,
 ):
     """Resolve arguments, the Hyleon configuration file, and local defaults."""
+    if role is not None and not isinstance(role, str):
+        raise ConfigurationError("role must be a string")
+    if password is not None and not isinstance(password, str):
+        raise ConfigurationError("password must be a string")
+    if memory_limit is not None and not isinstance(memory_limit, str):
+        raise ConfigurationError("memory_limit must be a string")
+    if temp_directory is not None and not isinstance(temp_directory, str):
+        raise ConfigurationError("temp_directory must be a string")
+    if settings is not None:
+        if not isinstance(settings, Mapping):
+            raise ConfigurationError("settings=... must be a mapping")
+        for key, value in settings.items():
+            if not isinstance(key, str):
+                raise ConfigurationError("settings keys must be strings")
+            if not isinstance(value, (str, bool, int, float)):
+                raise ConfigurationError(
+                    f"settings value for {key!r} must be a string, bool, int or float"
+                )
     location, root = load_config(config_path)
     path = str(location)
 
@@ -430,6 +453,10 @@ def resolve_config(
                 ) from error
 
     if catalogs is not None:
+        if isinstance(catalogs, (str, bytes, bytearray, Mapping)) or not hasattr(
+            catalogs, "__iter__"
+        ):
+            raise ConfigurationError("catalogs=... must be a sequence of tables")
         resolved_catalogs = tuple(_catalog_from_argument(entry, path) for entry in catalogs)
     else:
         resolved_catalogs = ()
