@@ -139,10 +139,10 @@ bool WriteLanceLocationTextIfAbsent(ClientContext& context, const string& path,
       lance_object_store_write_if_absent(options.Uri().c_str(), content.data(), content.size(),
                                          options.Keys(), options.Values(), options.Options());
   if (answer == LANCE_STATUS_EMPTY) {
-    return false;
+    return true;
   }
   if (answer == LANCE_STATUS_DONE) {
-    return true;
+    return false;
   }
   const auto error_code = lance_last_error_code();
   if (answer != LANCE_STATUS_FAILED || error_code != LANCE_ERROR_OBJECT_STORE_WRITE_UNSUPPORTED) {

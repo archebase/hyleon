@@ -513,7 +513,6 @@ void LanceMaintenanceFunc(ClientContext& context, TableFunctionInput& data, Data
     return;
   }
   CheckLanceStatementIsAutoCommit(context);
-  gstate.finished = true;
 
   const auto& bind_data = data.bind_data->Cast<LanceMaintenanceBindData>();
   const string op_name = LanceMaintenanceMetricName(bind_data.op);
