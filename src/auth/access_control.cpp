@@ -306,16 +306,21 @@ bool IsObjectOwner(MetadataStore& store, int64_t role_id, std::string_view objec
   if (role_id <= 0) {
     return false;
   }
+  const auto effective_roles = EffectiveRoleIds(store, role_id);
+  const auto owns = [&](int64_t owner_id) {
+    return owner_id > 0 && std::find(effective_roles.begin(), effective_roles.end(), owner_id) !=
+                               effective_roles.end();
+  };
   if (object_type == "catalog") {
     CatalogInfo catalog;
-    return store.GetCatalogById(object_id, catalog) && catalog.owner_id == role_id;
+    return store.GetCatalogById(object_id, catalog) && owns(catalog.owner_id);
   }
   if (object_type == "schema") {
     SchemaInfo schema;
-    return store.GetSchemaById(object_id, schema) && schema.owner_id == role_id;
+    return store.GetSchemaById(object_id, schema) && owns(schema.owner_id);
   }
   TableInfo table;
-  return store.GetTableById(object_id, table) && table.owner_id == role_id;
+  return store.GetTableById(object_id, table) && owns(table.owner_id);
 }
 
 void RequireRuntimeTableSchemaUsage(ClientContext& context, MetadataStore& store, int64_t table_id,

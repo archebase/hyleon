@@ -88,3 +88,33 @@ TEST_CASE("demoting a superuser immediately revokes COPY server file access",
       ExecuteExpectError(db, "COPY (SELECT 1) TO '" + fixture.Path("leak.csv") + "'");
   REQUIRE((error.find("requires a superuser") != std::string::npos));
 }
+
+TEST_CASE("members of an owning role inherit the owner's table privileges",
+          "[authorization_boundary]") {
+  PlanFixture fixture("authorization_owner_membership");
+  auto& db = fixture.Db();
+  fixture.CreateRegistryDatabase("owner_member_db");
+  Execute(db, "CREATE ROLE owner_superuser SUPERUSER");
+  Execute(db, "CREATE ROLE owner_group");
+  Execute(db, "CREATE ROLE owner_member LOGIN PASSWORD 'member-password'");
+  Execute(db, "GRANT owner_group TO owner_member");
+  Execute(db, "GRANT CONNECT ON DATABASE owner_member_db TO owner_member");
+  Execute(db, "GRANT USAGE ON SCHEMA owner_member_db.public TO owner_member");
+  Execute(db, "CREATE TABLE owner_member_db.public.t (id BIGINT)");
+  Execute(db, "INSERT INTO owner_member_db.public.t VALUES (1)");
+  Execute(db, "ALTER TABLE owner_member_db.public.t OWNER TO owner_group");
+
+  auto& store = hyleon::auth::RequireMetadataStore(*db.context);
+  int64_t member_id = 0;
+  for (const auto& role : store.ListRoles()) {
+    if (role.name == "owner_member") {
+      member_id = role.id;
+    }
+  }
+  REQUIRE((member_id > 0));
+  hyleon::pgwire::InstallSessionIdentity(*db.context, member_id, "owner_member", false);
+
+  REQUIRE((ScalarCount(db, "SELECT count(*) FROM owner_member_db.public.t") == 1));
+  Execute(db, "ALTER TABLE owner_member_db.public.t ADD COLUMN label VARCHAR");
+  REQUIRE((ScalarCount(db, "SELECT count(*) FROM owner_member_db.public.t") == 1));
+}
