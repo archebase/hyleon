@@ -194,6 +194,12 @@ def _section(root, name, path):
     return value
 
 
+def _reject_nul(value, label):
+    if "\x00" in value:
+        raise ConfigurationError(f"{label} must not contain a NUL byte")
+    return value
+
+
 def _check_keys(table, section, allowed, path):
     unknown = sorted(set(table) - allowed)
     if unknown:
@@ -210,7 +216,7 @@ def _string(table, key, section, path):
         return None
     if not isinstance(value, str):
         raise ConfigurationError(f"{path}: {section}.{key} must be a string")
-    return value
+    return _reject_nul(value, f"{path}: {section}.{key}")
 
 
 def _boolean(table, key, section, path):
@@ -280,9 +286,12 @@ def _catalog_from_argument(spec, path):
         raise ConfigurationError(f"{path}: catalog entries need a name")
     if not isinstance(name, str):
         raise ConfigurationError(f"{path}: catalog name must be a string")
+    _reject_nul(name, f"{path}: catalog name")
     location = spec.get("location")
     if location is not None and not isinstance(location, str):
         raise ConfigurationError(f"{path}: catalog location must be a string")
+    if location is not None:
+        _reject_nul(location, f"{path}: catalog location")
     read_only = spec.get("read_only")
     if read_only is not None and not isinstance(read_only, bool):
         raise ConfigurationError(f"{path}: catalog read_only must be a boolean")
@@ -290,6 +299,7 @@ def _catalog_from_argument(spec, path):
         ownership = spec["ownership"]
         if not isinstance(ownership, str):
             raise ConfigurationError(f"{path}: catalog ownership must be a string")
+        _reject_nul(ownership, f"{path}: catalog ownership")
         ownership = ownership.lower()
         read_only = ownership in ("read-only", "read_only", "readonly")
     if read_only is None:
@@ -309,8 +319,12 @@ def _resolve_metadata(metadata, path, metadata_backend, metadata_dsn, metadata_p
     _check_keys(metadata, "metadata_store", ALLOWED_METADATA_KEYS, path)
     if metadata_dsn is not None and not isinstance(metadata_dsn, str):
         raise ConfigurationError("metadata_dsn=... must be a string")
+    if metadata_dsn is not None:
+        _reject_nul(metadata_dsn, "metadata_dsn")
     if metadata_path is not None and not isinstance(metadata_path, str):
         raise ConfigurationError("metadata_path=... must be a string")
+    if metadata_path is not None:
+        _reject_nul(metadata_path, "metadata_path")
     explicit_dsn = metadata_dsn is not None
     dsn = metadata_dsn if explicit_dsn else _string(metadata, "dsn", "metadata_store", path)
     raw_backend = (
@@ -379,6 +393,8 @@ def _resolve_object_store(section, path, override):
                     raise ConfigurationError(f"object_store.{key} must be a boolean")
             elif not isinstance(value, str):
                 raise ConfigurationError(f"object_store.{key} must be a string")
+            else:
+                _reject_nul(value, f"object_store.{key}")
             values[key] = value
     return ObjectStoreSettings(**values)
 
@@ -401,22 +417,33 @@ def resolve_config(
     """Resolve arguments, the Hyleon configuration file, and local defaults."""
     if role is not None and not isinstance(role, str):
         raise ConfigurationError("role must be a string")
+    if role is not None:
+        _reject_nul(role, "role")
     if password is not None and not isinstance(password, str):
         raise ConfigurationError("password must be a string")
+    if password is not None:
+        _reject_nul(password, "password")
     if memory_limit is not None and not isinstance(memory_limit, str):
         raise ConfigurationError("memory_limit must be a string")
+    if memory_limit is not None:
+        _reject_nul(memory_limit, "memory_limit")
     if temp_directory is not None and not isinstance(temp_directory, str):
         raise ConfigurationError("temp_directory must be a string")
+    if temp_directory is not None:
+        _reject_nul(temp_directory, "temp_directory")
     if settings is not None:
         if not isinstance(settings, Mapping):
             raise ConfigurationError("settings=... must be a mapping")
         for key, value in settings.items():
             if not isinstance(key, str):
                 raise ConfigurationError("settings keys must be strings")
+            _reject_nul(key, "settings key")
             if not isinstance(value, (str, bool, int, float)):
                 raise ConfigurationError(
                     f"settings value for {key!r} must be a string, bool, int or float"
                 )
+            if isinstance(value, str):
+                _reject_nul(value, f"settings value for {key!r}")
     location, root = load_config(config_path)
     path = str(location)
 
@@ -451,6 +478,7 @@ def resolve_config(
                 raise ConfigurationError(
                     f"{path}: cannot read auth.bootstrap_password_file {password_path}: {error}"
                 ) from error
+            _reject_nul(resolved_password, f"{path}: auth.bootstrap_password_file {password_path}")
 
     if catalogs is not None:
         if isinstance(catalogs, (str, bytes, bytearray, Mapping)) or not hasattr(
