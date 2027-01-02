@@ -402,8 +402,11 @@ ErrorData LanceTransactionManager::CommitTransaction(ClientContext& context,
       failure = ErrorData(TransactionException(message));
     }
     ClearAllPendingCatalogEntries(txid);
-    CleanupStateMemWalSstables(*state, failure);
-    HyleonRunIgnoringExceptions([&] { AbortStateMetadata(*state); });
+    state = FindState(txid);
+    if (state != nullptr) {
+      CleanupStateMemWalSstables(*state, failure);
+      HyleonRunIgnoringExceptions([&] { AbortStateMetadata(*state); });
+    }
     ReleaseAllLanceTransactions(appends);
     for (const auto& key : cache_keys) {
       LanceInvalidateDatasetCache(context, key);
