@@ -487,6 +487,18 @@ unique_ptr<LogicalOperator> LanceLimitOffsetPushdown(unique_ptr<LogicalOperator>
   if (!scan_bind.take_row_ids.empty()) {
     return op;
   }
+  if (pushed_offset > 0) {
+    for (const auto* projection : scan.projections) {
+      if (projection == nullptr) {
+        continue;
+      }
+      for (const auto& expression : *projection) {
+        if (expression != nullptr && (expression->IsVolatile() || expression->CanThrow())) {
+          return op;
+        }
+      }
+    }
+  }
   if (!LanceTakeRowIdFiltersPushable(get)) {
     return op;
   }

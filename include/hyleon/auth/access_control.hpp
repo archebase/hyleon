@@ -35,4 +35,17 @@ std::string_view DeletePrivilege(duckdb::ClientContext& context);
 void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
                              duckdb::BoundStatement& statement);
 
+class AuthorizationBypass final {
+public:
+  explicit AuthorizationBypass(duckdb::ClientContext& context);
+  ~AuthorizationBypass();
+
+  AuthorizationBypass(const AuthorizationBypass&) = delete;
+  AuthorizationBypass& operator=(const AuthorizationBypass&) = delete;
+
+private:
+  duckdb::ClientContext& context_;
+  bool previous_ = false;
+};
+
 }

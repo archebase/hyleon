@@ -92,6 +92,7 @@ PermissionException Denied(const std::string& message) {
 
 struct AuthorizationStatementState final : duckdb::ClientContextState {
   std::string statement;
+  bool bypass_authorization = false;
 };
 
 constexpr const char* kAuthorizationStatementKey = "hyleon_authorization_statement";
@@ -416,6 +417,9 @@ void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
   auto& context = input.context;
   auto& statement_state = *context.registered_state->GetOrCreate<AuthorizationStatementState>(
       kAuthorizationStatementKey);
+  if (statement_state.bypass_authorization) {
+    return;
+  }
   statement_state.statement = context.GetCurrentQuery();
   if (IsInternalSession(context)) {
     return;
@@ -436,6 +440,21 @@ void AuthorizeBoundStatement(duckdb::PlannerExtensionInput& input,
                            {},
                            CurrentAuthorizationStatement(context)};
   AuthorizeBoundPlan(state, statement);
+}
+
+AuthorizationBypass::AuthorizationBypass(duckdb::ClientContext& context) : context_(context) {
+  auto& state = *context.registered_state->GetOrCreate<AuthorizationStatementState>(
+      kAuthorizationStatementKey);
+  previous_ = state.bypass_authorization;
+  state.bypass_authorization = true;
+}
+
+AuthorizationBypass::~AuthorizationBypass() {
+  auto* state =
+      context_.registered_state->Get<AuthorizationStatementState>(kAuthorizationStatementKey).get();
+  if (state != nullptr) {
+    state->bypass_authorization = previous_;
+  }
 }
 
 }

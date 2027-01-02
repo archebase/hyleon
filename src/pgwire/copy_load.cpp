@@ -12,6 +12,7 @@
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "hyleon/auth/access_control.hpp"
 #include "hyleon/common/failure/errors.hpp"
 #include "hyleon/common/failure/transaction_failure.hpp"
 #include "hyleon/pgwire/temp_file.hpp"
@@ -117,6 +118,7 @@ bool CopyInWriter::LoadText(duckdb::Connection& connection, CopyError& error) {
   return LoadRowsInTransaction(
       connection,
       [&]() -> bool {
+        hyleon::auth::AuthorizationBypass bypass(*connection.context);
         auto result = connection.Query(LoadStatement());
         if (Failed(result.get())) {
           ReportFailure(DescribeFailure(result.get()), error);
