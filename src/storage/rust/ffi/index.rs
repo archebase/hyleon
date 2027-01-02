@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::ErrorCode;
 use crate::runtime;
 
-use super::out::{to_c_handle, to_c_status, write_metrics_json};
 use super::outcome;
+use super::output::{to_c_handle, to_c_status, write_metrics_json};
 use super::types::{SchemaHandle, StreamHandle};
 use super::util::{
     block_on_result, canonicalize_lance_field_path, commit_dataset_error, cstr_to_str,

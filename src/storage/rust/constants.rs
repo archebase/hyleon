@@ -9,7 +9,7 @@ static MAX_EXPR_IR_DEPTH: OnceLock<u32> = OnceLock::new();
 static MAX_EXPR_IR_ARRAY_SIZE: OnceLock<u32> = OnceLock::new();
 
 fn header_integer_constant(name: &str) -> Option<i64> {
-    include_str!("../../../include/hyleon/sql/operators/expr_ir.hpp")
+    include_str!("../../../include/hyleon/sql/optimizer/lance_expr_ir.hpp")
         .lines()
         .find_map(|line| {
             let mut fields = line.split(['=', ';', ',']).map(str::trim);
@@ -25,7 +25,7 @@ pub fn max_expr_ir_depth() -> u32 {
     *MAX_EXPR_IR_DEPTH.get_or_init(|| {
         let declared = header_integer_constant("kLanceExprIrMaxNestingDepth");
         u32::try_from(declared.expect(
-            "include/hyleon/sql/operators/expr_ir.hpp must define kLanceExprIrMaxNestingDepth",
+            "include/hyleon/sql/optimizer/lance_expr_ir.hpp must define kLanceExprIrMaxNestingDepth",
         ))
         .expect("kLanceExprIrMaxNestingDepth has to fit in u32")
     })
@@ -35,7 +35,7 @@ pub fn max_expr_ir_array_size() -> u32 {
     *MAX_EXPR_IR_ARRAY_SIZE.get_or_init(|| {
         let declared = header_integer_constant("kLanceExprIrMaxArraySize");
         u32::try_from(declared.expect(
-            "include/hyleon/sql/operators/expr_ir.hpp must define kLanceExprIrMaxArraySize",
+            "include/hyleon/sql/optimizer/lance_expr_ir.hpp must define kLanceExprIrMaxArraySize",
         ))
         .expect("kLanceExprIrMaxArraySize has to fit in u32")
     })

@@ -27,7 +27,7 @@ use crate::runtime;
 
 use super::mem_wal_visibility::{parse_visible_ranges, VisibleMemWalRanges};
 use super::merge::MergeHandle;
-use super::out::reject;
+use super::output::reject;
 use super::types::{DatasetHandle, MemWalVisibility, SchemaHandle, SessionHandle, StreamHandle};
 use super::write_pipeline::WriterHandle;
 
@@ -1491,7 +1491,7 @@ pub fn logical_arrow_schema(schema: &Schema) -> Schema {
 
 #[cfg(test)]
 mod tests {
-    use super::super::out::{
+    use super::super::output::{
         to_c_code, to_c_handle, to_c_handle_with_string_out, to_c_i64, to_c_owned_string,
         to_c_status, to_c_status_with_out,
     };

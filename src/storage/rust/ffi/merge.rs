@@ -12,8 +12,8 @@ use roaring::RoaringTreemap;
 use crate::error::ErrorCode;
 use crate::runtime;
 
-use super::out::to_c_status;
 use super::outcome::{self, FfiValue};
+use super::output::to_c_status;
 use super::update::{append_uncommitted, apply_deletions, resolve_row_addrs};
 use super::util::{
     cstr_to_str, logical_arrow_schema, merge_handle as merge_handle_ref, merge_handle_mut,

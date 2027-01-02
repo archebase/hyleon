@@ -12,11 +12,13 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
-#include "hyleon/sql/operators/filter_ir.hpp"
+#include "hyleon/sql/optimizer/lance_filter_ir.hpp"
+#include "hyleon/sql/optimizer/lance_filter_pushdown.hpp"
 
 using namespace ::duckdb;
 
 namespace hyleon::storage {
+using hyleon::sql::LanceIsTableFilterHint;
 
 void LanceAssignNames(vector<Identifier>& out, const vector<string>& names) {
   out.clear();
@@ -24,21 +26,6 @@ void LanceAssignNames(vector<Identifier>& out, const vector<string>& names) {
   for (const auto& name : names) {
     out.emplace_back(name);
   }
-}
-
-bool LanceIsTableFilterHint(const TableFilter& filter) {
-  if (filter.filter_type == TableFilterType::LEGACY_OPTIONAL_FILTER ||
-      filter.filter_type == TableFilterType::LEGACY_DYNAMIC_FILTER) {
-    return true;
-  }
-  if (filter.filter_type != TableFilterType::EXPRESSION_FILTER) {
-    return false;
-  }
-  const auto& expr_filter = filter.Cast<ExpressionFilter>();
-  if (!expr_filter.expr) {
-    return false;
-  }
-  return ExpressionFilter::IsOptionalFilter(filter);
 }
 
 void ApplyDuckDBFilters(ClientContext& context, TableFilterSet& filters, DataChunk& chunk,
@@ -169,4 +156,4 @@ unique_ptr<LanceStreamLocalState> LanceStreamInitLocalState(ExecutionContext& co
   return result;
 }
 
-}
+}  // namespace hyleon::storage

@@ -11,7 +11,7 @@ use lance_namespace_impls::DirectoryNamespaceBuilder;
 use crate::error::ErrorCode;
 use crate::runtime;
 
-use super::out::{to_c_handle_with_string_out, to_c_owned_string, to_c_status};
+use super::output::{to_c_handle_with_string_out, to_c_owned_string, to_c_status};
 use super::types::DatasetHandle;
 use super::util::{
     cstr_to_str, dataset_error_code, join_list_lines, optional_session_handle,

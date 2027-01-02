@@ -1,7 +1,7 @@
 #include "catch.hpp"
 
-#include "hyleon/sql/operators/expr_ir.hpp"
-#include "hyleon/storage/ffi/probe_guard.hpp"
+#include "hyleon/sql/optimizer/lance_expr_ir.hpp"
+#include "hyleon/sql/optimizer/lance_pushdown_probe.hpp"
 
 #include <new>
 #include <stdexcept>
@@ -21,22 +21,22 @@ using duckdb::LogicalType;
 using duckdb::NotImplementedException;
 using duckdb::OutOfMemoryException;
 using duckdb::Value;
-using ::hyleon::storage::LanceProbeAllows;
+using ::hyleon::storage::LancePushdownAllows;
 
 template <typename Failure, typename Probe>
 void RequireProbeFatalFailureRethrown(Probe probe) {
-  REQUIRE_THROWS_AS(LanceProbeAllows(probe), Failure);
+  REQUIRE_THROWS_AS(LancePushdownAllows(probe), Failure);
 }
 
 }
 
 TEST_CASE("Lance probes swallow only an unencodable expression", "[lance_probe_guard]") {
   bool ran = false;
-  REQUIRE(LanceProbeAllows([&] { ran = true; }));
+  REQUIRE(LancePushdownAllows([&] { ran = true; }));
   REQUIRE(ran);
 
-  REQUIRE_FALSE(LanceProbeAllows([] { throw std::runtime_error("probe failed"); }));
-  REQUIRE_THROWS_AS(LanceProbeAllows([] { throw 7; }), FatalException);
+  REQUIRE_FALSE(LancePushdownAllows([] { throw std::runtime_error("probe failed"); }));
+  REQUIRE_THROWS_AS(LancePushdownAllows([] { throw 7; }), FatalException);
 
   RequireProbeFatalFailureRethrown<OutOfMemoryException>(
       [] { throw OutOfMemoryException("probe out of memory"); });
@@ -48,12 +48,12 @@ TEST_CASE("Lance probes swallow only an unencodable expression", "[lance_probe_g
 }
 
 TEST_CASE("Lance probes name the failures they propagate", "[lance_probe_guard]") {
-  REQUIRE(LanceProbeRethrows(OutOfMemoryException("probe out of memory")));
-  REQUIRE(LanceProbeRethrows(std::bad_alloc()));
-  REQUIRE(LanceProbeRethrows(InterruptException()));
-  REQUIRE(LanceProbeRethrows(FatalException("probe fatal")));
-  REQUIRE(LanceProbeRethrows(InternalException("probe internal")));
-  REQUIRE_FALSE(LanceProbeRethrows(std::runtime_error("probe failed")));
+  REQUIRE(LancePushdownRethrows(OutOfMemoryException("probe out of memory")));
+  REQUIRE(LancePushdownRethrows(std::bad_alloc()));
+  REQUIRE(LancePushdownRethrows(InterruptException()));
+  REQUIRE(LancePushdownRethrows(FatalException("probe fatal")));
+  REQUIRE(LancePushdownRethrows(InternalException("probe internal")));
+  REQUIRE_FALSE(LancePushdownRethrows(std::runtime_error("probe failed")));
 }
 
 TEST_CASE("Lance constant cast probe keeps encodable values", "[lance_probe_guard]") {
@@ -71,10 +71,10 @@ TEST_CASE("Lance constant cast probe keeps encodable values", "[lance_probe_guar
 }
 
 TEST_CASE("Lance probes swallow every non fatal failure family", "[lance_probe_guard]") {
-  REQUIRE(LanceProbeAllows([] {}));
-  REQUIRE_FALSE(LanceProbeAllows([] { throw InvalidInputException("probe invalid input"); }));
-  REQUIRE_FALSE(LanceProbeAllows([] { throw InvalidTypeException("probe type"); }));
-  REQUIRE_FALSE(LanceProbeAllows([] { throw NotImplementedException("probe unsupported"); }));
-  REQUIRE_FALSE(LanceProbeAllows([] { throw std::out_of_range("probe range"); }));
-  REQUIRE_THROWS_AS(LanceProbeAllows([] { throw 7; }), FatalException);
+  REQUIRE(LancePushdownAllows([] {}));
+  REQUIRE_FALSE(LancePushdownAllows([] { throw InvalidInputException("probe invalid input"); }));
+  REQUIRE_FALSE(LancePushdownAllows([] { throw InvalidTypeException("probe type"); }));
+  REQUIRE_FALSE(LancePushdownAllows([] { throw NotImplementedException("probe unsupported"); }));
+  REQUIRE_FALSE(LancePushdownAllows([] { throw std::out_of_range("probe range"); }));
+  REQUIRE_THROWS_AS(LancePushdownAllows([] { throw 7; }), FatalException);
 }

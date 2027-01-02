@@ -1,16 +1,16 @@
 add_library(hyleon_pgwire STATIC
   binary.cpp
   binary_numeric.cpp
-  catalog_compat/catalog.cpp
-  catalog_compat/functions.cpp
-  catalog_compat/views.cpp
+  pg_catalog/catalog.cpp
+  pg_catalog/functions.cpp
+  pg_catalog/views.cpp
   catalog_display/databases.cpp
   catalog_display/indexes.cpp
   catalog_display/schemas.cpp
   catalog_display/tables.cpp
-  compat/catalog_functions.cpp
-  compat/settings.cpp
-  compat/views.cpp
+  sql_compat/catalog_functions.cpp
+  sql_compat/settings.cpp
+  sql_compat/views.cpp
   compatibility_settings.cpp
   copy.cpp
   copy_binary.cpp
@@ -37,13 +37,13 @@ add_library(hyleon_pgwire STATIC
   net/startup.cpp
   session/auth.cpp
   session/copy.cpp
+  session/extended.cpp
+  session/settings.cpp
+  session/settings_restore.cpp
+  session/settings_validation.cpp
+  session/statement_sql.cpp
   session/execute.cpp
   session/lifecycle.cpp
-  session_copy.cpp
-  session_extended.cpp
-  session_settings.cpp
-  session_settings_restore.cpp
-  session_settings_validation.cpp
   statement_text.cpp
   temp_file.cpp
   types.cpp

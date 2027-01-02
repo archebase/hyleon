@@ -14,7 +14,7 @@
 #include "duckdb/planner/table_filter.hpp"
 
 #include "hyleon/extension/session_option.hpp"
-#include "hyleon/sql/operators/filter_ir.hpp"
+#include "hyleon/sql/optimizer/lance_filter_ir.hpp"
 #include "hyleon/storage/cache/cache_config.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
 
@@ -55,7 +55,7 @@ using std::unordered_map;
 
 class LanceTableEntry;
 struct LanceNamespaceTableConfig;
-}
+}  // namespace hyleon::storage
 namespace hyleon::storage {
 
 struct LanceError {
@@ -292,8 +292,6 @@ unique_ptr<LanceStreamLocalState> LanceStreamInitLocalState(ExecutionContext& co
 
 void LanceAssignNames(vector<Identifier>& out, const vector<string>& names);
 
-bool LanceIsTableFilterHint(const TableFilter& filter);
-
 void CheckLanceStatementIsAutoCommit(ClientContext& context);
 
 string LanceDefaultCatalogName(ClientContext& context);
@@ -396,4 +394,4 @@ inline ClientProperties LanceStorageClientProperties(ClientProperties props) {
 bool TryExtractLanceRowIds(Vector& rowid_vec, idx_t count, vector<uint64_t>& out_row_ids,
                            string& out_error);
 
-}
+}  // namespace hyleon::storage

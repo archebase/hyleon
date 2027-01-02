@@ -22,8 +22,8 @@ use crate::error::ErrorCode;
 use crate::runtime;
 
 use super::mem_wal_dml;
-use super::out::{to_c_handle, to_c_i64, to_c_status};
 use super::outcome::{self, FfiValue};
+use super::output::{to_c_handle, to_c_i64, to_c_status};
 use super::types::DatasetHandle;
 use super::update::{apply_deletions, resolve_row_addrs, CapturedRowIds};
 use super::util::{

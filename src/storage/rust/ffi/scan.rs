@@ -6,7 +6,7 @@ use crate::error::ErrorCode;
 use crate::scanner::{LanceStream, LanceTakeStream};
 
 use super::mem_wal_read::try_create_stream;
-use super::out::{to_c_handle, to_c_owned_string};
+use super::output::{to_c_handle, to_c_owned_string};
 use super::types::StreamHandle;
 use super::util::{
     block_on_result, canonicalize_lance_field_paths, optional_cstr_array, optional_struct_in,

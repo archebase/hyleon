@@ -26,7 +26,7 @@ use crate::error::ErrorCode;
 use crate::exec_ir::{agg_ir_to_df_expr, output_type_to_arrow, parse_exec_ir_v1};
 use crate::runtime;
 
-use super::out::to_c_handle;
+use super::output::to_c_handle;
 use super::types::{DatasetHandle, MemWalVisibility, SchemaHandle, StreamHandle};
 use super::util::{dataset_handle, runtime_failure_for, slice_from_ptr, FfiError, FfiResult};
 

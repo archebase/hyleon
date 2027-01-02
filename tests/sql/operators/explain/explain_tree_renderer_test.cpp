@@ -1,4 +1,4 @@
-#include "hyleon/sql/operators/explain_tree_renderer.hpp"
+#include "hyleon/sql/explain_tree_renderer.hpp"
 
 #include <string>
 #include <utility>

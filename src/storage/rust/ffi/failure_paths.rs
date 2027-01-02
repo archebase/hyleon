@@ -37,6 +37,7 @@ use super::dataset::{
     lance_open_dataset, lance_open_dataset_with_session, lance_open_dataset_with_storage_options,
     lance_open_dataset_with_storage_options_and_session, LanceFragmentStats, LanceNamedFieldStats,
 };
+use super::dataset_take::lance_create_dataset_take_stream;
 use super::dir_namespace::{
     lance_dir_namespace_drop_table, lance_open_dataset_in_dir_namespace,
     lance_open_dataset_in_dir_namespace_with_session,
@@ -68,7 +69,7 @@ use super::namespace::{
 use super::object_store::{
     lance_object_store_read_bytes, lance_object_store_read_range, lance_object_store_size,
 };
-use super::out::{init_string_out, write_metrics_json};
+use super::output::{init_string_out, write_metrics_json};
 use super::query_table::{
     lance_create_namespace_fts_search_stream, lance_create_namespace_vector_search_stream,
     LanceNamespaceFtsSearchOptions, LanceNamespaceSearchConfig, LanceNamespaceVectorSearchOptions,
@@ -93,7 +94,6 @@ use super::session::{
     lance_close_session, lance_create_session, lance_session_get_stats, LanceSessionStats,
 };
 use super::stream::{lance_close_stream, lance_stream_next};
-use super::take::lance_create_dataset_take_stream;
 use super::test_support::{
     assert_last_error, assert_last_error_is, assert_schema_fields, close_dataset,
     equality_filter_ir, last_error_message, open_dataset_over_a_deleted_store, take_last_error,

@@ -8,7 +8,7 @@
 
 #include "duckdb.hpp"
 #include "hyleon/common/bytes/little_endian.hpp"
-#include "hyleon/sql/operators/expr_ir.hpp"
+#include "hyleon/sql/optimizer/lance_expr_ir.hpp"
 
 using namespace ::hyleon::common;
 using namespace hyleon::sql;

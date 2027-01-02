@@ -5,8 +5,8 @@ use lance::session::Session;
 
 use crate::error::ErrorCode;
 
-use super::out::{to_c_handle, to_c_status_with_out};
 use super::outcome::FfiOutcomeValue;
+use super::output::{to_c_handle, to_c_status_with_out};
 use super::types::SessionHandle;
 use super::util::{optional_session_handle, release_handle, u64_to_usize, FfiError, FfiResult};
 

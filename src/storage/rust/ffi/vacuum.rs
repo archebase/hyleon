@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::ErrorCode;
 
 use super::mem_wal::parse_wal_entry_position;
-use super::out::{to_c_status, write_metrics_json};
 use super::outcome;
+use super::output::{to_c_status, write_metrics_json};
 use super::util::{
     before_timestamp_from_seconds, block_on_result, dataset_handle, nonzero_u64_to_usize_opt,
     parse_options_json, FfiResult,

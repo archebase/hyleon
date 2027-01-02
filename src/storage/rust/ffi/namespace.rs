@@ -15,11 +15,11 @@ use lance_namespace_impls::RestNamespace;
 use crate::error::ErrorCode;
 use crate::runtime;
 
-use super::out::{
+use super::outcome;
+use super::output::{
     to_c_handle_with_string_out, to_c_owned_string, to_c_status, to_c_status_with_string_out,
     to_c_status_with_two_string_outs,
 };
-use super::outcome;
 use super::types::DatasetHandle;
 use super::util::{
     cstr_to_str, dataset_error_code, join_list_lines, optional_session_handle, runtime_error,

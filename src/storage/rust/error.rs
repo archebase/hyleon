@@ -2,8 +2,8 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CString};
 use std::ptr;
 
+use crate::error_text;
 use crate::ffi::guard::ffi_guard;
-use crate::present;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug)]
@@ -119,7 +119,7 @@ pub fn set_last_error(code: ErrorCode, message: impl AsRef<str>) {
     let code = code as i32;
     let raw = message.as_ref();
     let presented = if is_lance_error(raw) {
-        sanitize_message(&present::present(raw))
+        sanitize_message(&error_text::present(raw))
     } else {
         sanitize_message(raw)
     };

@@ -13,8 +13,8 @@ use object_store::{Error as ObjectStoreError, PutPayload};
 use crate::error::{clear_last_error, ErrorCode};
 use crate::runtime;
 
-use super::out::{to_c_owned_string, to_c_status, to_c_status_with_out};
 use super::outcome;
+use super::output::{to_c_owned_string, to_c_status, to_c_status_with_out};
 use super::util::{
     cstr_to_str, free_owned_list_with_len, is_dataset_not_found, parse_storage_options,
     runtime_error, slice_from_ptr, to_c_bytes_with_len, to_c_string_checked, u64_to_usize,

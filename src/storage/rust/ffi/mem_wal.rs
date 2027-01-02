@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorCode;
 
-use super::out::{to_c_status, to_c_status_with_string_out};
+use super::output::{to_c_status, to_c_status_with_string_out};
 use super::util::{
     block_on_result, dataset_handle, dataset_handle_mut, parse_options_json, FfiError, FfiResult,
 };

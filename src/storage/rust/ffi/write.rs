@@ -15,8 +15,8 @@ use crate::error::ErrorCode;
 use crate::runtime;
 
 use super::mem_wal_txn;
-use super::out::{to_c_handle, to_c_status};
 use super::outcome::{self, FfiValue};
+use super::output::{to_c_handle, to_c_status};
 use super::util::{
     block_on_result, cstr_to_str, dataset_internal_options, object_store_params, open_dataset,
     open_dataset_at_version, optional_session_handle, parse_storage_options, parse_write_limits,

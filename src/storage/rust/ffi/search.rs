@@ -19,7 +19,7 @@ use super::knn_scan::apply_knn_index_options;
 use super::mem_wal_search::{
     try_fts_schema, try_fts_stream, try_hybrid_stream, FtsSearchArgs, HybridSearchArgs,
 };
-use super::out::{to_c_handle, to_c_owned_string};
+use super::output::{to_c_handle, to_c_owned_string};
 use super::projection;
 use super::types::{SchemaHandle, StreamHandle};
 use super::util::{

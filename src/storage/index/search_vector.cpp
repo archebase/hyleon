@@ -16,7 +16,7 @@
 #include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/extension/named_arguments.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
-#include "hyleon/sql/operators/filter_ir.hpp"
+#include "hyleon/sql/optimizer/lance_filter_ir.hpp"
 #include "hyleon/sql/optimizer/pushdown_guard.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <exception>
 #include <utility>
+#include "hyleon/sql/optimizer/lance_filter_pushdown.hpp"
 
 using namespace ::duckdb;
 using namespace hyleon::storage;
@@ -148,7 +149,8 @@ unique_ptr<FunctionData> LanceSearchVectorBind(ClientContext& context,
     }
     if ((result->dataset != nullptr) && LanceDatasetMemWalEnabled(result->dataset)) {
       throw NotImplementedException(
-          "lance_vector_search is not supported for namespace-backed Lance MemWAL tables");
+          "lance_vector_search is not supported for "
+          "namespace-backed Lance MemWAL tables");
     }
     if (result->prefilter && result->namespace_filter.empty()) {
       throw InvalidInputException(
@@ -339,7 +341,7 @@ InsertionOrderPreservingMap<string> LanceKnnToString(TableFunctionToStringInput&
 
   return result;
 }
-}
+}  // namespace
 
 void RegisterLanceVectorSearch(ExtensionLoader& loader) {
   auto configure = [](TableFunction& fun) {
@@ -367,4 +369,4 @@ void RegisterLanceVectorSearch(ExtensionLoader& loader) {
   loader.RegisterFunction(search_f64);
 }
 
-}
+}  // namespace hyleon::storage
