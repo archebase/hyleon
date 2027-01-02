@@ -291,6 +291,9 @@ void Mp4CopySink([[maybe_unused]] ExecutionContext& context, FunctionData& data,
 
     bool key_frame = false;
     const auto sample = LengthPrefixed(annexb, units, key_frame);
+    if (sample.empty()) {
+      continue;
+    }
     if (sample.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
       throw InvalidInputException("an access unit of %llu bytes is too large for an mp4 sample",
                                   sample.size());
@@ -325,7 +328,7 @@ void Mp4CopyCombine([[maybe_unused]] ExecutionContext& context, [[maybe_unused]]
 void Mp4CopyFinalize(ClientContext& context, [[maybe_unused]] FunctionData& data,
                      GlobalFunctionData& global) {
   auto& state = global.Cast<Mp4CopyGlobalState>();
-  if (!state.header_written) {
+  if (!state.header_written || state.frame_index == 0) {
     throw InvalidInputException("no access unit was written, so there is no mp4 to finish");
   }
   state.header_written = false;
