@@ -82,15 +82,15 @@ bool Session::ExecuteStatementSql(std::string_view sql, MessageSink& sink) {
     }
     return *text;
   };
+  if (!RejectIfFailedTransaction(read_text(), sink)) {
+    return false;
+  }
   if (SkipRedundantTransactionControl(read_text())) {
     return true;
   }
   if (state_ == TransactionState::Failed && read_text().IsTransactionEnd()) {
     sql = "ROLLBACK";
     text.reset();
-  }
-  if (!RejectIfFailedTransaction(read_text(), sink)) {
-    return false;
   }
   const SessionStatementOutcome session_option = TrySessionOption(sql, sink);
   if (session_option == SessionStatementOutcome::Handled) {
