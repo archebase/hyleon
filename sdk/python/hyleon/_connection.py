@@ -137,14 +137,15 @@ class Connection:
         self._require_open()
         if not isinstance(sql, str) or not sql.strip():
             raise InvalidInputException("sql must be a non-empty string")
+        if "\x00" in sql:
+            raise InvalidInputException("sql must not contain NUL bytes")
         values = validate_params(params)
-        if values:
-            expected = placeholder_count(sql)
-            if expected != len(values):
-                raise InvalidInputException(
-                    f"the statement has {expected} positional placeholder(s) but {len(values)} "
-                    "parameter(s) were given"
-                )
+        expected = placeholder_count(sql)
+        if expected != len(values):
+            raise InvalidInputException(
+                f"the statement has {expected} positional placeholder(s) but {len(values)} "
+                "parameter(s) were given"
+            )
         return values
 
     def fetch_numpy(self, sql, params=None):

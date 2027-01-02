@@ -40,7 +40,37 @@ def test_parameter_count_mismatch_is_readable(local_connection):
 def test_unsupported_parameter_type_is_rejected(local_connection):
     with pytest.raises(hyleon.InvalidInputException) as caught:
         local_connection.sql("SELECT ?::INTEGER AS a", [[1, 2]])
-    assert "unsupported parameter type" in str(caught.value)
+    message = str(caught.value)
+    assert "unsupported parameter type" in message
+    assert "bytearray" in message
+
+
+@pytest.mark.parametrize("params", [{"value": 1}, {1}])
+def test_non_sequence_iterables_are_rejected(local_connection, params):
+    with pytest.raises(hyleon.InvalidInputException) as caught:
+        local_connection.sql("SELECT ?::INTEGER AS a", params)
+    assert "params must be a sequence" in str(caught.value)
+
+
+def test_empty_parameter_lists_are_still_validated(local_connection):
+    with pytest.raises(hyleon.InvalidInputException) as caught:
+        local_connection.sql("SELECT ?::INTEGER AS a", [])
+    assert "1 positional placeholder" in str(caught.value)
+    with pytest.raises(hyleon.InvalidInputException):
+        local_connection.sql("SELECT ?::INTEGER AS a")
+
+
+@pytest.mark.parametrize("value", [1 << 63, -(1 << 63) - 1])
+def test_out_of_range_integers_are_rejected(local_connection, value):
+    with pytest.raises(hyleon.InvalidInputException, match="out of range"):
+        local_connection.sql("SELECT ?::BIGINT AS i", [value])
+
+
+def test_nul_bytes_are_rejected(local_connection):
+    with pytest.raises(hyleon.InvalidInputException, match="NUL"):
+        local_connection.sql("SELECT 1\x00; SELECT 2")
+    with pytest.raises(hyleon.InvalidInputException, match="NUL"):
+        local_connection.sql("SELECT ?::VARCHAR AS v", ["a\x00b"])
 
 
 def test_question_mark_inside_literal_and_comment(local_connection, prepared_api):
