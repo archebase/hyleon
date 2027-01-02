@@ -51,6 +51,36 @@ void LoadSampleAccessUnits(duckdb::Connection& session) {
   appender.Close();
 }
 
+std::string ParameterSetRow() {
+  const auto sample = SampleH264();
+  const auto units = hyleon::media::H264NalUnits(sample);
+  std::string row;
+  bool has_sps = false;
+  bool has_pps = false;
+  for (const auto& unit : units) {
+    if (unit.type != hyleon::media::kH264NalTypeSps &&
+        unit.type != hyleon::media::kH264NalTypePps) {
+      continue;
+    }
+    if (unit.type == hyleon::media::kH264NalTypeSps) {
+      if (has_sps) {
+        continue;
+      }
+      has_sps = true;
+    } else {
+      if (has_pps) {
+        continue;
+      }
+      has_pps = true;
+    }
+    const auto payload = hyleon::media::H264NalPayload(sample, unit);
+    row.append("\x00\x00\x01", 3);
+    row.append(payload.data(), payload.size());
+  }
+  REQUIRE((has_sps && has_pps));
+  return row;
+}
+
 void RequireFourByteStartCode(const std::string& bytes, size_t offset) {
   REQUIRE((static_cast<uint8_t>(bytes[offset]) == 0));
   REQUIRE((static_cast<uint8_t>(bytes[offset + 1]) == 0));
@@ -214,6 +244,49 @@ TEST_CASE("COPY skips a NULL access unit and keeps the frames around it", "[mp4_
   REQUIRE((file.size() > 256));
   REQUIRE((file.compare(4, 4, "ftyp") == 0));
   REQUIRE((file.find("mdat") != std::string::npos));
+}
+
+TEST_CASE("COPY skips a parameter-set-only row without writing a zero-length sample",
+          "[mp4_copy]") {
+  const ScratchPath path("/tmp/hyleon_mp4_parameter_only_row.mp4");
+  EngineFixture fixture;
+  auto& session = fixture.Session();
+  REQUIRE((!session.Query("CREATE TABLE au (data BLOB)")->HasError()));
+
+  const auto gops = hyleon::sql::SplitH264Gops(SampleH264(), 1);
+  REQUIRE((gops.size() > 1));
+  const auto parameters = ParameterSetRow();
+  duckdb::Appender appender(session, "au");
+  appender.AppendRow(
+      duckdb::Value::BLOB(duckdb::const_data_ptr_cast(parameters.data()), parameters.size()));
+  for (const auto& gop : gops) {
+    appender.AppendRow(
+        duckdb::Value::BLOB(duckdb::const_data_ptr_cast(gop.segment.data()), gop.segment.size()));
+  }
+  appender.Close();
+
+  auto result = session.Query("COPY (SELECT data FROM au) TO '" + path + "' (FORMAT mp4, FPS 30)");
+  REQUIRE((!result->HasError()));
+  const auto probe = session.Query("SELECT frame_count FROM video_probe('" + path + "')");
+  REQUIRE((!probe->HasError()));
+  REQUIRE((probe->RowCount() == 1));
+  REQUIRE((probe->Collection().GetValue(0, 0).ToString() == std::to_string(gops.size())));
+}
+
+TEST_CASE("COPY refuses a table that only carries parameter sets", "[mp4_copy]") {
+  const ScratchPath path("/tmp/hyleon_mp4_parameter_only_table.mp4");
+  EngineFixture fixture;
+  auto& session = fixture.Session();
+  REQUIRE((!session.Query("CREATE TABLE au (data BLOB)")->HasError()));
+  const auto parameters = ParameterSetRow();
+  duckdb::Appender appender(session, "au");
+  appender.AppendRow(
+      duckdb::Value::BLOB(duckdb::const_data_ptr_cast(parameters.data()), parameters.size()));
+  appender.Close();
+
+  auto result = session.Query("COPY (SELECT data FROM au) TO '" + path + "' (FORMAT mp4, FPS 30)");
+  REQUIRE((result->HasError()));
+  REQUIRE((result->GetError().find("no access unit was written") != std::string::npos));
 }
 
 TEST_CASE("a copy without a data column is refused", "[mp4_copy]") {
