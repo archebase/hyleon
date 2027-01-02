@@ -18,6 +18,7 @@ std::optional<int64_t> CurrentRoleId(duckdb::ClientContext& context);
 ::hyleon::metadata::MetadataStore& RequireMetadataStore(duckdb::ClientContext& context);
 bool IsSuperuser(duckdb::ClientContext& context);
 void RequireSuperuser(duckdb::ClientContext& context, std::string_view action);
+bool IsAllowedPragmaName(std::string_view raw_name);
 
 std::vector<int64_t> EffectiveRoleIds(::hyleon::metadata::MetadataStore& store, int64_t role_id);
 bool RoleHasPrivilege(::hyleon::metadata::MetadataStore& store, int64_t role_id,

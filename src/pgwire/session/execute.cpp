@@ -65,6 +65,7 @@
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/merge_into_statement.hpp"
+#include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/parser/statement/pragma_statement.hpp"
 #include "duckdb/parser/statement/prepare_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
@@ -414,6 +415,94 @@ bool Session::RejectRewriteFailure(const std::optional<FailureReport>& table_col
   return true;
 }
 
+namespace {
+
+bool SqlContainsCaseInsensitive(std::string_view sql, std::string_view keyword) {
+  if (sql.size() < keyword.size()) {
+    return false;
+  }
+  for (size_t i = 0; i + keyword.size() <= sql.size(); i++) {
+    size_t matched = 0;
+    while (matched < keyword.size()) {
+      char c = sql[i + matched];
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c + ('a' - 'A'));
+      }
+      if (c != keyword[matched]) {
+        break;
+      }
+      matched++;
+    }
+    if (matched == keyword.size()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SqlMayContainPragma(std::string_view sql) {
+  return SqlContainsCaseInsensitive(sql, "pragma") || SqlContainsCaseInsensitive(sql, "import") ||
+         SqlContainsCaseInsensitive(sql, "copy") || SqlContainsCaseInsensitive(sql, "checkpoint");
+}
+
+bool StatementUsesDisallowedPragma(const duckdb::SQLStatement& statement, std::string& denied) {
+  switch (statement.type) {
+    case duckdb::StatementType::PRAGMA_STATEMENT: {
+      const auto& pragma = statement.Cast<duckdb::PragmaStatement>();
+      if (pragma.info != nullptr) {
+        const std::string name = pragma.info->name.GetIdentifierName();
+        if (!hyleon::auth::IsAllowedPragmaName(name)) {
+          denied = name;
+          return true;
+        }
+      }
+      return false;
+    }
+    case duckdb::StatementType::MULTI_STATEMENT: {
+      const auto& multi = statement.Cast<duckdb::MultiStatement>();
+      for (const auto& child : multi.statements) {
+        if (child != nullptr && StatementUsesDisallowedPragma(*child, denied)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case duckdb::StatementType::EXPLAIN_STATEMENT: {
+      const auto& explain = statement.Cast<duckdb::ExplainStatement>();
+      return explain.stmt != nullptr && StatementUsesDisallowedPragma(*explain.stmt, denied);
+    }
+    case duckdb::StatementType::PREPARE_STATEMENT: {
+      const auto& prepare = statement.Cast<duckdb::PrepareStatement>();
+      return prepare.statement != nullptr &&
+             StatementUsesDisallowedPragma(*prepare.statement, denied);
+    }
+    default:
+      return false;
+  }
+}
+
+std::optional<std::string> DisallowedPragmaInSql(duckdb::ClientContext& context,
+                                                 std::string_view sql) {
+  if (!SqlMayContainPragma(sql)) {
+    return std::nullopt;
+  }
+  try {
+    duckdb::Parser parser(context);
+    parser.ParseQuery(std::string(sql));
+    for (const auto& statement : parser.statements) {
+      std::string denied;
+      if (statement != nullptr && StatementUsesDisallowedPragma(*statement, denied)) {
+        return denied;
+      }
+    }
+  } catch (...) {
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+}
+
 bool Session::PrepareStatement(const StatementText& text, Statement& statement, MessageSink& sink) {
   statement.truncate_statement =
       ::hyleon::pgwire::ResolveTruncateStatement(*connection_.context, text.Text());
@@ -450,6 +539,22 @@ bool Session::PrepareStatement(const StatementText& text, Statement& statement, 
       RewritePostgresSql(text.Text(), statement.copy_syntax, scope, &rewrite_failure));
   if (rewrite_failure.has_value()) {
     return RejectRewrite(*rewrite_failure, sink);
+  }
+  if (const auto denied = DisallowedPragmaInSql(*connection_.context, rewritten);
+      denied.has_value()) {
+    bool superuser = false;
+    try {
+      superuser = CopyFileAccessAllowed(*connection_.context);
+    } catch (...) {
+      superuser = options_.superuser;
+    }
+    if (!superuser) {
+      ReportError(
+          hyleon::common::kInsufficientPrivilege,
+          "Permission Error: permission denied: PRAGMA \"" + *denied + "\" requires a superuser",
+          sink);
+      return false;
+    }
   }
   if (!RejectRewriteFailure(table_columns_failure, rewrite_error, sink)) {
     return false;

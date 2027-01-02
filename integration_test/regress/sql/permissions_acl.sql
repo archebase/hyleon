@@ -177,6 +177,12 @@ COPY perm_acl_db.public.events (id, label) FROM STDIN;
 \c - perm_acl_copy_reader
 COPY perm_acl_db.public.events (id, label) FROM STDIN;
 \.
+PRAGMA import_database('/tmp/hyleon-pg-regress/scratch/permissions_acl/missing_import');
+IMPORT DATABASE '/tmp/hyleon-pg-regress/scratch/permissions_acl/missing_import';
+COPY FROM DATABASE perm_acl_db TO perm_acl_copy_target;
+PRAGMA add_parquet_key('k', '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+PRAGMA enable_checkpoint_on_shutdown;
+PRAGMA table_info('perm_acl_db.public.events');
 \c - hyleon
 SELECT count(*) FROM perm_acl_db.public.events WHERE id = 10 AND label = 'from_copy';
 DROP ROLE perm_acl_copy_writer;

@@ -134,6 +134,43 @@ bool IsSensitiveSetting(std::string_view raw_name) {
   return sensitive.contains(name);
 }
 
+bool IsAllowedPragmaName(std::string_view raw_name) {
+  const std::string name = ::hyleon::common::FoldAscii(raw_name);
+  static const std::unordered_set<std::string> allowed = {
+      "collations",
+      "database_list",
+      "database_size",
+      "extension_versions",
+      "functions",
+      "platform",
+      "show",
+      "show_databases",
+      "show_tables",
+      "show_tables_expanded",
+      "storage_info",
+      "table_info",
+      "user_agent",
+      "version",
+      "enable_optimizer",
+      "disable_optimizer",
+      "enable_progress_bar",
+      "disable_progress_bar",
+      "enable_print_progress_bar",
+      "disable_print_progress_bar",
+      "enable_profile",
+      "enable_profiling",
+      "disable_profile",
+      "disable_profiling",
+      "enable_verification",
+      "disable_verification",
+      "verify_parallelism",
+      "disable_verify_parallelism",
+      "enable_object_cache",
+      "disable_object_cache",
+  };
+  return allowed.contains(name);
+}
+
 bool IsExternalTableFunction(const std::string& name) {
   if (name == "glob" || name == "which_secret") {
     return true;
@@ -640,6 +677,17 @@ void AuthorizeOperator(AuthorizationState& state, LogicalOperator& op, SkipTarge
         ThrowStateDenied(state, "operation", 0, "SUPERUSER",
                          "resetting setting \"" + reset.name.GetIdentifierName() +
                              "\" globally requires a superuser");
+      }
+      break;
+    }
+    case LogicalOperatorType::LOGICAL_PRAGMA: {
+      auto& pragma = op.Cast<duckdb::LogicalPragma>();
+      if (pragma.info != nullptr) {
+        const std::string raw_name = pragma.info->function.GetName().GetIdentifierName();
+        if (!IsAllowedPragmaName(raw_name)) {
+          ThrowStateDenied(state, "operation", 0, "SUPERUSER",
+                           "PRAGMA \"" + raw_name + "\" requires a superuser");
+        }
       }
       break;
     }
