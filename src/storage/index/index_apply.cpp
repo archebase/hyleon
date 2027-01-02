@@ -27,6 +27,7 @@
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
+#include "hyleon/common/dag_ids.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
@@ -53,16 +54,6 @@ using ::hyleon::metadata::IndexInfo;
 using ::hyleon::metadata::SchemaInfo;
 using ::hyleon::metadata::TableInfo;
 
-string GeneratePlanIdLocal() {
-  static thread_local std::mt19937_64 rng(std::random_device{}());
-  std::uniform_int_distribution<uint64_t> dist;
-  char buffer[64];
-  std::snprintf(buffer, sizeof(buffer), "%016llx-%016llx",
-                static_cast<unsigned long long>(dist(rng)),
-                static_cast<unsigned long long>(dist(rng)));
-  return buffer;
-}
-
 void SetStringProperty(google::protobuf::Struct* props, const string& key, const string& value) {
   (*props->mutable_fields())[key].set_string_value(value);
 }
@@ -76,7 +67,9 @@ void SetNumberProperty(google::protobuf::Struct* props, const string& key, doubl
 }
 
 ::hyleon::dag::v1::ExchangeSpec MakeGatherExchangeSpec(const string& exchange_id,
-                                                       const string& table_text) {
+                                                       const string& table_text,
+                                                       const string& from_stage,
+                                                       const string& to_stage) {
   ::hyleon::dag::v1::ExchangeSpec spec;
   spec.set_exchange_id(exchange_id);
   spec.set_kind(::hyleon::dag::v1::EXCHANGE_KIND_GATHER);
@@ -84,10 +77,10 @@ void SetNumberProperty(google::protobuf::Struct* props, const string& key, doubl
   spec.set_delivery(::hyleon::dag::v1::EXCHANGE_DELIVERY_MATERIALIZE);
   spec.set_barrier(true);
   spec.set_transport(::hyleon::dag::v1::EXCHANGE_TRANSPORT_ARROW_FLIGHT);
-  spec.set_from_stage("stage_1");
-  spec.set_to_stage("stage_2");
+  spec.set_from_stage(from_stage);
+  spec.set_to_stage(to_stage);
   auto* destination = spec.add_destinations();
-  destination->set_stage_id("stage_2");
+  destination->set_stage_id(to_stage);
   destination->set_task_index(0);
   destination->set_partition_index(0);
   (void)table_text;
@@ -531,34 +524,37 @@ ServerlessIndexPlanBuild BuildServerlessIndexPlan(ClientContext& context,
   spec.set_base_dataset_version(lance_dataset_version(dataset.Handle()));
 
   auto& plan = build.plan;
-  const string plan_id = GeneratePlanIdLocal();
+  const string query_id = ::hyleon::common::GenerateQueryId();
+  const string plan_id = ::hyleon::common::PlanIdForQuery(query_id);
+  const string stage1_id = ::hyleon::common::StageIdForQuery(query_id, 1);
+  const string stage2_id = ::hyleon::common::StageIdForQuery(query_id, 2);
+  const string exchange_id = ::hyleon::common::ExchangeIdForQuery(query_id, 1);
+  const string local_exchange_id = ::hyleon::common::ExchangeIdForQuery(query_id, 0);
   plan.set_plan_id(plan_id);
   plan.set_plan_kind(::hyleon::dag::v1::PLAN_KIND_ADD_INDEX);
   plan.set_scenario_spec_type_url("type.googleapis.com/hyleon.scenario.add_index.v1.AddIndexPlanSpec");
   spec.SerializeToString(plan.mutable_scenario_spec());
   const string table_text = bind_data.catalog + "." + bind_data.schema + "." + bind_data.table;
-  const string plan_suffix =
-      plan_id.substr(0, 8) + plan_id.substr(plan_id.size() > 4 ? plan_id.size() - 4 : 0);
-  const string exchange_id = "ex_0_" + plan_suffix;
-  const auto exchange_spec = MakeGatherExchangeSpec(exchange_id, table_text);
+  const auto exchange_spec =
+      MakeGatherExchangeSpec(exchange_id, table_text, stage1_id, stage2_id);
 
   auto* stage1 = plan.add_stages();
   stage1->set_plan_id(plan_id);
-  stage1->set_stage_id("stage_1");
+  stage1->set_stage_id(stage1_id);
   stage1->set_stage_no(1);
   stage1->set_plan_kind(::hyleon::dag::v1::PLAN_KIND_ADD_INDEX);
   stage1->set_stage_kind(::hyleon::dag::v1::STAGE_KIND_EXECUTE);
   stage1->set_name("build_index_fragments");
   {
     auto* local = stage1->add_inputs();
-    local->set_exchange_id("frag_" + plan_suffix);
+    local->set_exchange_id(local_exchange_id);
     local->set_kind(::hyleon::dag::v1::EXCHANGE_KIND_LOCAL);
     local->mutable_partitioning()->set_type(::hyleon::dag::v1::PARTITIONING_FRAGMENT);
     local->mutable_partitioning()->add_expressions("fragment_id");
     local->set_delivery(::hyleon::dag::v1::EXCHANGE_DELIVERY_STREAM);
     local->set_barrier(false);
-    local->set_from_stage("stage_1");
-    local->set_to_stage("stage_1");
+    local->set_from_stage(stage1_id);
+    local->set_to_stage(stage1_id);
   }
   *stage1->add_outputs() = exchange_spec;
   {
@@ -593,12 +589,14 @@ ServerlessIndexPlanBuild BuildServerlessIndexPlan(ClientContext& context,
     edge2->set_to("op_fragment_source");
   }
   vector<string> fragment_task_ids;
+  uint32_t task_no = 0;
   ForEachJSONArrayItem(fragment_doc.Root(), [&](duckdb_yyjson::yyjson_val* item) {
     const auto fragment_id = TryReadJSONInt64(JSONField(item, "fragment_id"));
     if (!fragment_id.has_value() || *fragment_id < 0) {
       throw IOException("Fragment list contains an invalid fragment_id");
     }
-    const string task_id = "stage_1_f" + std::to_string(*fragment_id) + "_" + plan_suffix;
+    const string task_id =
+        ::hyleon::common::TaskIdForStage(stage1_id, ++task_no);
     fragment_task_ids.push_back(task_id);
     auto* task = stage1->add_tasks();
     task->set_task_id(task_id);
@@ -615,12 +613,12 @@ ServerlessIndexPlanBuild BuildServerlessIndexPlan(ClientContext& context,
 
   auto* stage2 = plan.add_stages();
   stage2->set_plan_id(plan_id);
-  stage2->set_stage_id("stage_2");
+  stage2->set_stage_id(stage2_id);
   stage2->set_stage_no(2);
   stage2->set_plan_kind(::hyleon::dag::v1::PLAN_KIND_ADD_INDEX);
   stage2->set_stage_kind(::hyleon::dag::v1::STAGE_KIND_FINALIZE);
   stage2->set_name("finalize_index");
-  stage2->add_depends_on_stage_ids("stage_1");
+  stage2->add_depends_on_stage_ids(stage1_id);
   *stage2->add_inputs() = exchange_spec;
   {
     auto* dag = stage2->mutable_operator_dag();
@@ -639,13 +637,13 @@ ServerlessIndexPlanBuild BuildServerlessIndexPlan(ClientContext& context,
     SetStringProperty(reader->mutable_properties(), "kind", "GATHER");
     SetStringProperty(reader->mutable_properties(), "partitioning", "UNPARTITIONED");
     SetStringProperty(reader->mutable_properties(), "transport", "arrow_flight");
-    SetStringProperty(reader->mutable_properties(), "from_stage", "stage_1");
+    SetStringProperty(reader->mutable_properties(), "from_stage", stage1_id);
     auto* edge = dag->add_edges();
     edge->set_from("op_index_finalize");
     edge->set_to("op_exchange_reader");
   }
   auto* finalize_task = stage2->add_tasks();
-  finalize_task->set_task_id("stage_2_finalize_" + plan_suffix);
+  finalize_task->set_task_id(::hyleon::common::TaskIdForStage(stage2_id, 1));
   finalize_task->set_operator_name("LanceIndexFinalize");
   ::hyleon::scenario::add_index::v1::FinalizeIndexTaskParams finalize_params;
   *finalize_params.mutable_spec() = spec;

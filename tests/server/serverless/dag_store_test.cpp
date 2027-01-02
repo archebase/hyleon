@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "hyleon/common/dag_ids.hpp"
 #include "hyleon/server/dag_store.hpp"
 
 #include <libpq-fe.h>
@@ -223,4 +224,73 @@ TEST_CASE("DagStore persists minimal query plan stage task and exchange state",
   REQUIRE((observedExchanges[0].kind == "GATHER"));
   REQUIRE((observedExchanges[0].partitioning == "UNPARTITIONED"));
   REQUIRE((observedExchanges[0].transport == "arrow_flight"));
+}
+
+TEST_CASE("DagStore derives short hierarchical IDs from builder plan IDs", "[dag_store]") {
+  const std::string dsn = TestDsn();
+  if (dsn.empty()) {
+    WARN("set HYLEON_METADATA_TEST_DSN to exercise the PostgreSQL DAG store");
+    return;
+  }
+  const std::string suffix =
+      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  TestSchema schema(dsn, "dag_store_ids_" + suffix);
+  DagStore store(schema.Dsn());
+  store.Initialize();
+  const std::string query = hyleon::common::GenerateQueryId();
+  const std::string plan_id = hyleon::common::PlanIdForQuery(query);
+  const std::string stage1 = hyleon::common::StageIdForQuery(query, 1);
+  const std::string stage2 = hyleon::common::StageIdForQuery(query, 2);
+  const std::string task1 = hyleon::common::TaskIdForStage(stage1, 1);
+  const std::string task2 = hyleon::common::TaskIdForStage(stage2, 1);
+  const std::string exchange = hyleon::common::ExchangeIdForQuery(query, 1);
+  DistributedPlan plan;
+  plan.set_plan_id(plan_id);
+  auto* s1 = plan.add_stages();
+  s1->set_plan_id(plan_id);
+  s1->set_stage_id(stage1);
+  s1->set_stage_no(1);
+  s1->set_stage_kind(STAGE_KIND_EXECUTE);
+  auto* spec = s1->add_outputs();
+  spec->set_exchange_id(exchange);
+  spec->set_kind(EXCHANGE_KIND_GATHER);
+  spec->set_from_stage(stage1);
+  spec->set_to_stage(stage2);
+  auto* t1 = s1->add_tasks();
+  t1->set_task_id(task1);
+  t1->set_operator_name("LanceIndexBuild");
+  auto* s2 = plan.add_stages();
+  s2->set_plan_id(plan_id);
+  s2->set_stage_id(stage2);
+  s2->set_stage_no(2);
+  s2->set_stage_kind(STAGE_KIND_FINALIZE);
+  s2->add_depends_on_stage_ids(stage1);
+  *s2->add_inputs() = *spec;
+  auto* t2 = s2->add_tasks();
+  t2->set_task_id(task2);
+  t2->set_operator_name("LanceIndexFinalize");
+  hyleon::dag::PlanSubmitRequest request;
+  request.command = "CREATE INDEX";
+  request.sql_text = "CREATE INDEX test_idx ON public.events USING BTREE (id)";
+  plan.SerializeToString(&request.plan_proto);
+  const std::string query_id = store.CreatePlan(request, request.plan_proto);
+  REQUIRE((query_id == query));
+  REQUIRE((query_id.size() == 12));
+  auto status = store.GetQueryStatus(query_id);
+  REQUIRE((status.has_value()));
+  REQUIRE((status->plan_id == plan_id));
+  auto stages = store.ListStages(plan_id);
+  REQUIRE((stages.size() == 2));
+  REQUIRE((stages[0].stage_id == stage1));
+  REQUIRE((stages[0].depends_on_stage_ids.empty()));
+  REQUIRE((stages[1].depends_on_stage_ids.size() == 1));
+  REQUIRE((stages[1].depends_on_stage_ids[0] == stage1));
+  auto tasks = store.ListTasks(plan_id);
+  REQUIRE((tasks.size() == 2));
+  REQUIRE((tasks[0].query_id == query));
+  REQUIRE((tasks[0].task_id == task1));
+  REQUIRE((tasks[1].task_id == task2));
+  auto exchanges = store.ListExchanges(plan_id);
+  REQUIRE((exchanges.size() == 1));
+  REQUIRE((exchanges[0].exchange_id == exchange));
 }

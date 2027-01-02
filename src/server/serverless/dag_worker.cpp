@@ -115,8 +115,9 @@ void DagWorker::Run() {
       result.set_error_message("invalid task payload protobuf");
     } else {
       payload.set_attempt(static_cast<uint32_t>(task->attempt));
-      std::cerr << "hyleon-worker: running task=" << task->task_id
-                << " stage=" << task->stage_id << " operator=" << task->operator_name
+      std::cerr << "hyleon-worker: running query=" << task->query_id
+                << " plan=" << task->plan_id << " stage=" << task->stage_id
+                << " task=" << task->task_id << " operator=" << task->operator_name
                 << " attempt=" << task->attempt << '\n';
       try {
         std::unique_ptr<duckdb::Connection> connection = connection_factory_();
@@ -140,15 +141,19 @@ void DagWorker::Run() {
     try {
       const bool committed = store.CommitTaskResult(*task, result);
       if (!committed) {
-        std::cerr << "hyleon-worker: stale or cancelled task result " << task->task_id << '\n';
+        std::cerr << "hyleon-worker: stale or cancelled query=" << task->query_id
+                  << " plan=" << task->plan_id << " stage=" << task->stage_id
+                  << " task=" << task->task_id << '\n';
       }
-      std::cerr << "hyleon-worker: finished task=" << task->task_id
-                << " ok=" << (result.ok() ? "true" : "false");
+      std::cerr << "hyleon-worker: finished query=" << task->query_id
+                << " plan=" << task->plan_id << " stage=" << task->stage_id
+                << " task=" << task->task_id << " ok=" << (result.ok() ? "true" : "false");
       if (!result.ok()) std::cerr << " error=" << result.error_message();
       std::cerr << '\n';
     } catch (const std::exception& error) {
-      std::cerr << "hyleon-worker: commit error for " << task->task_id << ": "
-                << error.what() << '\n';
+      std::cerr << "hyleon-worker: commit error query=" << task->query_id
+                << " plan=" << task->plan_id << " stage=" << task->stage_id
+                << " task=" << task->task_id << ": " << error.what() << '\n';
     }
   }
   exchange.Stop();

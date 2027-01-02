@@ -1,6 +1,7 @@
 #include "hyleon/server/dag_store.hpp"
 
 #include "hyleon/dag/plan_renderer.hpp"
+#include "hyleon/common/dag_ids.hpp"
 
 #include <libpq-fe.h>
 
@@ -114,17 +115,6 @@ std::string StageKindName(hyleon::dag::v1::StageKind kind) {
     case hyleon::dag::v1::STAGE_KIND_FINALIZE: return "FINALIZE";
     default: return "UNSPECIFIED";
   }
-}
-
-std::string GenerateUuid() {
-  static thread_local std::mt19937_64 rng(std::random_device{}());
-  std::uniform_int_distribution<uint64_t> uint64_dist;
-  const uint64_t a = uint64_dist(rng);
-  const uint64_t b = uint64_dist(rng);
-  char buffer[64];
-  std::snprintf(buffer, sizeof(buffer), "%016llx-%016llx",
-                static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
-  return buffer;
 }
 
 DagTaskRecord ReadTaskRow(const PGresult* result, int row) {
@@ -377,9 +367,15 @@ std::string DagStore::CreatePlan(const hyleon::dag::PlanSubmitRequest& request,
   if (!plan.ParseFromString(plan_proto)) {
     throw DagStoreError("could not parse DistributedPlan protobuf");
   }
-  const std::string query_id = GenerateUuid();
-  const std::string plan_id = plan.plan_id().empty() ? GenerateUuid() : plan.plan_id();
-  if (plan.plan_id().empty()) plan.set_plan_id(plan_id);
+  std::string plan_id = plan.plan_id();
+  std::string query_id = ::hyleon::common::QueryIdFromPlanId(plan_id);
+  if (query_id.empty()) {
+    query_id = ::hyleon::common::GenerateQueryId();
+    if (plan_id.empty()) {
+      plan_id = ::hyleon::common::PlanIdForQuery(query_id);
+      plan.set_plan_id(plan_id);
+    }
+  }
   std::string final_plan_proto;
   plan.SerializeToString(&final_plan_proto);
   const std::string plan_hex = HexEncode(final_plan_proto);

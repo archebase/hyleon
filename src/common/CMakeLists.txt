@@ -1,4 +1,4 @@
-add_library(hyleon_common STATIC errors.cpp dag_submit.cpp)
+add_library(hyleon_common STATIC errors.cpp dag_submit.cpp dag_ids.cpp)
 target_include_directories(hyleon_common PUBLIC
                            "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
                            "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/vendor/duckdb/third_party/yyjson/include>")

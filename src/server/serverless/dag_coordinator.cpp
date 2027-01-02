@@ -82,7 +82,9 @@ void DagCoordinator::ReconcilePods() {
     try {
       (void)store_.RequeueTask(task.task_id, task.attempt, task.worker_pod);
     } catch (const std::exception& error) {
-      std::cerr << "hyleon-dag: requeue task " << task.task_id << ": " << error.what() << '\n';
+      std::cerr << "hyleon-dag: requeue query=" << task.query_id << " plan=" << task.plan_id
+                << " stage=" << task.stage_id << " task=" << task.task_id << ": "
+                << error.what() << '\n';
     }
   }
   for (const auto& name : dead) {
@@ -335,7 +337,8 @@ void DagCoordinator::Reconcile() {
     try {
       SchedulePlan(plan_record);
     } catch (const std::exception& error) {
-      std::cerr << "hyleon-dag: schedule plan " << plan_record.plan_id << ": " << error.what() << '\n';
+      std::cerr << "hyleon-dag: schedule query=" << plan_record.query_id
+                << " plan=" << plan_record.plan_id << ": " << error.what() << '\n';
       try {
         store_.UpdatePlanState(plan_record.plan_id, "FAILED", "");
         store_.UpdateQueryState(plan_record.query_id, "FAILED", "", 0, "", "XX000", error.what());
