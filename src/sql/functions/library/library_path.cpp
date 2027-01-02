@@ -94,10 +94,17 @@ std::string ResolveLibraryPath(ClientContext& context, const std::string& declar
     }
     const std::string candidate =
         hyleon::storage::JoinStoragePath(search_path, declared + kExtensionSuffix);
-    if (!std::filesystem::exists(candidate)) {
+    const auto canonical_candidate = CanonicalLibraryPath(candidate);
+    if (!IsInside(search_path, canonical_candidate)) {
+      throw PermissionException(
+          "the function library %s is outside dynamic_library_path; this server only loads "
+          "libraries that live in %s",
+          canonical_candidate, search_path.empty() ? std::string("(unset)") : search_path);
+    }
+    if (!std::filesystem::exists(canonical_candidate)) {
       throw IOException("cannot find the function library %s in %s", declared, search_path);
     }
-    return CanonicalLibraryPath(candidate);
+    return canonical_candidate;
   }
   const std::string candidate = std::filesystem::path(declared).is_absolute()
                                     ? declared

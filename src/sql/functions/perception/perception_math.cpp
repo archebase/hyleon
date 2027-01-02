@@ -73,8 +73,13 @@ DepthValidStatsValue DepthValidStats(const ImageValue& depth, int64_t min_mm, in
       continue;
     }
     valid++;
-    const bool first_in_row = index % static_cast<idx_t>(depth.width) == 0;
-    const auto neighbour = first_in_row ? 0 : static_cast<int64_t>(view.Sample(index - 1));
+    const auto x = index % static_cast<idx_t>(depth.width);
+    const auto y = index / static_cast<idx_t>(depth.width);
+    if (x == 0 && y == 0) {
+      continue;
+    }
+    const auto neighbour_index = x > 0 ? index - 1 : index - static_cast<idx_t>(depth.width);
+    const auto neighbour = static_cast<int64_t>(view.Sample(neighbour_index));
     if (neighbour == 0 || std::abs(static_cast<double>(value - neighbour)) > discontinuity) {
       edges++;
     }
@@ -99,6 +104,13 @@ double CameraReprojectionError(const std::vector<double>& kp2d, const std::vecto
         kp3d.size() / 3);
   }
   const auto intrinsics = ReadPinholeIntrinsics(camera.k);
+  RequireFiniteValue(intrinsics.focal_x, "camera focal length");
+  RequireFiniteValue(intrinsics.focal_y, "camera focal length");
+  RequireFiniteValue(intrinsics.center_x, "camera principal point");
+  RequireFiniteValue(intrinsics.center_y, "camera principal point");
+  if (intrinsics.focal_x == 0 || intrinsics.focal_y == 0) {
+    throw InvalidInputException("camera focal length must not be zero");
+  }
   const auto points = kp3d.size() / 3;
   if (points == 0) {
     throw InvalidInputException("there is no keypoint to reproject");

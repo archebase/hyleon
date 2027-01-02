@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "catch.hpp"
@@ -55,6 +56,29 @@ TEST_CASE("valid stats count zeros, in-range values and discontinuities", "[perc
   REQUIRE((stats.zero_ratio == 0.25));
   REQUIRE((stats.valid_ratio == 0.5));
   REQUIRE((stats.edge_density == 0.5));
+}
+
+TEST_CASE("a constant multi-row depth frame has no edges at row starts", "[perception_math]") {
+  const std::array<uint16_t, 4> samples = {1000, 1000, 1000, 1000};
+  auto stats = DepthValidStats(Mono16Frame(2, 2, 4, samples), 1, 10000);
+  REQUIRE((stats.zero_ratio == 0.0));
+  REQUIRE((stats.valid_ratio == 1.0));
+  REQUIRE((stats.edge_density == 0.0));
+
+  const std::array<uint16_t, 1> single = {1000};
+  stats = DepthValidStats(Mono16Frame(1, 1, 2, single), 1, 10000);
+  REQUIRE((stats.valid_ratio == 1.0));
+  REQUIRE((stats.edge_density == 0.0));
+}
+
+TEST_CASE("a reprojection with invalid camera intrinsics is refused", "[perception_math]") {
+  const std::vector<double> kp3d = {0.0, 0.0, 1.0};
+  const std::vector<double> kp2d = {2.0, 2.0};
+  auto camera = PinholeCamera(0.0, 2.0, 2.0);
+  REQUIRE_THROWS_AS(CameraReprojectionError(kp2d, kp3d, camera), InvalidInputException);
+  camera = PinholeCamera(100.0, 2.0, 2.0);
+  camera.k[2] = std::numeric_limits<double>::quiet_NaN();
+  REQUIRE_THROWS_AS(CameraReprojectionError(kp2d, kp3d, camera), InvalidInputException);
 }
 
 TEST_CASE("a reprojection mismatch in point counts is refused", "[perception_math]") {

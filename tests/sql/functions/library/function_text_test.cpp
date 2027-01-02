@@ -222,6 +222,25 @@ TEST_CASE("a library path outside the dynamic library search path is refused", "
       duckdb::PermissionException);
 }
 
+TEST_CASE("a bare library name cannot escape the search path through a symlink",
+          "[function_text]") {
+  ::hyleon::testing::EngineFixture fixture;
+  auto& session = fixture.Session();
+  const ::hyleon::testing::ScratchPath directory("/tmp/hyleon_function_text_library_symlink");
+  const auto& base = static_cast<const std::string&>(directory);
+  const auto libraries = base + "/libraries";
+  const auto outside = base + "/outside";
+  std::filesystem::create_directories(libraries);
+  std::filesystem::create_directories(outside);
+  ::hyleon::testing::WriteFile(outside + "/escape.duckdb_extension", "hyleon");
+  std::filesystem::create_symlink(outside + "/escape.duckdb_extension",
+                                  libraries + "/escape.duckdb_extension");
+  REQUIRE((!session.Query("SET hyleon_dynamic_library_path = '" + libraries + "'")->HasError()));
+
+  REQUIRE_THROWS_AS(hyleon::sql::ResolveLibraryPath(*session.context, "escape"),
+                    duckdb::PermissionException);
+}
+
 TEST_CASE("the same library file has one resolved path however it is written", "[function_text]") {
   ::hyleon::testing::EngineFixture fixture;
   auto& session = fixture.Session();
