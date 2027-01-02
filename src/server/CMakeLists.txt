@@ -14,6 +14,7 @@ set(HYLEON_SERVERLESS_SOURCES
     serverless/dag_coordinator.cpp
     serverless/dag_store.cpp
     serverless/dag_worker.cpp
+    serverless/exchange_service.cpp
     serverless/pod_client.cpp
     serverless/task_handler.cpp
     serverless/task_store.cpp
@@ -24,7 +25,7 @@ add_library(hyleon_serverless STATIC ${HYLEON_SERVERLESS_SOURCES})
 target_include_directories(hyleon_serverless
     PUBLIC "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/serverless")
-target_link_libraries(hyleon_serverless PUBLIC hyleon_common hyleon_dag_core PRIVATE CURL::libcurl)
+target_link_libraries(hyleon_serverless PUBLIC hyleon_common hyleon_dag_core hyleon_exchange_proto PRIVATE CURL::libcurl)
 hyleon_link_static_libpq(hyleon_serverless)
 hyleon_instrument(hyleon_serverless)
 hyleon_require_clean_compile(hyleon_serverless)

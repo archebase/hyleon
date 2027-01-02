@@ -1,5 +1,7 @@
 #include "hyleon/server/dag_store.hpp"
 
+#include "hyleon/dag/plan_renderer.hpp"
+
 #include <libpq-fe.h>
 
 #include <algorithm>
@@ -7,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iomanip>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -49,52 +53,6 @@ std::string HexDecode(std::string_view value) {
     decoded.push_back(static_cast<char>((static_cast<unsigned>(high) << 4U) | static_cast<unsigned>(low)));
   }
   return decoded;
-}
-
-std::string ArrayLiteral(const std::vector<std::string>& values) {
-  if (values.empty()) return "{}";
-  std::string out = "{";
-  for (std::size_t i = 0; i < values.size(); ++i) {
-    if (i != 0) out.push_back(',');
-    out.push_back('"');
-    for (const char ch : values[i]) {
-      if (ch == '"' || ch == '\\') out.push_back('\\');
-      out.push_back(ch);
-    }
-    out.push_back('"');
-  }
-  out.push_back('}');
-  return out;
-}
-
-std::vector<std::string> ParseArray(std::string_view value) {
-  std::vector<std::string> out;
-  if (value.empty() || value == "{}") return out;
-  if (value.front() == '{') value.remove_prefix(1);
-  if (!value.empty() && value.back() == '}') value.remove_suffix(1);
-  std::string current;
-  bool quoted = false;
-  for (std::size_t i = 0; i < value.size(); ++i) {
-    const char ch = value[i];
-    if (quoted) {
-      if (ch == '\\' && i + 1 < value.size()) {
-        current.push_back(value[++i]);
-      } else if (ch == '"') {
-        quoted = false;
-      } else {
-        current.push_back(ch);
-      }
-    } else if (ch == '"') {
-      quoted = true;
-    } else if (ch == ',') {
-      out.push_back(current);
-      current.clear();
-    } else {
-      current.push_back(ch);
-    }
-  }
-  if (!current.empty() || !value.empty()) out.push_back(current);
-  return out;
 }
 
 std::string Column(const PGresult* result, int row, const char* name) {
@@ -191,6 +149,51 @@ DagTaskRecord ReadTaskRow(const PGresult* result, int row) {
   return task;
 }
 
+constexpr const char* kQueryColumns =
+    "SELECT query_id, plan_id, plan_kind, execution_mode, state, command, sql_text, user_name, "
+    "session_id, pg_backend_pid, COALESCE(current_stage,'') AS current_stage, stage_count, "
+    "tasks_total, tasks_done, table_id, base_dataset_version, base_tsn, "
+    "scenario_spec_type_url, scenario_spec_proto, plan_proto, "
+    "COALESCE(metrics_json,'') AS metrics_json, "
+    "COALESCE(error_sqlstate,'') AS error_sqlstate, "
+    "COALESCE(error_message,'') AS error_message, "
+    "COALESCE(created_at::text,'') AS created_at, "
+    "COALESCE(started_at::text,'') AS started_at, "
+    "COALESCE(finished_at::text,'') AS finished_at "
+    ", COALESCE(EXTRACT(EPOCH FROM (COALESCE(finished_at, now()) - started_at))*1000, 0) AS duration_ms "
+    "FROM hyleon_query ";
+
+DagQueryRecord ReadQueryRow(const PGresult* result, int row) {
+  DagQueryRecord query;
+  query.query_id = Column(result, row, "query_id");
+  query.plan_id = Column(result, row, "plan_id");
+  query.plan_kind = Column(result, row, "plan_kind");
+  query.execution_mode = Column(result, row, "execution_mode");
+  query.state = Column(result, row, "state");
+  query.command = Column(result, row, "command");
+  query.sql_text = Column(result, row, "sql_text");
+  query.user_name = Column(result, row, "user_name");
+  query.session_id = Column(result, row, "session_id");
+  query.pg_backend_pid = std::stoi(Column(result, row, "pg_backend_pid"));
+  query.current_stage = Column(result, row, "current_stage");
+  query.stage_count = std::stoi(Column(result, row, "stage_count"));
+  query.tasks_total = std::stoi(Column(result, row, "tasks_total"));
+  query.tasks_done = std::stoi(Column(result, row, "tasks_done"));
+  query.table_id = std::stoll(Column(result, row, "table_id"));
+  query.base_dataset_version = std::stoll(Column(result, row, "base_dataset_version"));
+  query.base_tsn = std::stoll(Column(result, row, "base_tsn"));
+  query.scenario_spec_type_url = Column(result, row, "scenario_spec_type_url");
+  query.scenario_spec_proto = SqlBytes(result, row, "scenario_spec_proto");
+  query.plan_proto = SqlBytes(result, row, "plan_proto");
+  query.metrics_json = Column(result, row, "metrics_json");
+  query.error_sqlstate = Column(result, row, "error_sqlstate");
+  query.error_message = Column(result, row, "error_message");
+  query.created_at = Column(result, row, "created_at");
+  query.started_at = Column(result, row, "started_at");
+  query.finished_at = Column(result, row, "finished_at");
+  return query;
+}
+
 }
 
 struct DagStore::Impl {
@@ -250,10 +253,28 @@ DagStore::~DagStore() {
 
 void DagStore::Initialize() {
   const std::lock_guard lock(impl_->mutex);
+  impl_->Exec(
+      "CREATE TABLE IF NOT EXISTS hyleon_dag_schema_version ("
+      "version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+      "create DAG schema version table");
+  PgResult version = impl_->Query(
+      "SELECT count(*) AS n FROM hyleon_dag_schema_version WHERE version=2",
+      "read DAG schema version");
+  if (std::stoll(Column(version.Get(), 0, "n")) == 0) {
+    impl_->Exec(
+        "DROP VIEW IF EXISTS hyleon_query_status;"
+        "DROP VIEW IF EXISTS hyleon_query_stages;"
+        "DROP VIEW IF EXISTS hyleon_query_tasks;"
+        "DROP VIEW IF EXISTS hyleon_query_exchanges;"
+        "DROP TABLE IF EXISTS hyleon_query, hyleon_dag_plan, hyleon_dag_stage, hyleon_dag_task, "
+        "hyleon_dag_exchange, hyleon_dag_exchange_endpoint",
+        "drop pre-ablation DAG metadata tables");
+  }
   const char* const sql = R"SQL(
 CREATE TABLE IF NOT EXISTS hyleon_query (
   query_id TEXT PRIMARY KEY,
-  plan_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL UNIQUE,
+  plan_kind TEXT NOT NULL,
   execution_mode TEXT NOT NULL DEFAULT 'distributed',
   state TEXT NOT NULL,
   command TEXT NOT NULL DEFAULT '',
@@ -261,31 +282,19 @@ CREATE TABLE IF NOT EXISTS hyleon_query (
   user_name TEXT NOT NULL DEFAULT '',
   session_id TEXT NOT NULL DEFAULT '',
   pg_backend_pid INTEGER NOT NULL DEFAULT 0,
-  cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
   current_stage TEXT,
   stage_count INTEGER NOT NULL DEFAULT 0,
   tasks_total INTEGER NOT NULL DEFAULT 0,
   tasks_done INTEGER NOT NULL DEFAULT 0,
-  metrics_json TEXT,
-  error_sqlstate TEXT,
-  error_message TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  started_at TIMESTAMPTZ,
-  finished_at TIMESTAMPTZ
-);
-CREATE TABLE IF NOT EXISTS hyleon_dag_plan (
-  plan_id TEXT PRIMARY KEY,
-  query_id TEXT NOT NULL,
-  plan_kind TEXT NOT NULL,
-  state TEXT NOT NULL,
   table_id BIGINT NOT NULL DEFAULT 0,
   base_dataset_version BIGINT NOT NULL DEFAULT 0,
   base_tsn BIGINT NOT NULL DEFAULT 0,
-  execution_mode TEXT NOT NULL DEFAULT 'distributed',
   scenario_spec_type_url TEXT NOT NULL DEFAULT '',
   scenario_spec_proto BYTEA,
   plan_proto BYTEA NOT NULL,
   metrics_json TEXT,
+  error_sqlstate TEXT,
+  error_message TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   started_at TIMESTAMPTZ,
   finished_at TIMESTAMPTZ,
@@ -299,11 +308,6 @@ CREATE TABLE IF NOT EXISTS hyleon_dag_stage (
   name TEXT NOT NULL,
   state TEXT NOT NULL,
   task_count INTEGER NOT NULL DEFAULT 0,
-  depends_on_stage_ids TEXT[] NOT NULL DEFAULT '{}',
-  input_exchange_proto BYTEA,
-  output_exchange_proto BYTEA,
-  operator_dag_proto BYTEA,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   ready_at TIMESTAMPTZ,
   started_at TIMESTAMPTZ,
   finished_at TIMESTAMPTZ,
@@ -339,10 +343,7 @@ CREATE TABLE IF NOT EXISTS hyleon_dag_exchange (
   plan_id TEXT NOT NULL,
   from_stage TEXT NOT NULL,
   to_stage TEXT NOT NULL,
-  spec_proto BYTEA NOT NULL,
   state TEXT NOT NULL,
-  writer_tasks TEXT[] NOT NULL DEFAULT '{}',
-  reader_tasks TEXT[] NOT NULL DEFAULT '{}',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   writer_ready_at TIMESTAMPTZ,
   consumed_at TIMESTAMPTZ,
@@ -362,38 +363,11 @@ CREATE TABLE IF NOT EXISTS hyleon_dag_exchange_endpoint (
   expires_at TIMESTAMPTZ,
   PRIMARY KEY (exchange_id, writer_task_id, attempt)
 );
-DROP VIEW IF EXISTS hyleon_query_status;
-DROP VIEW IF EXISTS hyleon_query_stages;
-DROP VIEW IF EXISTS hyleon_query_tasks;
-DROP VIEW IF EXISTS hyleon_query_exchanges;
-CREATE VIEW hyleon_query_status AS
-SELECT q.query_id, q.plan_id, q.state, q.command, q.current_stage, q.stage_count,
-       q.tasks_total, q.tasks_done,
-       q.created_at, q.started_at, q.finished_at,
-       EXTRACT(EPOCH FROM (COALESCE(q.finished_at, now()) - q.started_at)) * 1000 AS duration_ms,
-       q.error_sqlstate, q.error_message, p.plan_kind, p.table_id
-FROM hyleon_query q JOIN hyleon_dag_plan p ON p.plan_id = q.plan_id;
-CREATE VIEW hyleon_query_stages AS
-SELECT p.query_id, s.plan_id, s.stage_id, s.stage_no, s.kind, s.name, s.state, s.task_count,
-       s.depends_on_stage_ids, s.created_at, s.ready_at, s.started_at, s.finished_at,
-       EXTRACT(EPOCH FROM (s.finished_at - s.started_at)) * 1000 AS execution_ms,
-       EXTRACT(EPOCH FROM (s.finished_at - s.ready_at)) * 1000 AS elapsed_ms
-FROM hyleon_dag_stage s JOIN hyleon_dag_plan p ON p.plan_id = s.plan_id;
-CREATE VIEW hyleon_query_tasks AS
-SELECT t.task_id, t.query_id, t.plan_id, t.stage_id, t.operator_name, t.partition_key, t.state,
-       t.attempt, t.worker_pod, t.rows_processed, t.bytes_written, t.created_at, t.queued_at,
-       t.started_at, t.finished_at,
-       EXTRACT(EPOCH FROM (t.finished_at - t.started_at)) * 1000 AS duration_ms,
-       t.error_sqlstate, t.error_message
-FROM hyleon_dag_task t;
-CREATE VIEW hyleon_query_exchanges AS
-SELECT x.exchange_id, p.query_id, x.plan_id, x.from_stage, x.to_stage, x.state, x.created_at,
-       x.writer_ready_at, x.consumed_at,
-       EXTRACT(EPOCH FROM (x.writer_ready_at - x.created_at)) * 1000 AS writer_ready_ms,
-       EXTRACT(EPOCH FROM (x.consumed_at - x.writer_ready_at)) * 1000 AS consume_ms
-FROM hyleon_dag_exchange x JOIN hyleon_dag_plan p ON p.plan_id = x.plan_id;
 )SQL";
   impl_->Exec(sql, "initialize DAG metadata tables");
+  impl_->Exec(
+      "INSERT INTO hyleon_dag_schema_version(version) VALUES(2) ON CONFLICT (version) DO NOTHING",
+      "record DAG schema version");
 }
 
 std::string DagStore::CreatePlan(const hyleon::dag::PlanSubmitRequest& request,
@@ -408,8 +382,8 @@ std::string DagStore::CreatePlan(const hyleon::dag::PlanSubmitRequest& request,
   if (plan.plan_id().empty()) plan.set_plan_id(plan_id);
   std::string final_plan_proto;
   plan.SerializeToString(&final_plan_proto);
-  const std::string query_bytes_hex = HexEncode(final_plan_proto);
-  const std::string scenario_bytes_hex = HexEncode(plan.scenario_spec());
+  const std::string plan_hex = HexEncode(final_plan_proto);
+  const std::string scenario_hex = HexEncode(plan.scenario_spec());
   int total_tasks = 0;
   for (const auto& stage : plan.stages()) total_tasks += static_cast<int>(stage.tasks_size());
   const std::string stage_count = std::to_string(plan.stages_size());
@@ -419,57 +393,35 @@ std::string DagStore::CreatePlan(const hyleon::dag::PlanSubmitRequest& request,
   const std::string base_tsn = std::to_string(request.base_tsn);
   const std::string pid = std::to_string(request.pg_backend_pid);
   const std::string plan_kind = PlanKindName(plan.plan_kind());
-  const std::string plan_kind_const = plan_kind;
 
   impl_->Exec("BEGIN", "begin create plan");
   try {
     {
       const std::vector<const char*> v = {
-          query_id.c_str(), plan_id.c_str(), "distributed", "RUNNING", request.command.c_str(),
-          request.sql_text.c_str(), request.user_name.c_str(), request.session_id.c_str(),
-          pid.c_str(), stage_count.c_str(), total_tasks_text.c_str()};
+          query_id.c_str(), plan_id.c_str(), plan_kind.c_str(), "distributed", "RUNNING",
+          request.command.c_str(), request.sql_text.c_str(), request.user_name.c_str(),
+          request.session_id.c_str(), pid.c_str(), stage_count.c_str(), total_tasks_text.c_str(),
+          table_id.c_str(), base_version.c_str(), base_tsn.c_str(),
+          plan.scenario_spec_type_url().c_str(), scenario_hex.c_str(), plan_hex.c_str()};
       impl_->ExecParams(
-          "INSERT INTO hyleon_query(query_id, plan_id, execution_mode, state, command, sql_text, "
-          "user_name, session_id, pg_backend_pid, current_stage, stage_count, tasks_total, "
-          "started_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::int,NULL,$10::int,$11::int,now())",
+          "INSERT INTO hyleon_query(query_id, plan_id, plan_kind, execution_mode, state, command, "
+          "sql_text, user_name, session_id, pg_backend_pid, current_stage, stage_count, tasks_total, "
+          "tasks_done, table_id, base_dataset_version, base_tsn, scenario_spec_type_url, "
+          "scenario_spec_proto, plan_proto, started_at) "
+          "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::int,NULL,$11::int,$12::int,0,$13::bigint,"
+          "$14::bigint,$15::bigint,$16,$17::bytea,$18::bytea,now())",
           v, "insert query record");
     }
-    {
-      const std::vector<const char*> v = {
-          plan_id.c_str(), query_id.c_str(), plan_kind_const.c_str(), "RUNNING",
-          table_id.c_str(), base_version.c_str(), base_tsn.c_str(), "distributed",
-          plan.scenario_spec_type_url().c_str(), scenario_bytes_hex.c_str(),
-          query_bytes_hex.c_str()};
-      impl_->ExecParams(
-          "INSERT INTO hyleon_dag_plan(plan_id, query_id, plan_kind, state, table_id, "
-          "base_dataset_version, base_tsn, execution_mode, scenario_spec_type_url, "
-          "scenario_spec_proto, plan_proto, started_at) "
-          "VALUES($1,$2,$3,$4,$5::bigint,$6::bigint,$7::bigint,$8,$9,$10::bytea,$11::bytea,now())",
-          v, "insert plan record");
-    }
     for (const auto& stage : plan.stages()) {
-      std::string operator_dag_bytes;
-      stage.operator_dag().SerializeToString(&operator_dag_bytes);
-      std::string input_bytes;
-      if (stage.inputs_size() > 0) stage.inputs(0).SerializeToString(&input_bytes);
-      std::string output_bytes;
-      if (stage.outputs_size() > 0) stage.outputs(0).SerializeToString(&output_bytes);
-      const std::string operator_hex = HexEncode(operator_dag_bytes);
-      const std::string input_hex = HexEncode(input_bytes);
-      const std::string output_hex = HexEncode(output_bytes);
-      const std::string depends = ArrayLiteral(
-          std::vector<std::string>(stage.depends_on_stage_ids().begin(), stage.depends_on_stage_ids().end()));
       const std::string stage_task_count = std::to_string(stage.tasks_size());
       const std::string stage_kind = StageKindName(stage.stage_kind());
       const std::string stage_no = std::to_string(stage.stage_no());
       const std::vector<const char*> sv = {
           plan_id.c_str(), stage.stage_id().c_str(), stage_no.c_str(), stage_kind.c_str(),
-          stage.name().c_str(), "PENDING", stage_task_count.c_str(), depends.c_str(),
-          input_hex.c_str(), output_hex.c_str(), operator_hex.c_str()};
+          stage.name().c_str(), "PENDING", stage_task_count.c_str()};
       impl_->ExecParams(
-          "INSERT INTO hyleon_dag_stage(plan_id, stage_id, stage_no, kind, name, state, task_count, "
-          "depends_on_stage_ids, input_exchange_proto, output_exchange_proto, operator_dag_proto) "
-          "VALUES($1,$2,$3::int,$4,$5,$6,$7::int,$8::text[],$9::bytea,$10::bytea,$11::bytea)",
+          "INSERT INTO hyleon_dag_stage(plan_id, stage_id, stage_no, kind, name, state, task_count) "
+          "VALUES($1,$2,$3::int,$4,$5,$6,$7::int)",
           sv, "insert stage record");
       for (const auto& task : stage.tasks()) {
         hyleon::dag::v1::TaskPayload payload;
@@ -480,6 +432,7 @@ std::string DagStore::CreatePlan(const hyleon::dag::PlanSubmitRequest& request,
         payload.set_operator_name(task.operator_name());
         payload.set_partition_key(task.partition_key());
         payload.set_attempt(0);
+        payload.mutable_operator_dag()->CopyFrom(stage.operator_dag());
         for (const auto& input : stage.inputs()) payload.add_input_exchanges()->CopyFrom(input);
         for (const auto& output : stage.outputs()) payload.add_output_exchanges()->CopyFrom(output);
         if (task.has_params()) payload.mutable_params()->CopyFrom(task.params());
@@ -498,30 +451,15 @@ std::string DagStore::CreatePlan(const hyleon::dag::PlanSubmitRequest& request,
     for (const auto& stage : plan.stages()) {
       auto insert_exchange = [&](const hyleon::dag::v1::ExchangeSpec& spec) {
         if (spec.kind() == hyleon::dag::v1::EXCHANGE_KIND_LOCAL) return;
-        std::string spec_bytes;
-        spec.SerializeToString(&spec_bytes);
-        const std::string spec_hex = HexEncode(spec_bytes);
-        const std::string from_stage = spec.from_stage().empty() ? stage.stage_id() : spec.from_stage();
-        const std::string to_stage = spec.to_stage().empty() ? stage.stage_id() : spec.to_stage();
-        std::vector<std::string> writers;
-        std::vector<std::string> readers;
-        for (const auto& other : plan.stages()) {
-          if (other.stage_id() == from_stage) {
-            for (const auto& t : other.tasks()) writers.push_back(t.task_id());
-          }
-          if (other.stage_id() == to_stage) {
-            for (const auto& t : other.tasks()) readers.push_back(t.task_id());
-          }
-        }
-        const std::string w = ArrayLiteral(writers);
-        const std::string r = ArrayLiteral(readers);
+        const std::string from_stage =
+            spec.from_stage().empty() ? stage.stage_id() : spec.from_stage();
+        const std::string to_stage =
+            spec.to_stage().empty() ? stage.stage_id() : spec.to_stage();
         const std::vector<const char*> ev = {
-            spec.exchange_id().c_str(), plan_id.c_str(), from_stage.c_str(), to_stage.c_str(),
-            spec_hex.c_str(), w.c_str(), r.c_str()};
+            spec.exchange_id().c_str(), plan_id.c_str(), from_stage.c_str(), to_stage.c_str()};
         impl_->ExecParams(
-            "INSERT INTO hyleon_dag_exchange(exchange_id, plan_id, from_stage, to_stage, spec_proto, "
-            "state, writer_tasks, reader_tasks) VALUES($1,$2,$3,$4,$5::bytea,'PENDING',$6::text[],$7::text[]) "
-            "ON CONFLICT (exchange_id) DO NOTHING",
+            "INSERT INTO hyleon_dag_exchange(exchange_id, plan_id, from_stage, to_stage, state) "
+            "VALUES($1,$2,$3,$4,'PENDING') ON CONFLICT (exchange_id) DO NOTHING",
             ev, "insert exchange record");
       };
       for (const auto& input : stage.inputs()) insert_exchange(input);
@@ -555,9 +493,9 @@ std::optional<DagQueryStatus> DagStore::GetQueryStatus(const std::string& query_
 std::vector<DagPlanRecord> DagStore::ListRunningPlans() {
   const std::lock_guard lock(impl_->mutex);
   PgResult result = impl_->Query(
-      "SELECT p.plan_id, p.query_id, p.state, p.plan_proto, p.scenario_spec_proto "
-      "FROM hyleon_dag_plan p JOIN hyleon_query q ON q.query_id=p.query_id "
-      "WHERE q.state='RUNNING' AND p.state='RUNNING' ORDER BY q.created_at", "list running plans");
+      "SELECT plan_id, query_id, state, plan_proto, scenario_spec_proto "
+      "FROM hyleon_query WHERE state='RUNNING' AND execution_mode='distributed' "
+      "ORDER BY created_at", "list running plans");
   std::vector<DagPlanRecord> plans;
   for (int row = 0; row < PQntuples(result.Get()); ++row) {
     DagPlanRecord plan;
@@ -575,9 +513,22 @@ std::vector<DagStageRecord> DagStore::ListStages(const std::string& plan_id) {
   const std::lock_guard lock(impl_->mutex);
   const std::vector<const char*> v = {plan_id.c_str()};
   PgResult result = impl_->Query(
-      "SELECT plan_id, stage_id, stage_no, kind, name, state, task_count, depends_on_stage_ids, "
-      "input_exchange_proto, output_exchange_proto, operator_dag_proto "
+      "SELECT plan_id, stage_id, stage_no, kind, name, state, task_count "
       "FROM hyleon_dag_stage WHERE plan_id=$1 ORDER BY stage_no", v, PGRES_TUPLES_OK, "list stages");
+  PgResult plan_result = impl_->Query(
+      "SELECT plan_proto FROM hyleon_query WHERE plan_id=$1", v, PGRES_TUPLES_OK,
+      "load plan for stages");
+  hyleon::dag::v1::DistributedPlan plan;
+  if (PQntuples(plan_result.Get()) == 1) {
+    const std::string plan_proto = SqlBytes(plan_result.Get(), 0, "plan_proto");
+    if (!plan.ParseFromString(plan_proto)) {
+      throw DagStoreError("stored plan_proto is invalid while listing stages");
+    }
+  }
+  std::map<std::string, const hyleon::dag::v1::PlanFragment*> fragments;
+  for (const auto& fragment : plan.stages()) {
+    fragments[fragment.stage_id()] = &fragment;
+  }
   std::vector<DagStageRecord> stages;
   for (int row = 0; row < PQntuples(result.Get()); ++row) {
     DagStageRecord stage;
@@ -588,10 +539,19 @@ std::vector<DagStageRecord> DagStore::ListStages(const std::string& plan_id) {
     stage.name = Column(result.Get(), row, "name");
     stage.state = Column(result.Get(), row, "state");
     stage.task_count = static_cast<uint32_t>(std::stoul(Column(result.Get(), row, "task_count")));
-    stage.depends_on_stage_ids = ParseArray(Column(result.Get(), row, "depends_on_stage_ids"));
-    stage.input_exchange_proto = SqlBytes(result.Get(), row, "input_exchange_proto");
-    stage.output_exchange_proto = SqlBytes(result.Get(), row, "output_exchange_proto");
-    stage.operator_dag_proto = SqlBytes(result.Get(), row, "operator_dag_proto");
+    auto fragment = fragments.find(stage.stage_id);
+    if (fragment != fragments.end()) {
+      for (const auto& dep : fragment->second->depends_on_stage_ids()) {
+        stage.depends_on_stage_ids.push_back(dep);
+      }
+      if (fragment->second->inputs_size() > 0) {
+        fragment->second->inputs(0).SerializeToString(&stage.input_exchange_proto);
+      }
+      if (fragment->second->outputs_size() > 0) {
+        fragment->second->outputs(0).SerializeToString(&stage.output_exchange_proto);
+      }
+      fragment->second->operator_dag().SerializeToString(&stage.operator_dag_proto);
+    }
     stages.push_back(std::move(stage));
   }
   return stages;
@@ -612,9 +572,19 @@ std::vector<DagExchangeRecord> DagStore::ListExchanges(const std::string& plan_i
   const std::lock_guard lock(impl_->mutex);
   const std::vector<const char*> v = {plan_id.c_str()};
   PgResult result = impl_->Query(
-      "SELECT exchange_id, plan_id, from_stage, to_stage, spec_proto, state, writer_tasks, reader_tasks "
+      "SELECT exchange_id, plan_id, from_stage, to_stage, state "
       "FROM hyleon_dag_exchange WHERE plan_id=$1 ORDER BY exchange_id", v, PGRES_TUPLES_OK,
       "list exchanges");
+  PgResult plan_result = impl_->Query(
+      "SELECT plan_proto FROM hyleon_query WHERE plan_id=$1", v, PGRES_TUPLES_OK,
+      "load plan for exchanges");
+  hyleon::dag::v1::DistributedPlan plan;
+  if (PQntuples(plan_result.Get()) == 1) {
+    const std::string plan_proto = SqlBytes(plan_result.Get(), 0, "plan_proto");
+    if (!plan.ParseFromString(plan_proto)) {
+      throw DagStoreError("stored plan_proto is invalid while listing exchanges");
+    }
+  }
   std::vector<DagExchangeRecord> exchanges;
   for (int row = 0; row < PQntuples(result.Get()); ++row) {
     DagExchangeRecord ex;
@@ -622,10 +592,21 @@ std::vector<DagExchangeRecord> DagStore::ListExchanges(const std::string& plan_i
     ex.plan_id = Column(result.Get(), row, "plan_id");
     ex.from_stage = Column(result.Get(), row, "from_stage");
     ex.to_stage = Column(result.Get(), row, "to_stage");
-    ex.spec_proto = SqlBytes(result.Get(), row, "spec_proto");
     ex.state = Column(result.Get(), row, "state");
-    ex.writer_tasks = ParseArray(Column(result.Get(), row, "writer_tasks"));
-    ex.reader_tasks = ParseArray(Column(result.Get(), row, "reader_tasks"));
+    for (const auto& fragment : plan.stages()) {
+      for (const auto& spec : fragment.inputs()) {
+        if (spec.exchange_id() == ex.exchange_id) spec.SerializeToString(&ex.spec_proto);
+      }
+      for (const auto& spec : fragment.outputs()) {
+        if (spec.exchange_id() == ex.exchange_id) spec.SerializeToString(&ex.spec_proto);
+      }
+      if (fragment.stage_id() == ex.from_stage) {
+        for (const auto& task : fragment.tasks()) ex.writer_tasks.push_back(task.task_id());
+      }
+      if (fragment.stage_id() == ex.to_stage) {
+        for (const auto& task : fragment.tasks()) ex.reader_tasks.push_back(task.task_id());
+      }
+    }
     exchanges.push_back(std::move(ex));
   }
   return exchanges;
@@ -654,6 +635,319 @@ std::vector<DagEndpointRecord> DagStore::ListEndpoints(const std::string& plan_i
     endpoints.push_back(std::move(ep));
   }
   return endpoints;
+}
+
+std::vector<DagQueryRecord> DagStore::ListQueries() {
+  const std::lock_guard lock(impl_->mutex);
+  PgResult result = impl_->Query(std::string(kQueryColumns) + "ORDER BY created_at DESC",
+                                 "list queries");
+  std::vector<DagQueryRecord> queries;
+  for (int row = 0; row < PQntuples(result.Get()); ++row) {
+    queries.push_back(ReadQueryRow(result.Get(), row));
+  }
+  return queries;
+}
+
+std::optional<DagQueryRecord> DagStore::FindQuery(const std::string& query_id) {
+  const std::lock_guard lock(impl_->mutex);
+  const std::vector<const char*> v = {query_id.c_str()};
+  PgResult result = impl_->Query(std::string(kQueryColumns) + "WHERE query_id=$1", v,
+                                 PGRES_TUPLES_OK, "find query");
+  if (PQntuples(result.Get()) != 1) return std::nullopt;
+  return ReadQueryRow(result.Get(), 0);
+}
+
+std::vector<std::pair<std::string, std::string>> DagStore::ExplainAnalyzeRows(
+    const std::string& plan_id) {
+  const std::lock_guard lock(impl_->mutex);
+  const std::vector<const char*> v = {plan_id.c_str()};
+  auto number = [](const PGresult* result, int row, const char* name) -> double {
+    const std::string text = Column(result, row, name);
+    return text.empty() ? 0.0 : std::stod(text);
+  };
+  auto format = [](double value) {
+    std::ostringstream out;
+    out.setf(std::ios::fixed);
+    out.precision(3);
+    out << value;
+    return out.str();
+  };
+  std::vector<std::pair<std::string, std::string>> rows;
+  PgResult query = impl_->Query(
+      "SELECT query_id, state, "
+      "EXTRACT(EPOCH FROM (COALESCE(finished_at, now()) - started_at))*1000 AS duration_ms "
+      "FROM hyleon_query WHERE plan_id=$1",
+      v, PGRES_TUPLES_OK, "explain analyze query");
+  if (PQntuples(query.Get()) == 1) {
+    rows.emplace_back("query", "query_id=" + Column(query.Get(), 0, "query_id") +
+                                   " plan_id=" + plan_id +
+                                   " state=" + Column(query.Get(), 0, "state") +
+                                   " duration_ms=" + format(number(query.Get(), 0, "duration_ms")));
+  }
+  PgResult stages = impl_->Query(
+      "SELECT stage_no, name, state, task_count, "
+      "EXTRACT(EPOCH FROM (finished_at - started_at))*1000 AS execution_ms, "
+      "EXTRACT(EPOCH FROM (finished_at - ready_at))*1000 AS elapsed_ms "
+      "FROM hyleon_dag_stage WHERE plan_id=$1 ORDER BY stage_no",
+      v, PGRES_TUPLES_OK, "explain analyze stages");
+  for (int row = 0; row < PQntuples(stages.Get()); ++row) {
+    rows.emplace_back("stage_" + Column(stages.Get(), row, "stage_no"),
+                      "name=" + Column(stages.Get(), row, "name") +
+                          " state=" + Column(stages.Get(), row, "state") +
+                          " tasks=" + Column(stages.Get(), row, "task_count") +
+                          " execution_ms=" + format(number(stages.Get(), row, "execution_ms")) +
+                          " elapsed_ms=" + format(number(stages.Get(), row, "elapsed_ms")));
+  }
+  PgResult tasks = impl_->Query(
+      "SELECT task_id, stage_id, operator_name, state, COALESCE(worker_pod,'') AS worker_pod, "
+      "rows_processed, bytes_written, "
+      "EXTRACT(EPOCH FROM (finished_at - started_at))*1000 AS duration_ms "
+      "FROM hyleon_dag_task WHERE plan_id=$1 ORDER BY stage_id, task_id",
+      v, PGRES_TUPLES_OK, "explain analyze tasks");
+  for (int row = 0; row < PQntuples(tasks.Get()); ++row) {
+    rows.emplace_back("task_" + Column(tasks.Get(), row, "task_id"),
+                      "stage=" + Column(tasks.Get(), row, "stage_id") +
+                          " operator=" + Column(tasks.Get(), row, "operator_name") +
+                          " state=" + Column(tasks.Get(), row, "state") +
+                          " worker_pod=" + Column(tasks.Get(), row, "worker_pod") +
+                          " duration_ms=" + format(number(tasks.Get(), row, "duration_ms")) +
+                          " rows=" + Column(tasks.Get(), row, "rows_processed") +
+                          " bytes=" + Column(tasks.Get(), row, "bytes_written"));
+  }
+  PgResult exchanges = impl_->Query(
+      "SELECT exchange_id, from_stage, to_stage, state, "
+      "EXTRACT(EPOCH FROM (writer_ready_at - created_at))*1000 AS writer_ready_ms, "
+      "EXTRACT(EPOCH FROM (consumed_at - writer_ready_at))*1000 AS consume_ms "
+      "FROM hyleon_dag_exchange WHERE plan_id=$1 ORDER BY exchange_id",
+      v, PGRES_TUPLES_OK, "explain analyze exchanges");
+  for (int row = 0; row < PQntuples(exchanges.Get()); ++row) {
+    rows.emplace_back("exchange_" + Column(exchanges.Get(), row, "exchange_id"),
+                      "from_stage=" + Column(exchanges.Get(), row, "from_stage") +
+                          " to_stage=" + Column(exchanges.Get(), row, "to_stage") +
+                          " state=" + Column(exchanges.Get(), row, "state") +
+                          " writer_ready_ms=" + format(number(exchanges.Get(), row, "writer_ready_ms")) +
+                          " consume_ms=" + format(number(exchanges.Get(), row, "consume_ms")));
+  }
+  return rows;
+}
+
+std::vector<hyleon::dag::DagQueryObservation> DagStore::ObserveQueries() {
+  const std::lock_guard lock(impl_->mutex);
+  PgResult result =
+      impl_->Query(std::string(kQueryColumns) + "ORDER BY created_at DESC", "observe queries");
+  std::vector<hyleon::dag::DagQueryObservation> observations;
+  for (int row = 0; row < PQntuples(result.Get()); ++row) {
+    hyleon::dag::DagQueryObservation observation;
+    const auto query = ReadQueryRow(result.Get(), row);
+    observation.query_id = query.query_id;
+    observation.plan_id = query.plan_id;
+    observation.plan_kind = query.plan_kind;
+    observation.execution_mode = query.execution_mode;
+    observation.state = query.state;
+    observation.command = query.command;
+    observation.sql_text = query.sql_text;
+    observation.user_name = query.user_name;
+    observation.session_id = query.session_id;
+    observation.pg_backend_pid = query.pg_backend_pid;
+    observation.current_stage = query.current_stage;
+    observation.stage_count = query.stage_count;
+    observation.tasks_total = query.tasks_total;
+    observation.tasks_done = query.tasks_done;
+    const std::string duration = Column(result.Get(), row, "duration_ms");
+    observation.duration_ms = duration.empty() ? 0.0 : std::stod(duration);
+    observation.error_sqlstate = query.error_sqlstate;
+    observation.error_message = query.error_message;
+    observation.created_at = query.created_at;
+    observation.started_at = query.started_at;
+    observation.finished_at = query.finished_at;
+    hyleon::dag::v1::DistributedPlan plan;
+    if (!query.plan_proto.empty() && plan.ParseFromString(query.plan_proto)) {
+      std::string text;
+      for (const auto& row_text : hyleon::dag::RenderDistributedPlan(plan)) {
+        if (!text.empty()) text += "\n";
+        text += row_text.first + "\n" + row_text.second;
+      }
+      observation.plan_text = std::move(text);
+    }
+    observations.push_back(std::move(observation));
+  }
+  return observations;
+}
+
+std::vector<hyleon::dag::DagStageObservation> DagStore::ObserveStages(
+    const std::string& query_id) {
+  const auto query = FindQuery(query_id);
+  if (!query.has_value()) return {};
+  hyleon::dag::v1::DistributedPlan plan;
+  const bool has_plan = plan.ParseFromString(query->plan_proto);
+  const std::lock_guard lock(impl_->mutex);
+  const std::vector<const char*> v = {query_id.c_str()};
+  PgResult result = impl_->Query(
+      "SELECT q.query_id, s.plan_id, s.stage_id, s.stage_no, s.kind, s.name, s.state, "
+      "s.task_count, COALESCE(EXTRACT(EPOCH FROM (s.finished_at-s.started_at))*1000,0) AS execution_ms, "
+      "COALESCE(EXTRACT(EPOCH FROM (s.finished_at-s.ready_at))*1000,0) AS elapsed_ms, "
+      "COALESCE(s.ready_at::text,'') AS ready_at, COALESCE(s.started_at::text,'') AS started_at, "
+      "COALESCE(s.finished_at::text,'') AS finished_at "
+      "FROM hyleon_dag_stage s JOIN hyleon_query q ON q.plan_id=s.plan_id "
+      "WHERE q.query_id=$1 ORDER BY s.stage_no",
+      v, PGRES_TUPLES_OK, "observe stages");
+  std::vector<hyleon::dag::DagStageObservation> observations;
+  for (int row = 0; row < PQntuples(result.Get()); ++row) {
+    hyleon::dag::DagStageObservation observation;
+    observation.query_id = Column(result.Get(), row, "query_id");
+    observation.plan_id = Column(result.Get(), row, "plan_id");
+    observation.stage_id = Column(result.Get(), row, "stage_id");
+    observation.stage_no = std::stoi(Column(result.Get(), row, "stage_no"));
+    observation.kind = Column(result.Get(), row, "kind");
+    observation.name = Column(result.Get(), row, "name");
+    observation.state = Column(result.Get(), row, "state");
+    observation.task_count = std::stoi(Column(result.Get(), row, "task_count"));
+    observation.execution_ms = std::stod(Column(result.Get(), row, "execution_ms"));
+    observation.elapsed_ms = std::stod(Column(result.Get(), row, "elapsed_ms"));
+    observation.ready_at = Column(result.Get(), row, "ready_at");
+    observation.started_at = Column(result.Get(), row, "started_at");
+    observation.finished_at = Column(result.Get(), row, "finished_at");
+    if (has_plan) {
+      for (const auto& stage : plan.stages()) {
+        if (stage.stage_id() == observation.stage_id) {
+          observation.operator_tree = hyleon::dag::RenderStageOperatorTree(stage);
+          break;
+        }
+      }
+    }
+    observations.push_back(std::move(observation));
+  }
+  return observations;
+}
+
+std::vector<hyleon::dag::DagTaskObservation> DagStore::ObserveTasks(
+    const std::string& query_id) {
+  const std::lock_guard lock(impl_->mutex);
+  const std::vector<const char*> v = {query_id.c_str()};
+  PgResult result = impl_->Query(
+      "SELECT t.query_id, t.plan_id, t.task_id, t.stage_id, t.operator_name, t.partition_key, "
+      "t.state, t.attempt, COALESCE(t.worker_pod,'') AS worker_pod, t.rows_processed, "
+      "t.bytes_written, COALESCE(EXTRACT(EPOCH FROM (t.finished_at-t.started_at))*1000,0) AS duration_ms, "
+      "COALESCE(t.started_at::text,'') AS started_at, COALESCE(t.finished_at::text,'') AS finished_at, "
+      "COALESCE(t.error_sqlstate,'') AS error_sqlstate, COALESCE(t.error_message,'') AS error_message "
+      "FROM hyleon_dag_task t JOIN hyleon_query q ON q.query_id=t.query_id "
+      "WHERE t.query_id=$1 ORDER BY t.stage_id, t.task_id",
+      v, PGRES_TUPLES_OK, "observe tasks");
+  std::vector<hyleon::dag::DagTaskObservation> observations;
+  for (int row = 0; row < PQntuples(result.Get()); ++row) {
+    hyleon::dag::DagTaskObservation observation;
+    observation.query_id = Column(result.Get(), row, "query_id");
+    observation.plan_id = Column(result.Get(), row, "plan_id");
+    observation.task_id = Column(result.Get(), row, "task_id");
+    observation.stage_id = Column(result.Get(), row, "stage_id");
+    observation.operator_name = Column(result.Get(), row, "operator_name");
+    observation.partition_key = Column(result.Get(), row, "partition_key");
+    observation.state = Column(result.Get(), row, "state");
+    observation.attempt = std::stoi(Column(result.Get(), row, "attempt"));
+    observation.worker_pod = Column(result.Get(), row, "worker_pod");
+    observation.rows_processed = std::stoll(Column(result.Get(), row, "rows_processed"));
+    observation.bytes_written = std::stoll(Column(result.Get(), row, "bytes_written"));
+    observation.duration_ms = std::stod(Column(result.Get(), row, "duration_ms"));
+    observation.started_at = Column(result.Get(), row, "started_at");
+    observation.finished_at = Column(result.Get(), row, "finished_at");
+    observation.error_sqlstate = Column(result.Get(), row, "error_sqlstate");
+    observation.error_message = Column(result.Get(), row, "error_message");
+    observations.push_back(std::move(observation));
+  }
+  return observations;
+}
+
+std::vector<hyleon::dag::DagExchangeObservation> DagStore::ObserveExchanges(
+    const std::string& query_id) {
+  const auto query = FindQuery(query_id);
+  if (!query.has_value()) return {};
+  hyleon::dag::v1::DistributedPlan plan;
+  const bool has_plan = plan.ParseFromString(query->plan_proto);
+  const std::lock_guard lock(impl_->mutex);
+  const std::vector<const char*> v = {query_id.c_str()};
+  PgResult result = impl_->Query(
+      "SELECT q.query_id, x.exchange_id, x.from_stage, x.to_stage, x.state, "
+      "COALESCE(EXTRACT(EPOCH FROM (x.writer_ready_at-x.created_at))*1000,0) AS writer_ready_ms, "
+      "COALESCE(EXTRACT(EPOCH FROM (x.consumed_at-x.writer_ready_at))*1000,0) AS consume_ms, "
+      "COALESCE(x.created_at::text,'') AS created_at, "
+      "COALESCE(x.writer_ready_at::text,'') AS writer_ready_at, "
+      "COALESCE(x.consumed_at::text,'') AS consumed_at, "
+      "(SELECT COALESCE(json_agg(json_build_object('writer_task_id', e.writer_task_id, "
+      "'attempt', e.attempt, 'host', e.host, 'port', e.port, 'state', e.state, "
+      "'lease_epoch', e.lease_epoch) ORDER BY e.writer_task_id, e.attempt), '[]'::json)::text "
+      " FROM hyleon_dag_exchange_endpoint e WHERE e.exchange_id=x.exchange_id) AS endpoints_json "
+      "FROM hyleon_dag_exchange x JOIN hyleon_query q ON q.plan_id=x.plan_id "
+      "WHERE q.query_id=$1 ORDER BY x.exchange_id",
+      v, PGRES_TUPLES_OK, "observe exchanges");
+  std::vector<hyleon::dag::DagExchangeObservation> observations;
+  for (int row = 0; row < PQntuples(result.Get()); ++row) {
+    hyleon::dag::DagExchangeObservation observation;
+    observation.query_id = Column(result.Get(), row, "query_id");
+    observation.exchange_id = Column(result.Get(), row, "exchange_id");
+    observation.from_stage = Column(result.Get(), row, "from_stage");
+    observation.to_stage = Column(result.Get(), row, "to_stage");
+    observation.state = Column(result.Get(), row, "state");
+    observation.writer_ready_ms = std::stod(Column(result.Get(), row, "writer_ready_ms"));
+    observation.consume_ms = std::stod(Column(result.Get(), row, "consume_ms"));
+    observation.created_at = Column(result.Get(), row, "created_at");
+    observation.writer_ready_at = Column(result.Get(), row, "writer_ready_at");
+    observation.consumed_at = Column(result.Get(), row, "consumed_at");
+    observation.endpoints_json = Column(result.Get(), row, "endpoints_json");
+    if (has_plan) {
+      for (const auto& stage : plan.stages()) {
+        for (const auto& spec : stage.inputs()) {
+          if (spec.exchange_id() != observation.exchange_id) continue;
+          switch (spec.kind()) {
+            case hyleon::dag::v1::EXCHANGE_KIND_GATHER: observation.kind = "GATHER"; break;
+            case hyleon::dag::v1::EXCHANGE_KIND_SINGLE: observation.kind = "SINGLE"; break;
+            case hyleon::dag::v1::EXCHANGE_KIND_BROADCAST: observation.kind = "BROADCAST"; break;
+            case hyleon::dag::v1::EXCHANGE_KIND_REDISTRIBUTE: observation.kind = "REDISTRIBUTE"; break;
+            case hyleon::dag::v1::EXCHANGE_KIND_LOCAL: observation.kind = "LOCAL"; break;
+            default: observation.kind = "UNSPECIFIED"; break;
+          }
+          switch (spec.partitioning().type()) {
+            case hyleon::dag::v1::PARTITIONING_UNPARTITIONED: observation.partitioning = "UNPARTITIONED"; break;
+            case hyleon::dag::v1::PARTITIONING_FRAGMENT: observation.partitioning = "FRAGMENT"; break;
+            case hyleon::dag::v1::PARTITIONING_HASH: observation.partitioning = "HASH"; break;
+            case hyleon::dag::v1::PARTITIONING_RANGE: observation.partitioning = "RANGE"; break;
+            case hyleon::dag::v1::PARTITIONING_LIST: observation.partitioning = "LIST"; break;
+            case hyleon::dag::v1::PARTITIONING_ROUND_ROBIN: observation.partitioning = "ROUND_ROBIN"; break;
+            case hyleon::dag::v1::PARTITIONING_DIRECTED: observation.partitioning = "DIRECTED"; break;
+            default: observation.partitioning = "UNSPECIFIED"; break;
+          }
+          observation.transport = spec.transport() == hyleon::dag::v1::EXCHANGE_TRANSPORT_ARROW_FLIGHT
+                                      ? "arrow_flight"
+                                      : "unspecified";
+        }
+        for (const auto& spec : stage.outputs()) {
+          if (spec.exchange_id() != observation.exchange_id) continue;
+          switch (spec.kind()) {
+            case hyleon::dag::v1::EXCHANGE_KIND_GATHER: observation.kind = "GATHER"; break;
+            case hyleon::dag::v1::EXCHANGE_KIND_SINGLE: observation.kind = "SINGLE"; break;
+            case hyleon::dag::v1::EXCHANGE_KIND_BROADCAST: observation.kind = "BROADCAST"; break;
+            case hyleon::dag::v1::EXCHANGE_KIND_REDISTRIBUTE: observation.kind = "REDISTRIBUTE"; break;
+            case hyleon::dag::v1::EXCHANGE_KIND_LOCAL: observation.kind = "LOCAL"; break;
+            default: observation.kind = "UNSPECIFIED"; break;
+          }
+          switch (spec.partitioning().type()) {
+            case hyleon::dag::v1::PARTITIONING_UNPARTITIONED: observation.partitioning = "UNPARTITIONED"; break;
+            case hyleon::dag::v1::PARTITIONING_FRAGMENT: observation.partitioning = "FRAGMENT"; break;
+            case hyleon::dag::v1::PARTITIONING_HASH: observation.partitioning = "HASH"; break;
+            case hyleon::dag::v1::PARTITIONING_RANGE: observation.partitioning = "RANGE"; break;
+            case hyleon::dag::v1::PARTITIONING_LIST: observation.partitioning = "LIST"; break;
+            case hyleon::dag::v1::PARTITIONING_ROUND_ROBIN: observation.partitioning = "ROUND_ROBIN"; break;
+            case hyleon::dag::v1::PARTITIONING_DIRECTED: observation.partitioning = "DIRECTED"; break;
+            default: observation.partitioning = "UNSPECIFIED"; break;
+          }
+          observation.transport = spec.transport() == hyleon::dag::v1::EXCHANGE_TRANSPORT_ARROW_FLIGHT
+                                      ? "arrow_flight"
+                                      : "unspecified";
+        }
+      }
+    }
+    observations.push_back(std::move(observation));
+  }
+  return observations;
 }
 
 void DagStore::UpdateStageState(const std::string& plan_id, const std::string& stage_id,
@@ -714,7 +1008,7 @@ void DagStore::UpdateQueryState(const std::string& query_id, const std::string& 
       "UPDATE hyleon_query SET state=$1, current_stage=$2, tasks_done=$3::int, metrics_json=$4, "
       "error_sqlstate=$5, error_message=$6, finished_at=CASE WHEN $1 IN "
       "('SUCCEEDED','FAILED','CANCELLED') THEN now() ELSE finished_at END, "
-      "started_at=coalesce(started_at, now()) WHERE query_id=$7",
+      "started_at=coalesce(started_at, now()), updated_at=now() WHERE query_id=$7",
       v, "update query state");
 }
 
@@ -725,7 +1019,7 @@ void DagStore::UpdatePlanState(const std::string& plan_id, const std::string& st
       state.c_str(), metrics_json.empty() ? static_cast<const char*>(nullptr) : metrics_json.c_str(),
       plan_id.c_str()};
   impl_->ExecParams(
-      "UPDATE hyleon_dag_plan SET state=$1, metrics_json=$2, updated_at=now(), "
+      "UPDATE hyleon_query SET state=$1, metrics_json=$2, updated_at=now(), "
       "started_at=coalesce(started_at, now()), "
       "finished_at=CASE WHEN $1 IN ('SUCCEEDED','FAILED','CANCELLED') THEN now() ELSE finished_at END "
       "WHERE plan_id=$3",

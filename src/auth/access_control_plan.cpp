@@ -233,6 +233,10 @@ bool IsSuperuserOnlyInternalFunction(const std::string& name) {
 bool IsAllowedInternalFunction(const std::string& name) {
   static const std::unordered_set<std::string> allowed = {
       "__hyleon_database_list",
+      "__hyleon_dag_queries",
+      "__hyleon_dag_query_exchanges",
+      "__hyleon_dag_query_stages",
+      "__hyleon_dag_query_tasks",
       "__hyleon_index_list",
       "__hyleon_functions",
       "__hyleon_database_size_bytes",

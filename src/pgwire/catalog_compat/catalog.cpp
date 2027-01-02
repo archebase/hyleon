@@ -230,6 +230,26 @@ bool InstallCatalogCompatibility(duckdb::Connection& connection, std::string_vie
         entry = "pg_settings";
         CreateInternalView(transaction, schema, "pg_settings", PgSettingsViewSelect());
 
+        entry = "hyleon_queries";
+        CreateInternalView(
+            transaction, schema, "hyleon_queries",
+            "SELECT query_id, plan_id, plan_kind, execution_mode, state, command, sql_text, "
+            "user_name, session_id, pg_backend_pid, current_stage, stage_count, tasks_total, "
+            "tasks_done, duration_ms, error_sqlstate, error_message, created_at, started_at, "
+            "finished_at, plan_text FROM pg_catalog.__hyleon_dag_queries()");
+        entry = "hyleon_query_stages";
+        CreatePgCatalogParsedMacro(
+            transaction, schema, "hyleon_query_stages",
+            "(query_id) AS TABLE SELECT * FROM pg_catalog.__hyleon_dag_query_stages(query_id)");
+        entry = "hyleon_query_tasks";
+        CreatePgCatalogParsedMacro(
+            transaction, schema, "hyleon_query_tasks",
+            "(query_id) AS TABLE SELECT * FROM pg_catalog.__hyleon_dag_query_tasks(query_id)");
+        entry = "hyleon_query_exchanges";
+        CreatePgCatalogParsedMacro(
+            transaction, schema, "hyleon_query_exchanges",
+            "(query_id) AS TABLE SELECT * FROM pg_catalog.__hyleon_dag_query_exchanges(query_id)");
+
         entry = "pg_roles";
         CreateInternalView(
             transaction, schema, "pg_roles",

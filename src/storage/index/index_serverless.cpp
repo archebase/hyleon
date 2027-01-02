@@ -8,9 +8,9 @@
 
 #include "hyleon/common/json/json_reader.hpp"
 #include "hyleon/common/json/json_support.hpp"
+#include "hyleon/common/text/base64.hpp"
 #include "hyleon/common/text/whitespace.hpp"
-#include "hyleon/dag/exchange.hpp"
-#include "hyleon/dag/task.hpp"
+#include "hyleon/dag/operator.hpp"
 #include "hyleon/dag/v1/plan.pb.h"
 #include "hyleon/metadata/metadata_store.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
@@ -37,6 +37,9 @@ using namespace ::hyleon::metadata;
 namespace hyleon::storage {
 namespace {
 
+using ::hyleon::dag::ArrowIpcBatch;
+using ::hyleon::dag::OperatorExecution;
+using ::hyleon::dag::OperatorOutput;
 using ::hyleon::scenario::add_index::v1::FinalizeIndexTaskParams;
 using ::hyleon::scenario::add_index::v1::FragmentIndexResult;
 using ::hyleon::scenario::add_index::v1::FragmentIndexTaskParams;
@@ -75,186 +78,275 @@ void CheckPlanSpec(const ::hyleon::scenario::add_index::v1::AddIndexPlanSpec& sp
   }
 }
 
-::hyleon::dag::v1::TaskResult RunBuildTask(const ::hyleon::dag::v1::TaskPayload& payload,
-                                           ::hyleon::dag::TaskContext& context) {
-  FragmentIndexTaskParams params;
-  if (!payload.params().UnpackTo(&params)) {
-    throw InvalidInputException("LanceIndexBuild payload has unexpected params type");
+ArrowIpcBatch EncodeFragmentBatch(const FragmentIndexResult& fragment) {
+  string payload;
+  if (!fragment.SerializeToString(&payload)) {
+    throw IOException("could not serialize FragmentIndexResult");
   }
-  const auto& spec = params.spec();
-  CheckPlanSpec(spec);
-  ClientContext& client = *context.connection->context;
-  auto& store = GetMetadataStore(client);
-  ResolvedTableEntry resolved;
-  if (!ResolveCatalogTable(store, spec.catalog(), spec.schema(), spec.table(), resolved)) {
-    throw CatalogException("table %s.%s.%s is not registered", spec.catalog(), spec.schema(),
-                           spec.table());
+  const uint8_t* value = reinterpret_cast<const uint8_t*>(payload.data());
+  const int64_t length = static_cast<int64_t>(payload.size());
+  char* out_json = nullptr;
+  if (lance_arrow_ipc_encode_binary_batch(&value, &length, 1, &out_json) != 0) {
+    ThrowFfi("encode Arrow IPC batch");
   }
-  LanceTableEntry* table = ResolveTable(client, spec.catalog(), spec.schema(), spec.table());
-  table->CheckCatalogWritable("CREATE INDEX");
-  string display_uri;
-  LanceInvalidateDatasetCacheForTable(client, *table);
-  auto dataset = LanceOpenTableDataset(client, *table, display_uri, false);
-  if (!dataset) ThrowFfi("open dataset");
-  char* result_json = nullptr;
-  const auto rc = lance_dataset_build_index_fragment(
-      dataset.Handle(), spec.index_name().c_str(), spec.column().c_str(),
-      spec.index_type().c_str(), spec.params_json().empty() ? nullptr : spec.params_json().c_str(),
-      params.fragment_id(), spec.replace() ? 1 : 0, 1, &result_json);
-  if (rc != 0) ThrowFfi("build index fragment");
-  string json = result_json != nullptr ? LanceTakeFfiString(result_json) : "{}";
+  const string json = out_json != nullptr ? LanceTakeFfiString(out_json) : "{}";
   duckdb_yyjson::yyjson_read_err error{};
   JSONDocument doc = JSONDocument::Parse(json, duckdb_yyjson::YYJSON_READ_NOFLAG, error);
-  if (!doc) throw IOException("index build returned invalid JSON: %s", FormatJSONError(error));
-  string segment_b64;
-  if (!TryReadJSONStringField(doc.Root(), "segment_b64", segment_b64) || segment_b64.empty()) {
-    throw IOException("index build result has no segment descriptor");
+  if (!doc) throw IOException("Arrow IPC encode returned invalid JSON: %s", FormatJSONError(error));
+  string schema_b64;
+  string header_b64;
+  string body_b64;
+  if (!TryReadJSONStringField(doc.Root(), "schema_b64", schema_b64) ||
+      !TryReadJSONStringField(doc.Root(), "header_b64", header_b64) ||
+      !TryReadJSONStringField(doc.Root(), "body_b64", body_b64)) {
+    throw IOException("Arrow IPC encode result is missing batch fields");
   }
-  const int64_t rows = TryReadJSONInt64(JSONField(doc.Root(), "rows_indexed")).value_or(0);
-  const int64_t size = TryReadJSONInt64(JSONField(doc.Root(), "size_bytes")).value_or(0);
-  FragmentIndexResult fragment;
-  fragment.set_fragment_id(params.fragment_id());
-  fragment.set_rows_indexed(static_cast<uint64_t>(rows));
-  fragment.set_size_bytes(static_cast<uint64_t>(size));
-  fragment.set_segment_b64(segment_b64);
-  fragment.set_metrics_json(json);
-  string chunk;
-  fragment.SerializeToString(&chunk);
-  if (payload.output_exchanges_size() == 0) {
-    throw InvalidInputException("LanceIndexBuild task has no output exchange");
+  ArrowIpcBatch batch;
+  if (!Base64Decode(schema_b64, batch.schema) || !Base64Decode(header_b64, batch.data_header) ||
+      !Base64Decode(body_b64, batch.data_body)) {
+    throw IOException("Arrow IPC encode returned invalid base64");
   }
-  const string exchange_id = payload.output_exchanges(0).exchange_id();
-  ::hyleon::dag::v1::ExchangeEndpoint endpoint = ::hyleon::dag::PublishExchange(
-      *context.exchange, exchange_id, payload.task_id(), payload.attempt(),
-      static_cast<uint64_t>(payload.attempt()) + 1, {chunk}, 600);
-  ::hyleon::dag::v1::TaskResult result;
-  result.set_task_id(payload.task_id());
-  result.set_ok(true);
-  result.set_metrics_json(json);
-  result.set_result_payload(chunk);
-  result.set_result_uri("exchange://" + exchange_id + "/" + payload.task_id());
-  result.set_rows_processed(rows);
-  result.set_bytes_written(size);
-  *result.add_output_endpoints() = std::move(endpoint);
-  return result;
+  batch.num_rows = 1;
+  return batch;
 }
 
-::hyleon::dag::v1::TaskResult RunFinalizeTask(const ::hyleon::dag::v1::TaskPayload& payload,
-                                              ::hyleon::dag::TaskContext& context) {
-  FinalizeIndexTaskParams params;
-  if (!payload.params().UnpackTo(&params)) {
-    throw InvalidInputException("LanceIndexFinalize payload has unexpected params type");
-  }
-  const auto& spec = params.spec();
-  CheckPlanSpec(spec);
-  if (payload.input_endpoints_size() == 0) {
-    throw InvalidInputException("LanceIndexFinalize task has no input exchange endpoints");
-  }
-  vector<string> fragments;
-  for (const auto& endpoint : payload.input_endpoints()) {
-    const auto pulled = ::hyleon::dag::PullExchange(endpoint, 30000);
-    if (!pulled.ok) {
-      throw IOException("cannot pull exchange %s from %s:%u: %s", endpoint.exchange_id().c_str(),
-                        endpoint.host().c_str(), endpoint.port(), pulled.error.c_str());
+vector<FragmentIndexResult> DecodeFragmentBatches(const vector<ArrowIpcBatch>& batches) {
+  vector<FragmentIndexResult> fragments;
+  for (const auto& batch : batches) {
+    const string schema_b64 = Base64Encode(batch.schema);
+    const string header_b64 = Base64Encode(batch.data_header);
+    const string body_b64 = Base64Encode(batch.data_body);
+    char* out_json = nullptr;
+    if (lance_arrow_ipc_decode_binary_batch(schema_b64.c_str(), header_b64.c_str(),
+                                            body_b64.c_str(), &out_json) != 0) {
+      ThrowFfi("decode Arrow IPC batch");
     }
-    for (const string& chunk : pulled.chunks) {
+    const string json = out_json != nullptr ? LanceTakeFfiString(out_json) : "{}";
+    duckdb_yyjson::yyjson_read_err error{};
+    JSONDocument doc = JSONDocument::Parse(json, duckdb_yyjson::YYJSON_READ_NOFLAG, error);
+    if (!doc) {
+      throw IOException("Arrow IPC decode returned invalid JSON: %s", FormatJSONError(error));
+    }
+    auto* values = JSONField(doc.Root(), "values_b64");
+    if (values == nullptr || !duckdb_yyjson::yyjson_is_arr(values)) {
+      throw IOException("Arrow IPC decode result has no values_b64 array");
+    }
+    ForEachJSONArrayItem(values, [&](duckdb_yyjson::yyjson_val* item) {
+      const auto* text = duckdb_yyjson::yyjson_get_str(item);
+      if (text == nullptr) throw IOException("Arrow IPC value is not a string");
+      string bytes;
+      if (!Base64Decode(text, bytes)) throw IOException("Arrow IPC value is not valid base64");
       FragmentIndexResult fragment;
-      if (!fragment.ParseFromString(chunk)) {
-        throw IOException("exchange %s returned an invalid fragment result",
-                          endpoint.exchange_id().c_str());
+      if (!fragment.ParseFromString(bytes)) {
+        throw IOException("Arrow IPC payload has an invalid FragmentIndexResult");
       }
       if (fragment.segment_b64().empty()) {
-        throw IOException("exchange %s returned an empty segment descriptor",
-                          endpoint.exchange_id().c_str());
+        throw IOException("Arrow IPC payload has an empty segment descriptor");
       }
-      fragments.push_back(fragment.segment_b64());
+      fragments.push_back(std::move(fragment));
+    });
+  }
+  return fragments;
+}
+
+OperatorOutput RunFragmentSource(const OperatorExecution& context,
+                                 const std::vector<OperatorOutput>& children) {
+  (void)children;
+  OperatorOutput output;
+  if (context.payload == nullptr) {
+    output.ok = false;
+    output.error_sqlstate = "XX000";
+    output.error_message = "FragmentSource requires task payload";
+    return output;
+  }
+  FragmentIndexTaskParams params;
+  if (!context.payload->params().UnpackTo(&params)) {
+    output.ok = false;
+    output.error_sqlstate = "XX000";
+    output.error_message = "FragmentSource payload has unexpected params type";
+    return output;
+  }
+  CheckPlanSpec(params.spec());
+  return output;
+}
+
+OperatorOutput RunBuildOperator(const OperatorExecution& context,
+                                const std::vector<OperatorOutput>& children) {
+  (void)children;
+  OperatorOutput output;
+  if (context.payload == nullptr || context.connection == nullptr) {
+    output.ok = false;
+    output.error_sqlstate = "XX000";
+    output.error_message = "LanceIndexBuild requires task payload and connection";
+    return output;
+  }
+  FragmentIndexTaskParams params;
+  if (!context.payload->params().UnpackTo(&params)) {
+    output.ok = false;
+    output.error_sqlstate = "XX000";
+    output.error_message = "LanceIndexBuild payload has unexpected params type";
+    return output;
+  }
+  try {
+    const auto& spec = params.spec();
+    CheckPlanSpec(spec);
+    ClientContext& client = *context.connection->context;
+    auto& store = GetMetadataStore(client);
+    ResolvedTableEntry resolved;
+    if (!ResolveCatalogTable(store, spec.catalog(), spec.schema(), spec.table(), resolved)) {
+      throw CatalogException("table %s.%s.%s is not registered", spec.catalog(), spec.schema(),
+                             spec.table());
     }
+    LanceTableEntry* table = ResolveTable(client, spec.catalog(), spec.schema(), spec.table());
+    table->CheckCatalogWritable("CREATE INDEX");
+    string display_uri;
+    LanceInvalidateDatasetCacheForTable(client, *table);
+    auto dataset = LanceOpenTableDataset(client, *table, display_uri, false);
+    if (!dataset) ThrowFfi("open dataset");
+    char* result_json = nullptr;
+    const auto rc = lance_dataset_build_index_fragment(
+        dataset.Handle(), spec.index_name().c_str(), spec.column().c_str(),
+        spec.index_type().c_str(),
+        spec.params_json().empty() ? nullptr : spec.params_json().c_str(), params.fragment_id(),
+        spec.replace() ? 1 : 0, 1, &result_json);
+    if (rc != 0) ThrowFfi("build index fragment");
+    const string json = result_json != nullptr ? LanceTakeFfiString(result_json) : "{}";
+    duckdb_yyjson::yyjson_read_err error{};
+    JSONDocument doc = JSONDocument::Parse(json, duckdb_yyjson::YYJSON_READ_NOFLAG, error);
+    if (!doc) throw IOException("index build returned invalid JSON: %s", FormatJSONError(error));
+    string segment_b64;
+    if (!TryReadJSONStringField(doc.Root(), "segment_b64", segment_b64) || segment_b64.empty()) {
+      throw IOException("index build result has no segment descriptor");
+    }
+    const int64_t rows = TryReadJSONInt64(JSONField(doc.Root(), "rows_indexed")).value_or(0);
+    const int64_t size = TryReadJSONInt64(JSONField(doc.Root(), "size_bytes")).value_or(0);
+    FragmentIndexResult fragment;
+    fragment.set_fragment_id(params.fragment_id());
+    fragment.set_rows_indexed(static_cast<uint64_t>(rows));
+    fragment.set_size_bytes(static_cast<uint64_t>(size));
+    fragment.set_segment_b64(segment_b64);
+    fragment.set_metrics_json(json);
+    output.batches.push_back(EncodeFragmentBatch(fragment));
+    output.metrics_json = json;
+    output.rows_processed = rows;
+    output.bytes_written = size;
+    return output;
+  } catch (const std::exception& error) {
+    output.ok = false;
+    output.error_sqlstate = "XX000";
+    output.error_message = error.what();
+    return output;
   }
-  if (fragments.empty()) {
-    throw IOException("no fragment index results were received");
-  }
-  string fragments_json = "[";
-  for (size_t i = 0; i < fragments.size(); ++i) {
-    if (i != 0) fragments_json.push_back(',');
-    fragments_json += "{\"segment_b64\":" + ::hyleon::common::JsonQuote(fragments[i]) + "}";
-  }
-  fragments_json += "]";
-
-  ClientContext& client = *context.connection->context;
-  auto& store = GetMetadataStore(client);
-  ResolvedTableEntry resolved_table;
-  if (!ResolveCatalogTable(store, spec.catalog(), spec.schema(), spec.table(), resolved_table)) {
-    throw CatalogException("table %s.%s.%s is not registered", spec.catalog(), spec.schema(),
-                           spec.table());
-  }
-  LanceTableEntry* table = ResolveTable(client, spec.catalog(), spec.schema(), spec.table());
-  table->CheckCatalogWritable("CREATE INDEX");
-  const auto snapshot_tsn = LanceEnsureTransactionSnapshot(client, table->catalog, store);
-  const string dataset_path = table->DatasetUri();
-  auto alter = LanceBeginTrackedTableAlter(client, *table);
-  string display_uri;
-  LanceInvalidateDatasetCacheForTable(client, *table);
-  auto dataset = LanceOpenTableDataset(client, *table, display_uri, false);
-  if (!dataset) ThrowFfi("open dataset");
-  char* metrics_json = nullptr;
-  const auto rc = lance_dataset_commit_index_fragments(
-      dataset.Handle(), spec.index_name().c_str(), spec.column().c_str(),
-      spec.index_type().c_str(), spec.params_json().empty() ? nullptr : spec.params_json().c_str(),
-      spec.replace() ? 1 : 0, fragments_json.c_str(), &metrics_json);
-  if (rc != 0) ThrowFfi("commit index fragments");
-  string metrics = metrics_json != nullptr ? LanceTakeFfiString(metrics_json) : "{}";
-  dataset = LanceDatasetHandle();
-  LanceInvalidateDatasetCacheForTable(client, *table);
-  alter.Finish(client, dataset_path);
-
-  ::hyleon::metadata::IndexInfo existing;
-  const bool exists = snapshot_tsn > 0
-                          ? store.GetIndexAtSnapshot(spec.index_name(), snapshot_tsn, existing)
-                          : store.GetIndex(spec.index_name(), existing);
-  if (!exists || spec.replace()) {
-    LanceRecordDdlCreateIndex(client, table->catalog, store, resolved_table.table.id,
-                               spec.index_name(), spec.index_type(),
-                               IndexColumnsJsonOne(spec.column()), spec.params_json(),
-                               IndexDetailsJsonLocal(spec.params_json()), exists);
-  }
-  auto refreshed = LanceOpenTableDataset(client, *table, display_uri);
-  ResolvedTableEntry refreshed_row;
-  if (ResolveCatalogTable(store, spec.catalog(), spec.schema(), spec.table(), refreshed_row) &&
-      refreshed.Handle() != nullptr) {
-    LanceSyncTableIndexMetadataRow(client, refreshed_row.table, refreshed.Handle());
-  }
-  LanceMarkIndexMetadataChanged(client, table->catalog);
-
-  int64_t rows = 0;
-  int64_t size = 0;
-  duckdb_yyjson::yyjson_read_err error{};
-  JSONDocument doc = JSONDocument::Parse(metrics, duckdb_yyjson::YYJSON_READ_NOFLAG, error);
-  if (doc) {
-    rows = TryReadJSONInt64(JSONField(doc.Root(), "rows_indexed")).value_or(0);
-    size = TryReadJSONInt64(JSONField(doc.Root(), "size_bytes")).value_or(0);
-  }
-  ::hyleon::dag::v1::TaskResult result;
-  result.set_task_id(payload.task_id());
-  result.set_ok(true);
-  result.set_metrics_json(metrics);
-  result.set_result_payload(metrics);
-  result.set_result_uri(display_uri);
-  result.set_rows_processed(rows);
-  result.set_bytes_written(size);
-  return result;
 }
 
+OperatorOutput RunFinalizeOperator(const OperatorExecution& context,
+                                   const std::vector<OperatorOutput>& children) {
+  OperatorOutput output;
+  if (context.payload == nullptr || context.connection == nullptr) {
+    output.ok = false;
+    output.error_sqlstate = "XX000";
+    output.error_message = "LanceIndexFinalize requires task payload and connection";
+    return output;
+  }
+  FinalizeIndexTaskParams params;
+  if (!context.payload->params().UnpackTo(&params)) {
+    output.ok = false;
+    output.error_sqlstate = "XX000";
+    output.error_message = "LanceIndexFinalize payload has unexpected params type";
+    return output;
+  }
+  try {
+    const auto& spec = params.spec();
+    CheckPlanSpec(spec);
+    vector<ArrowIpcBatch> incoming;
+    for (const auto& child : children) {
+      for (const auto& batch : child.batches) incoming.push_back(batch);
+    }
+    const vector<FragmentIndexResult> fragments = DecodeFragmentBatches(incoming);
+    if (fragments.empty()) {
+      throw IOException("no fragment index results were received");
+    }
+    string fragments_json = "[";
+    for (size_t i = 0; i < fragments.size(); ++i) {
+      if (i != 0) fragments_json.push_back(',');
+      fragments_json += "{\"segment_b64\":" +
+                        ::hyleon::common::JsonQuote(fragments[i].segment_b64()) + "}";
+    }
+    fragments_json += "]";
+
+    ClientContext& client = *context.connection->context;
+    auto& store = GetMetadataStore(client);
+    ResolvedTableEntry resolved_table;
+    if (!ResolveCatalogTable(store, spec.catalog(), spec.schema(), spec.table(), resolved_table)) {
+      throw CatalogException("table %s.%s.%s is not registered", spec.catalog(), spec.schema(),
+                             spec.table());
+    }
+    LanceTableEntry* table = ResolveTable(client, spec.catalog(), spec.schema(), spec.table());
+    table->CheckCatalogWritable("CREATE INDEX");
+    const auto snapshot_tsn = LanceEnsureTransactionSnapshot(client, table->catalog, store);
+    const string dataset_path = table->DatasetUri();
+    auto alter = LanceBeginTrackedTableAlter(client, *table);
+    string display_uri;
+    LanceInvalidateDatasetCacheForTable(client, *table);
+    auto dataset = LanceOpenTableDataset(client, *table, display_uri, false);
+    if (!dataset) ThrowFfi("open dataset");
+    char* metrics_json = nullptr;
+    const auto rc = lance_dataset_commit_index_fragments(
+        dataset.Handle(), spec.index_name().c_str(), spec.column().c_str(),
+        spec.index_type().c_str(),
+        spec.params_json().empty() ? nullptr : spec.params_json().c_str(),
+        spec.replace() ? 1 : 0, fragments_json.c_str(), &metrics_json);
+    if (rc != 0) ThrowFfi("commit index fragments");
+    const string metrics = metrics_json != nullptr ? LanceTakeFfiString(metrics_json) : "{}";
+    dataset = LanceDatasetHandle();
+    LanceInvalidateDatasetCacheForTable(client, *table);
+    alter.Finish(client, dataset_path);
+
+    ::hyleon::metadata::IndexInfo existing;
+    const bool exists = snapshot_tsn > 0
+                            ? store.GetIndexAtSnapshot(spec.index_name(), snapshot_tsn, existing)
+                            : store.GetIndex(spec.index_name(), existing);
+    if (!exists || spec.replace()) {
+      LanceRecordDdlCreateIndex(client, table->catalog, store, resolved_table.table.id,
+                                 spec.index_name(), spec.index_type(),
+                                 IndexColumnsJsonOne(spec.column()), spec.params_json(),
+                                 IndexDetailsJsonLocal(spec.params_json()), exists);
+    }
+    auto refreshed = LanceOpenTableDataset(client, *table, display_uri);
+    ResolvedTableEntry refreshed_row;
+    if (ResolveCatalogTable(store, spec.catalog(), spec.schema(), spec.table(), refreshed_row) &&
+        refreshed.Handle() != nullptr) {
+      LanceSyncTableIndexMetadataRow(client, refreshed_row.table, refreshed.Handle());
+    }
+    LanceMarkIndexMetadataChanged(client, table->catalog);
+
+    int64_t rows = 0;
+    int64_t size = 0;
+    duckdb_yyjson::yyjson_read_err error{};
+    JSONDocument doc = JSONDocument::Parse(metrics, duckdb_yyjson::YYJSON_READ_NOFLAG, error);
+    if (doc) {
+      rows = TryReadJSONInt64(JSONField(doc.Root(), "rows_indexed")).value_or(0);
+      size = TryReadJSONInt64(JSONField(doc.Root(), "size_bytes")).value_or(0);
+    }
+    output.metrics_json = metrics;
+    output.result_uri = display_uri;
+    output.rows_processed = rows;
+    output.bytes_written = size;
+    return output;
+  } catch (const std::exception& error) {
+    output.ok = false;
+    output.error_sqlstate = "XX000";
+    output.error_message = error.what();
+    return output;
+  }
 }
 
-void RegisterServerlessIndexTaskHandlers() {
-  ::hyleon::dag::RegisterTaskHandler(
-      "LanceIndexBuild",
-      [](const ::hyleon::dag::v1::TaskPayload& payload, ::hyleon::dag::TaskContext& context,
-         const ::hyleon::dag::CancellationFn&) { return RunBuildTask(payload, context); });
-  ::hyleon::dag::RegisterTaskHandler(
-      "LanceIndexFinalize",
-      [](const ::hyleon::dag::v1::TaskPayload& payload, ::hyleon::dag::TaskContext& context,
-         const ::hyleon::dag::CancellationFn&) { return RunFinalizeTask(payload, context); });
+}  // namespace
+
+void RegisterServerlessIndexOperators() {
+  ::hyleon::dag::RegisterOperator("FragmentSource", RunFragmentSource);
+  ::hyleon::dag::RegisterOperator("LanceIndexBuild", RunBuildOperator);
+  ::hyleon::dag::RegisterOperator("LanceIndexFinalize", RunFinalizeOperator);
 }
 
 }  // namespace hyleon::storage

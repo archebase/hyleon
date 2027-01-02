@@ -2940,372 +2940,6 @@ class TaskResult final : public ::google::protobuf::Message
 extern const ::google::protobuf::internal::ClassDataFull TaskResult_class_data_;
 // -------------------------------------------------------------------
 
-class TaskPayload final : public ::google::protobuf::Message
-/* @@protoc_insertion_point(class_definition:hyleon.dag.v1.TaskPayload) */ {
- public:
-  inline TaskPayload() : TaskPayload(nullptr) {}
-  ~TaskPayload() PROTOBUF_FINAL;
-
-#if defined(PROTOBUF_CUSTOM_VTABLE)
-  void operator delete(TaskPayload* PROTOBUF_NONNULL msg, ::std::destroying_delete_t) {
-    SharedDtor(*msg);
-    ::google::protobuf::internal::SizedDelete(msg, sizeof(TaskPayload));
-  }
-#endif
-
-  template <typename = void>
-  explicit PROTOBUF_CONSTEXPR TaskPayload(::google::protobuf::internal::ConstantInitialized);
-
-  inline TaskPayload(const TaskPayload& from) : TaskPayload(nullptr, from) {}
-  inline TaskPayload(TaskPayload&& from) noexcept
-      : TaskPayload(nullptr, ::std::move(from)) {}
-  inline TaskPayload& operator=(const TaskPayload& from) {
-    CopyFrom(from);
-    return *this;
-  }
-  inline TaskPayload& operator=(TaskPayload&& from) noexcept {
-    if (this == &from) return *this;
-    if (::google::protobuf::internal::CanMoveWithInternalSwap(GetArena(), from.GetArena())) {
-      InternalSwap(&from);
-    } else {
-      CopyFrom(from);
-    }
-    return *this;
-  }
-
-  inline const ::google::protobuf::UnknownFieldSet& unknown_fields() const
-      ABSL_ATTRIBUTE_LIFETIME_BOUND {
-    return _internal_metadata_.unknown_fields<::google::protobuf::UnknownFieldSet>(::google::protobuf::UnknownFieldSet::default_instance);
-  }
-  inline ::google::protobuf::UnknownFieldSet* PROTOBUF_NONNULL mutable_unknown_fields()
-      ABSL_ATTRIBUTE_LIFETIME_BOUND {
-    return _internal_metadata_.mutable_unknown_fields<::google::protobuf::UnknownFieldSet>();
-  }
-
-  static const ::google::protobuf::Descriptor* PROTOBUF_NONNULL descriptor() {
-    return GetDescriptor();
-  }
-  static const ::google::protobuf::Descriptor* PROTOBUF_NONNULL GetDescriptor() {
-    return default_instance().GetMetadata().descriptor;
-  }
-  static const ::google::protobuf::Reflection* PROTOBUF_NONNULL GetReflection() {
-    return default_instance().GetMetadata().reflection;
-  }
-  static const TaskPayload& default_instance() {
-    return *reinterpret_cast<const TaskPayload*>(
-        &_TaskPayload_default_instance_);
-  }
-  static constexpr int kIndexInFileMessages = 12;
-  friend void swap(TaskPayload& a, TaskPayload& b) { a.Swap(&b); }
-  inline void Swap(TaskPayload* PROTOBUF_NONNULL other) {
-    if (other == this) return;
-    if (::google::protobuf::internal::CanUseInternalSwap(GetArena(), other->GetArena())) {
-      InternalSwap(other);
-    } else {
-      ::google::protobuf::internal::GenericSwap(this, other);
-    }
-  }
-  void UnsafeArenaSwap(TaskPayload* PROTOBUF_NONNULL other) {
-    if (other == this) return;
-    ABSL_DCHECK(GetArena() == other->GetArena());
-    InternalSwap(other);
-  }
-
-  // implements Message ----------------------------------------------
-
-  TaskPayload* PROTOBUF_NONNULL New(::google::protobuf::Arena* PROTOBUF_NULLABLE arena = nullptr) const {
-    return ::google::protobuf::Message::DefaultConstruct<TaskPayload>(arena);
-  }
-  using ::google::protobuf::Message::CopyFrom;
-  void CopyFrom(const TaskPayload& from);
-  using ::google::protobuf::Message::MergeFrom;
-  void MergeFrom(const TaskPayload& from) { TaskPayload::MergeImpl(*this, from); }
-
-  private:
-  static void MergeImpl(::google::protobuf::MessageLite& to_msg,
-                        const ::google::protobuf::MessageLite& from_msg);
-
-  public:
-  bool IsInitialized() const {
-    return true;
-  }
-  ABSL_ATTRIBUTE_REINITIALIZES void Clear() PROTOBUF_FINAL;
-  #if defined(PROTOBUF_CUSTOM_VTABLE)
-  private:
-  static ::size_t ByteSizeLong(const ::google::protobuf::MessageLite& msg);
-  static ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
-      const ::google::protobuf::MessageLite& msg, ::uint8_t* PROTOBUF_NONNULL target,
-      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream);
-
-  public:
-  ::size_t ByteSizeLong() const { return ByteSizeLong(*this); }
-  ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
-      ::uint8_t* PROTOBUF_NONNULL target,
-      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream) const {
-    return _InternalSerialize(*this, target, stream);
-  }
-  #else   // PROTOBUF_CUSTOM_VTABLE
-  ::size_t ByteSizeLong() const final;
-  ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
-      ::uint8_t* PROTOBUF_NONNULL target,
-      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream) const final;
-  #endif  // PROTOBUF_CUSTOM_VTABLE
-  int GetCachedSize() const { return _impl_._cached_size_.Get(); }
-
-  private:
-  void SharedCtor(::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
-  static void SharedDtor(MessageLite& self);
-  void InternalSwap(TaskPayload* PROTOBUF_NONNULL other);
- private:
-  template <typename T>
-  friend ::absl::string_view(::google::protobuf::internal::GetAnyMessageName)();
-  static ::absl::string_view FullMessageName() { return "hyleon.dag.v1.TaskPayload"; }
-
-  explicit TaskPayload(::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
-  TaskPayload(::google::protobuf::Arena* PROTOBUF_NULLABLE arena, const TaskPayload& from);
-  TaskPayload(
-      ::google::protobuf::Arena* PROTOBUF_NULLABLE arena, TaskPayload&& from) noexcept
-      : TaskPayload(arena) {
-    *this = ::std::move(from);
-  }
-  const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL GetClassData() const PROTOBUF_FINAL;
-  static void* PROTOBUF_NONNULL PlacementNew_(
-      const void* PROTOBUF_NONNULL, void* PROTOBUF_NONNULL mem,
-      ::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
-  static constexpr auto InternalNewImpl_();
-
- public:
-  static constexpr auto InternalGenerateClassData_();
-
-  ::google::protobuf::Metadata GetMetadata() const;
-  // nested types ----------------------------------------------------
-
-  // accessors -------------------------------------------------------
-  enum : int {
-    kInputExchangesFieldNumber = 8,
-    kInputEndpointsFieldNumber = 9,
-    kOutputExchangesFieldNumber = 10,
-    kQueryIdFieldNumber = 1,
-    kPlanIdFieldNumber = 2,
-    kStageIdFieldNumber = 3,
-    kTaskIdFieldNumber = 4,
-    kOperatorNameFieldNumber = 5,
-    kPartitionKeyFieldNumber = 6,
-    kParamsFieldNumber = 11,
-    kAttemptFieldNumber = 7,
-  };
-  // repeated .hyleon.dag.v1.ExchangeSpec input_exchanges = 8;
-  int input_exchanges_size() const;
-  private:
-  int _internal_input_exchanges_size() const;
-
-  public:
-  void clear_input_exchanges() ;
-  ::hyleon::dag::v1::ExchangeSpec* PROTOBUF_NONNULL mutable_input_exchanges(int index);
-  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>* PROTOBUF_NONNULL mutable_input_exchanges();
-
-  private:
-  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>& _internal_input_exchanges() const;
-  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>* PROTOBUF_NONNULL _internal_mutable_input_exchanges();
-  public:
-  const ::hyleon::dag::v1::ExchangeSpec& input_exchanges(int index) const;
-  ::hyleon::dag::v1::ExchangeSpec* PROTOBUF_NONNULL add_input_exchanges();
-  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>& input_exchanges() const;
-  // repeated .hyleon.dag.v1.ExchangeEndpoint input_endpoints = 9;
-  int input_endpoints_size() const;
-  private:
-  int _internal_input_endpoints_size() const;
-
-  public:
-  void clear_input_endpoints() ;
-  ::hyleon::dag::v1::ExchangeEndpoint* PROTOBUF_NONNULL mutable_input_endpoints(int index);
-  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeEndpoint>* PROTOBUF_NONNULL mutable_input_endpoints();
-
-  private:
-  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeEndpoint>& _internal_input_endpoints() const;
-  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeEndpoint>* PROTOBUF_NONNULL _internal_mutable_input_endpoints();
-  public:
-  const ::hyleon::dag::v1::ExchangeEndpoint& input_endpoints(int index) const;
-  ::hyleon::dag::v1::ExchangeEndpoint* PROTOBUF_NONNULL add_input_endpoints();
-  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeEndpoint>& input_endpoints() const;
-  // repeated .hyleon.dag.v1.ExchangeSpec output_exchanges = 10;
-  int output_exchanges_size() const;
-  private:
-  int _internal_output_exchanges_size() const;
-
-  public:
-  void clear_output_exchanges() ;
-  ::hyleon::dag::v1::ExchangeSpec* PROTOBUF_NONNULL mutable_output_exchanges(int index);
-  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>* PROTOBUF_NONNULL mutable_output_exchanges();
-
-  private:
-  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>& _internal_output_exchanges() const;
-  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>* PROTOBUF_NONNULL _internal_mutable_output_exchanges();
-  public:
-  const ::hyleon::dag::v1::ExchangeSpec& output_exchanges(int index) const;
-  ::hyleon::dag::v1::ExchangeSpec* PROTOBUF_NONNULL add_output_exchanges();
-  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>& output_exchanges() const;
-  // string query_id = 1;
-  void clear_query_id() ;
-  const ::std::string& query_id() const;
-  template <typename Arg_ = const ::std::string&, typename... Args_>
-  void set_query_id(Arg_&& arg, Args_... args);
-  ::std::string* PROTOBUF_NONNULL mutable_query_id();
-  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_query_id();
-  void set_allocated_query_id(::std::string* PROTOBUF_NULLABLE value);
-
-  private:
-  const ::std::string& _internal_query_id() const;
-  PROTOBUF_ALWAYS_INLINE void _internal_set_query_id(const ::std::string& value);
-  ::std::string* PROTOBUF_NONNULL _internal_mutable_query_id();
-
-  public:
-  // string plan_id = 2;
-  void clear_plan_id() ;
-  const ::std::string& plan_id() const;
-  template <typename Arg_ = const ::std::string&, typename... Args_>
-  void set_plan_id(Arg_&& arg, Args_... args);
-  ::std::string* PROTOBUF_NONNULL mutable_plan_id();
-  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_plan_id();
-  void set_allocated_plan_id(::std::string* PROTOBUF_NULLABLE value);
-
-  private:
-  const ::std::string& _internal_plan_id() const;
-  PROTOBUF_ALWAYS_INLINE void _internal_set_plan_id(const ::std::string& value);
-  ::std::string* PROTOBUF_NONNULL _internal_mutable_plan_id();
-
-  public:
-  // string stage_id = 3;
-  void clear_stage_id() ;
-  const ::std::string& stage_id() const;
-  template <typename Arg_ = const ::std::string&, typename... Args_>
-  void set_stage_id(Arg_&& arg, Args_... args);
-  ::std::string* PROTOBUF_NONNULL mutable_stage_id();
-  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_stage_id();
-  void set_allocated_stage_id(::std::string* PROTOBUF_NULLABLE value);
-
-  private:
-  const ::std::string& _internal_stage_id() const;
-  PROTOBUF_ALWAYS_INLINE void _internal_set_stage_id(const ::std::string& value);
-  ::std::string* PROTOBUF_NONNULL _internal_mutable_stage_id();
-
-  public:
-  // string task_id = 4;
-  void clear_task_id() ;
-  const ::std::string& task_id() const;
-  template <typename Arg_ = const ::std::string&, typename... Args_>
-  void set_task_id(Arg_&& arg, Args_... args);
-  ::std::string* PROTOBUF_NONNULL mutable_task_id();
-  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_task_id();
-  void set_allocated_task_id(::std::string* PROTOBUF_NULLABLE value);
-
-  private:
-  const ::std::string& _internal_task_id() const;
-  PROTOBUF_ALWAYS_INLINE void _internal_set_task_id(const ::std::string& value);
-  ::std::string* PROTOBUF_NONNULL _internal_mutable_task_id();
-
-  public:
-  // string operator_name = 5;
-  void clear_operator_name() ;
-  const ::std::string& operator_name() const;
-  template <typename Arg_ = const ::std::string&, typename... Args_>
-  void set_operator_name(Arg_&& arg, Args_... args);
-  ::std::string* PROTOBUF_NONNULL mutable_operator_name();
-  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_operator_name();
-  void set_allocated_operator_name(::std::string* PROTOBUF_NULLABLE value);
-
-  private:
-  const ::std::string& _internal_operator_name() const;
-  PROTOBUF_ALWAYS_INLINE void _internal_set_operator_name(const ::std::string& value);
-  ::std::string* PROTOBUF_NONNULL _internal_mutable_operator_name();
-
-  public:
-  // string partition_key = 6;
-  void clear_partition_key() ;
-  const ::std::string& partition_key() const;
-  template <typename Arg_ = const ::std::string&, typename... Args_>
-  void set_partition_key(Arg_&& arg, Args_... args);
-  ::std::string* PROTOBUF_NONNULL mutable_partition_key();
-  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_partition_key();
-  void set_allocated_partition_key(::std::string* PROTOBUF_NULLABLE value);
-
-  private:
-  const ::std::string& _internal_partition_key() const;
-  PROTOBUF_ALWAYS_INLINE void _internal_set_partition_key(const ::std::string& value);
-  ::std::string* PROTOBUF_NONNULL _internal_mutable_partition_key();
-
-  public:
-  // .google.protobuf.Any params = 11;
-  bool has_params() const;
-  void clear_params() ;
-  const ::google::protobuf::Any& params() const;
-  [[nodiscard]] ::google::protobuf::Any* PROTOBUF_NULLABLE release_params();
-  ::google::protobuf::Any* PROTOBUF_NONNULL mutable_params();
-  void set_allocated_params(::google::protobuf::Any* PROTOBUF_NULLABLE value);
-  void unsafe_arena_set_allocated_params(::google::protobuf::Any* PROTOBUF_NULLABLE value);
-  ::google::protobuf::Any* PROTOBUF_NULLABLE unsafe_arena_release_params();
-
-  private:
-  const ::google::protobuf::Any& _internal_params() const;
-  ::google::protobuf::Any* PROTOBUF_NONNULL _internal_mutable_params();
-
-  public:
-  // uint32 attempt = 7;
-  void clear_attempt() ;
-  ::uint32_t attempt() const;
-  void set_attempt(::uint32_t value);
-
-  private:
-  ::uint32_t _internal_attempt() const;
-  void _internal_set_attempt(::uint32_t value);
-
-  public:
-  // @@protoc_insertion_point(class_scope:hyleon.dag.v1.TaskPayload)
- private:
-  class _Internal;
-  friend class ::google::protobuf::internal::TcParser;
-  static const ::google::protobuf::internal::TcParseTable<4, 11,
-                                   4, 98,
-                                   2>
-      _table_;
-
-  friend class ::google::protobuf::MessageLite;
-  friend class ::google::protobuf::Arena;
-  template <typename T>
-  friend class ::google::protobuf::Arena::InternalHelper;
-  using InternalArenaConstructable_ = void;
-  using DestructorSkippable_ = void;
-  struct Impl_ {
-    inline explicit constexpr Impl_(::google::protobuf::internal::ConstantInitialized) noexcept;
-    inline explicit Impl_(
-        ::google::protobuf::internal::InternalVisibility visibility,
-        ::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
-    inline explicit Impl_(
-        ::google::protobuf::internal::InternalVisibility visibility,
-        ::google::protobuf::Arena* PROTOBUF_NULLABLE arena, const Impl_& from,
-        const TaskPayload& from_msg);
-    ::google::protobuf::internal::HasBits<1> _has_bits_;
-    ::google::protobuf::internal::CachedSize _cached_size_;
-    ::google::protobuf::RepeatedPtrField< ::hyleon::dag::v1::ExchangeSpec > input_exchanges_;
-    ::google::protobuf::RepeatedPtrField< ::hyleon::dag::v1::ExchangeEndpoint > input_endpoints_;
-    ::google::protobuf::RepeatedPtrField< ::hyleon::dag::v1::ExchangeSpec > output_exchanges_;
-    ::google::protobuf::internal::ArenaStringPtr query_id_;
-    ::google::protobuf::internal::ArenaStringPtr plan_id_;
-    ::google::protobuf::internal::ArenaStringPtr stage_id_;
-    ::google::protobuf::internal::ArenaStringPtr task_id_;
-    ::google::protobuf::internal::ArenaStringPtr operator_name_;
-    ::google::protobuf::internal::ArenaStringPtr partition_key_;
-    ::google::protobuf::Any* PROTOBUF_NULLABLE params_;
-    ::uint32_t attempt_;
-    PROTOBUF_TSAN_DECLARE_MEMBER
-  };
-  union { Impl_ _impl_; };
-  friend struct ::TableStruct_hyleon_2fdag_2fv1_2fplan_2eproto;
-};
-
-extern const ::google::protobuf::internal::ClassDataFull TaskPayload_class_data_;
-// -------------------------------------------------------------------
-
 class OperatorDag final : public ::google::protobuf::Message
 /* @@protoc_insertion_point(class_definition:hyleon.dag.v1.OperatorDag) */ {
  public:
@@ -3537,6 +3171,389 @@ class OperatorDag final : public ::google::protobuf::Message
 };
 
 extern const ::google::protobuf::internal::ClassDataFull OperatorDag_class_data_;
+// -------------------------------------------------------------------
+
+class TaskPayload final : public ::google::protobuf::Message
+/* @@protoc_insertion_point(class_definition:hyleon.dag.v1.TaskPayload) */ {
+ public:
+  inline TaskPayload() : TaskPayload(nullptr) {}
+  ~TaskPayload() PROTOBUF_FINAL;
+
+#if defined(PROTOBUF_CUSTOM_VTABLE)
+  void operator delete(TaskPayload* PROTOBUF_NONNULL msg, ::std::destroying_delete_t) {
+    SharedDtor(*msg);
+    ::google::protobuf::internal::SizedDelete(msg, sizeof(TaskPayload));
+  }
+#endif
+
+  template <typename = void>
+  explicit PROTOBUF_CONSTEXPR TaskPayload(::google::protobuf::internal::ConstantInitialized);
+
+  inline TaskPayload(const TaskPayload& from) : TaskPayload(nullptr, from) {}
+  inline TaskPayload(TaskPayload&& from) noexcept
+      : TaskPayload(nullptr, ::std::move(from)) {}
+  inline TaskPayload& operator=(const TaskPayload& from) {
+    CopyFrom(from);
+    return *this;
+  }
+  inline TaskPayload& operator=(TaskPayload&& from) noexcept {
+    if (this == &from) return *this;
+    if (::google::protobuf::internal::CanMoveWithInternalSwap(GetArena(), from.GetArena())) {
+      InternalSwap(&from);
+    } else {
+      CopyFrom(from);
+    }
+    return *this;
+  }
+
+  inline const ::google::protobuf::UnknownFieldSet& unknown_fields() const
+      ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return _internal_metadata_.unknown_fields<::google::protobuf::UnknownFieldSet>(::google::protobuf::UnknownFieldSet::default_instance);
+  }
+  inline ::google::protobuf::UnknownFieldSet* PROTOBUF_NONNULL mutable_unknown_fields()
+      ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return _internal_metadata_.mutable_unknown_fields<::google::protobuf::UnknownFieldSet>();
+  }
+
+  static const ::google::protobuf::Descriptor* PROTOBUF_NONNULL descriptor() {
+    return GetDescriptor();
+  }
+  static const ::google::protobuf::Descriptor* PROTOBUF_NONNULL GetDescriptor() {
+    return default_instance().GetMetadata().descriptor;
+  }
+  static const ::google::protobuf::Reflection* PROTOBUF_NONNULL GetReflection() {
+    return default_instance().GetMetadata().reflection;
+  }
+  static const TaskPayload& default_instance() {
+    return *reinterpret_cast<const TaskPayload*>(
+        &_TaskPayload_default_instance_);
+  }
+  static constexpr int kIndexInFileMessages = 12;
+  friend void swap(TaskPayload& a, TaskPayload& b) { a.Swap(&b); }
+  inline void Swap(TaskPayload* PROTOBUF_NONNULL other) {
+    if (other == this) return;
+    if (::google::protobuf::internal::CanUseInternalSwap(GetArena(), other->GetArena())) {
+      InternalSwap(other);
+    } else {
+      ::google::protobuf::internal::GenericSwap(this, other);
+    }
+  }
+  void UnsafeArenaSwap(TaskPayload* PROTOBUF_NONNULL other) {
+    if (other == this) return;
+    ABSL_DCHECK(GetArena() == other->GetArena());
+    InternalSwap(other);
+  }
+
+  // implements Message ----------------------------------------------
+
+  TaskPayload* PROTOBUF_NONNULL New(::google::protobuf::Arena* PROTOBUF_NULLABLE arena = nullptr) const {
+    return ::google::protobuf::Message::DefaultConstruct<TaskPayload>(arena);
+  }
+  using ::google::protobuf::Message::CopyFrom;
+  void CopyFrom(const TaskPayload& from);
+  using ::google::protobuf::Message::MergeFrom;
+  void MergeFrom(const TaskPayload& from) { TaskPayload::MergeImpl(*this, from); }
+
+  private:
+  static void MergeImpl(::google::protobuf::MessageLite& to_msg,
+                        const ::google::protobuf::MessageLite& from_msg);
+
+  public:
+  bool IsInitialized() const {
+    return true;
+  }
+  ABSL_ATTRIBUTE_REINITIALIZES void Clear() PROTOBUF_FINAL;
+  #if defined(PROTOBUF_CUSTOM_VTABLE)
+  private:
+  static ::size_t ByteSizeLong(const ::google::protobuf::MessageLite& msg);
+  static ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
+      const ::google::protobuf::MessageLite& msg, ::uint8_t* PROTOBUF_NONNULL target,
+      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream);
+
+  public:
+  ::size_t ByteSizeLong() const { return ByteSizeLong(*this); }
+  ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
+      ::uint8_t* PROTOBUF_NONNULL target,
+      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream) const {
+    return _InternalSerialize(*this, target, stream);
+  }
+  #else   // PROTOBUF_CUSTOM_VTABLE
+  ::size_t ByteSizeLong() const final;
+  ::uint8_t* PROTOBUF_NONNULL _InternalSerialize(
+      ::uint8_t* PROTOBUF_NONNULL target,
+      ::google::protobuf::io::EpsCopyOutputStream* PROTOBUF_NONNULL stream) const final;
+  #endif  // PROTOBUF_CUSTOM_VTABLE
+  int GetCachedSize() const { return _impl_._cached_size_.Get(); }
+
+  private:
+  void SharedCtor(::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  static void SharedDtor(MessageLite& self);
+  void InternalSwap(TaskPayload* PROTOBUF_NONNULL other);
+ private:
+  template <typename T>
+  friend ::absl::string_view(::google::protobuf::internal::GetAnyMessageName)();
+  static ::absl::string_view FullMessageName() { return "hyleon.dag.v1.TaskPayload"; }
+
+  explicit TaskPayload(::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  TaskPayload(::google::protobuf::Arena* PROTOBUF_NULLABLE arena, const TaskPayload& from);
+  TaskPayload(
+      ::google::protobuf::Arena* PROTOBUF_NULLABLE arena, TaskPayload&& from) noexcept
+      : TaskPayload(arena) {
+    *this = ::std::move(from);
+  }
+  const ::google::protobuf::internal::ClassData* PROTOBUF_NONNULL GetClassData() const PROTOBUF_FINAL;
+  static void* PROTOBUF_NONNULL PlacementNew_(
+      const void* PROTOBUF_NONNULL, void* PROTOBUF_NONNULL mem,
+      ::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+  static constexpr auto InternalNewImpl_();
+
+ public:
+  static constexpr auto InternalGenerateClassData_();
+
+  ::google::protobuf::Metadata GetMetadata() const;
+  // nested types ----------------------------------------------------
+
+  // accessors -------------------------------------------------------
+  enum : int {
+    kInputExchangesFieldNumber = 8,
+    kInputEndpointsFieldNumber = 9,
+    kOutputExchangesFieldNumber = 10,
+    kQueryIdFieldNumber = 1,
+    kPlanIdFieldNumber = 2,
+    kStageIdFieldNumber = 3,
+    kTaskIdFieldNumber = 4,
+    kOperatorNameFieldNumber = 5,
+    kPartitionKeyFieldNumber = 6,
+    kParamsFieldNumber = 11,
+    kOperatorDagFieldNumber = 12,
+    kAttemptFieldNumber = 7,
+  };
+  // repeated .hyleon.dag.v1.ExchangeSpec input_exchanges = 8;
+  int input_exchanges_size() const;
+  private:
+  int _internal_input_exchanges_size() const;
+
+  public:
+  void clear_input_exchanges() ;
+  ::hyleon::dag::v1::ExchangeSpec* PROTOBUF_NONNULL mutable_input_exchanges(int index);
+  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>* PROTOBUF_NONNULL mutable_input_exchanges();
+
+  private:
+  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>& _internal_input_exchanges() const;
+  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>* PROTOBUF_NONNULL _internal_mutable_input_exchanges();
+  public:
+  const ::hyleon::dag::v1::ExchangeSpec& input_exchanges(int index) const;
+  ::hyleon::dag::v1::ExchangeSpec* PROTOBUF_NONNULL add_input_exchanges();
+  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>& input_exchanges() const;
+  // repeated .hyleon.dag.v1.ExchangeEndpoint input_endpoints = 9;
+  int input_endpoints_size() const;
+  private:
+  int _internal_input_endpoints_size() const;
+
+  public:
+  void clear_input_endpoints() ;
+  ::hyleon::dag::v1::ExchangeEndpoint* PROTOBUF_NONNULL mutable_input_endpoints(int index);
+  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeEndpoint>* PROTOBUF_NONNULL mutable_input_endpoints();
+
+  private:
+  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeEndpoint>& _internal_input_endpoints() const;
+  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeEndpoint>* PROTOBUF_NONNULL _internal_mutable_input_endpoints();
+  public:
+  const ::hyleon::dag::v1::ExchangeEndpoint& input_endpoints(int index) const;
+  ::hyleon::dag::v1::ExchangeEndpoint* PROTOBUF_NONNULL add_input_endpoints();
+  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeEndpoint>& input_endpoints() const;
+  // repeated .hyleon.dag.v1.ExchangeSpec output_exchanges = 10;
+  int output_exchanges_size() const;
+  private:
+  int _internal_output_exchanges_size() const;
+
+  public:
+  void clear_output_exchanges() ;
+  ::hyleon::dag::v1::ExchangeSpec* PROTOBUF_NONNULL mutable_output_exchanges(int index);
+  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>* PROTOBUF_NONNULL mutable_output_exchanges();
+
+  private:
+  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>& _internal_output_exchanges() const;
+  ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>* PROTOBUF_NONNULL _internal_mutable_output_exchanges();
+  public:
+  const ::hyleon::dag::v1::ExchangeSpec& output_exchanges(int index) const;
+  ::hyleon::dag::v1::ExchangeSpec* PROTOBUF_NONNULL add_output_exchanges();
+  const ::google::protobuf::RepeatedPtrField<::hyleon::dag::v1::ExchangeSpec>& output_exchanges() const;
+  // string query_id = 1;
+  void clear_query_id() ;
+  const ::std::string& query_id() const;
+  template <typename Arg_ = const ::std::string&, typename... Args_>
+  void set_query_id(Arg_&& arg, Args_... args);
+  ::std::string* PROTOBUF_NONNULL mutable_query_id();
+  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_query_id();
+  void set_allocated_query_id(::std::string* PROTOBUF_NULLABLE value);
+
+  private:
+  const ::std::string& _internal_query_id() const;
+  PROTOBUF_ALWAYS_INLINE void _internal_set_query_id(const ::std::string& value);
+  ::std::string* PROTOBUF_NONNULL _internal_mutable_query_id();
+
+  public:
+  // string plan_id = 2;
+  void clear_plan_id() ;
+  const ::std::string& plan_id() const;
+  template <typename Arg_ = const ::std::string&, typename... Args_>
+  void set_plan_id(Arg_&& arg, Args_... args);
+  ::std::string* PROTOBUF_NONNULL mutable_plan_id();
+  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_plan_id();
+  void set_allocated_plan_id(::std::string* PROTOBUF_NULLABLE value);
+
+  private:
+  const ::std::string& _internal_plan_id() const;
+  PROTOBUF_ALWAYS_INLINE void _internal_set_plan_id(const ::std::string& value);
+  ::std::string* PROTOBUF_NONNULL _internal_mutable_plan_id();
+
+  public:
+  // string stage_id = 3;
+  void clear_stage_id() ;
+  const ::std::string& stage_id() const;
+  template <typename Arg_ = const ::std::string&, typename... Args_>
+  void set_stage_id(Arg_&& arg, Args_... args);
+  ::std::string* PROTOBUF_NONNULL mutable_stage_id();
+  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_stage_id();
+  void set_allocated_stage_id(::std::string* PROTOBUF_NULLABLE value);
+
+  private:
+  const ::std::string& _internal_stage_id() const;
+  PROTOBUF_ALWAYS_INLINE void _internal_set_stage_id(const ::std::string& value);
+  ::std::string* PROTOBUF_NONNULL _internal_mutable_stage_id();
+
+  public:
+  // string task_id = 4;
+  void clear_task_id() ;
+  const ::std::string& task_id() const;
+  template <typename Arg_ = const ::std::string&, typename... Args_>
+  void set_task_id(Arg_&& arg, Args_... args);
+  ::std::string* PROTOBUF_NONNULL mutable_task_id();
+  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_task_id();
+  void set_allocated_task_id(::std::string* PROTOBUF_NULLABLE value);
+
+  private:
+  const ::std::string& _internal_task_id() const;
+  PROTOBUF_ALWAYS_INLINE void _internal_set_task_id(const ::std::string& value);
+  ::std::string* PROTOBUF_NONNULL _internal_mutable_task_id();
+
+  public:
+  // string operator_name = 5;
+  void clear_operator_name() ;
+  const ::std::string& operator_name() const;
+  template <typename Arg_ = const ::std::string&, typename... Args_>
+  void set_operator_name(Arg_&& arg, Args_... args);
+  ::std::string* PROTOBUF_NONNULL mutable_operator_name();
+  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_operator_name();
+  void set_allocated_operator_name(::std::string* PROTOBUF_NULLABLE value);
+
+  private:
+  const ::std::string& _internal_operator_name() const;
+  PROTOBUF_ALWAYS_INLINE void _internal_set_operator_name(const ::std::string& value);
+  ::std::string* PROTOBUF_NONNULL _internal_mutable_operator_name();
+
+  public:
+  // string partition_key = 6;
+  void clear_partition_key() ;
+  const ::std::string& partition_key() const;
+  template <typename Arg_ = const ::std::string&, typename... Args_>
+  void set_partition_key(Arg_&& arg, Args_... args);
+  ::std::string* PROTOBUF_NONNULL mutable_partition_key();
+  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_partition_key();
+  void set_allocated_partition_key(::std::string* PROTOBUF_NULLABLE value);
+
+  private:
+  const ::std::string& _internal_partition_key() const;
+  PROTOBUF_ALWAYS_INLINE void _internal_set_partition_key(const ::std::string& value);
+  ::std::string* PROTOBUF_NONNULL _internal_mutable_partition_key();
+
+  public:
+  // .google.protobuf.Any params = 11;
+  bool has_params() const;
+  void clear_params() ;
+  const ::google::protobuf::Any& params() const;
+  [[nodiscard]] ::google::protobuf::Any* PROTOBUF_NULLABLE release_params();
+  ::google::protobuf::Any* PROTOBUF_NONNULL mutable_params();
+  void set_allocated_params(::google::protobuf::Any* PROTOBUF_NULLABLE value);
+  void unsafe_arena_set_allocated_params(::google::protobuf::Any* PROTOBUF_NULLABLE value);
+  ::google::protobuf::Any* PROTOBUF_NULLABLE unsafe_arena_release_params();
+
+  private:
+  const ::google::protobuf::Any& _internal_params() const;
+  ::google::protobuf::Any* PROTOBUF_NONNULL _internal_mutable_params();
+
+  public:
+  // .hyleon.dag.v1.OperatorDag operator_dag = 12;
+  bool has_operator_dag() const;
+  void clear_operator_dag() ;
+  const ::hyleon::dag::v1::OperatorDag& operator_dag() const;
+  [[nodiscard]] ::hyleon::dag::v1::OperatorDag* PROTOBUF_NULLABLE release_operator_dag();
+  ::hyleon::dag::v1::OperatorDag* PROTOBUF_NONNULL mutable_operator_dag();
+  void set_allocated_operator_dag(::hyleon::dag::v1::OperatorDag* PROTOBUF_NULLABLE value);
+  void unsafe_arena_set_allocated_operator_dag(::hyleon::dag::v1::OperatorDag* PROTOBUF_NULLABLE value);
+  ::hyleon::dag::v1::OperatorDag* PROTOBUF_NULLABLE unsafe_arena_release_operator_dag();
+
+  private:
+  const ::hyleon::dag::v1::OperatorDag& _internal_operator_dag() const;
+  ::hyleon::dag::v1::OperatorDag* PROTOBUF_NONNULL _internal_mutable_operator_dag();
+
+  public:
+  // uint32 attempt = 7;
+  void clear_attempt() ;
+  ::uint32_t attempt() const;
+  void set_attempt(::uint32_t value);
+
+  private:
+  ::uint32_t _internal_attempt() const;
+  void _internal_set_attempt(::uint32_t value);
+
+  public:
+  // @@protoc_insertion_point(class_scope:hyleon.dag.v1.TaskPayload)
+ private:
+  class _Internal;
+  friend class ::google::protobuf::internal::TcParser;
+  static const ::google::protobuf::internal::TcParseTable<4, 12,
+                                   5, 98,
+                                   2>
+      _table_;
+
+  friend class ::google::protobuf::MessageLite;
+  friend class ::google::protobuf::Arena;
+  template <typename T>
+  friend class ::google::protobuf::Arena::InternalHelper;
+  using InternalArenaConstructable_ = void;
+  using DestructorSkippable_ = void;
+  struct Impl_ {
+    inline explicit constexpr Impl_(::google::protobuf::internal::ConstantInitialized) noexcept;
+    inline explicit Impl_(
+        ::google::protobuf::internal::InternalVisibility visibility,
+        ::google::protobuf::Arena* PROTOBUF_NULLABLE arena);
+    inline explicit Impl_(
+        ::google::protobuf::internal::InternalVisibility visibility,
+        ::google::protobuf::Arena* PROTOBUF_NULLABLE arena, const Impl_& from,
+        const TaskPayload& from_msg);
+    ::google::protobuf::internal::HasBits<1> _has_bits_;
+    ::google::protobuf::internal::CachedSize _cached_size_;
+    ::google::protobuf::RepeatedPtrField< ::hyleon::dag::v1::ExchangeSpec > input_exchanges_;
+    ::google::protobuf::RepeatedPtrField< ::hyleon::dag::v1::ExchangeEndpoint > input_endpoints_;
+    ::google::protobuf::RepeatedPtrField< ::hyleon::dag::v1::ExchangeSpec > output_exchanges_;
+    ::google::protobuf::internal::ArenaStringPtr query_id_;
+    ::google::protobuf::internal::ArenaStringPtr plan_id_;
+    ::google::protobuf::internal::ArenaStringPtr stage_id_;
+    ::google::protobuf::internal::ArenaStringPtr task_id_;
+    ::google::protobuf::internal::ArenaStringPtr operator_name_;
+    ::google::protobuf::internal::ArenaStringPtr partition_key_;
+    ::google::protobuf::Any* PROTOBUF_NULLABLE params_;
+    ::hyleon::dag::v1::OperatorDag* PROTOBUF_NULLABLE operator_dag_;
+    ::uint32_t attempt_;
+    PROTOBUF_TSAN_DECLARE_MEMBER
+  };
+  union { Impl_ _impl_; };
+  friend struct ::TableStruct_hyleon_2fdag_2fv1_2fplan_2eproto;
+};
+
+extern const ::google::protobuf::internal::ClassDataFull TaskPayload_class_data_;
 // -------------------------------------------------------------------
 
 class PlanFragment final : public ::google::protobuf::Message
@@ -7970,7 +7987,7 @@ inline void TaskPayload::clear_attempt() {
   ::google::protobuf::internal::TSanWrite(&_impl_);
   _impl_.attempt_ = 0u;
   ClearHasBit(_impl_._has_bits_[0],
-                  0x00000400U);
+                  0x00000800U);
 }
 inline ::uint32_t TaskPayload::attempt() const {
   // @@protoc_insertion_point(field_get:hyleon.dag.v1.TaskPayload.attempt)
@@ -7978,7 +7995,7 @@ inline ::uint32_t TaskPayload::attempt() const {
 }
 inline void TaskPayload::set_attempt(::uint32_t value) {
   _internal_set_attempt(value);
-  SetHasBit(_impl_._has_bits_[0], 0x00000400U);
+  SetHasBit(_impl_._has_bits_[0], 0x00000800U);
   // @@protoc_insertion_point(field_set:hyleon.dag.v1.TaskPayload.attempt)
 }
 inline ::uint32_t TaskPayload::_internal_attempt() const {
@@ -8249,6 +8266,105 @@ inline void TaskPayload::set_allocated_params(::google::protobuf::Any* PROTOBUF_
 
   _impl_.params_ = reinterpret_cast<::google::protobuf::Any*>(value);
   // @@protoc_insertion_point(field_set_allocated:hyleon.dag.v1.TaskPayload.params)
+}
+
+// .hyleon.dag.v1.OperatorDag operator_dag = 12;
+inline bool TaskPayload::has_operator_dag() const {
+  bool value = CheckHasBit(_impl_._has_bits_[0], 0x00000400U);
+  PROTOBUF_ASSUME(!value || _impl_.operator_dag_ != nullptr);
+  return value;
+}
+inline void TaskPayload::clear_operator_dag() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  if (_impl_.operator_dag_ != nullptr) _impl_.operator_dag_->Clear();
+  ClearHasBit(_impl_._has_bits_[0],
+                  0x00000400U);
+}
+inline const ::hyleon::dag::v1::OperatorDag& TaskPayload::_internal_operator_dag() const {
+  ::google::protobuf::internal::TSanRead(&_impl_);
+  const ::hyleon::dag::v1::OperatorDag* p = _impl_.operator_dag_;
+  return p != nullptr ? *p : reinterpret_cast<const ::hyleon::dag::v1::OperatorDag&>(::hyleon::dag::v1::_OperatorDag_default_instance_);
+}
+inline const ::hyleon::dag::v1::OperatorDag& TaskPayload::operator_dag() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  // @@protoc_insertion_point(field_get:hyleon.dag.v1.TaskPayload.operator_dag)
+  return _internal_operator_dag();
+}
+inline void TaskPayload::unsafe_arena_set_allocated_operator_dag(
+    ::hyleon::dag::v1::OperatorDag* PROTOBUF_NULLABLE value) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  if (GetArena() == nullptr) {
+    delete reinterpret_cast<::google::protobuf::MessageLite*>(_impl_.operator_dag_);
+  }
+  _impl_.operator_dag_ = reinterpret_cast<::hyleon::dag::v1::OperatorDag*>(value);
+  if (value != nullptr) {
+    SetHasBit(_impl_._has_bits_[0], 0x00000400U);
+  } else {
+    ClearHasBit(_impl_._has_bits_[0], 0x00000400U);
+  }
+  // @@protoc_insertion_point(field_unsafe_arena_set_allocated:hyleon.dag.v1.TaskPayload.operator_dag)
+}
+inline ::hyleon::dag::v1::OperatorDag* PROTOBUF_NULLABLE TaskPayload::release_operator_dag() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+
+  ClearHasBit(_impl_._has_bits_[0], 0x00000400U);
+  ::hyleon::dag::v1::OperatorDag* released = _impl_.operator_dag_;
+  _impl_.operator_dag_ = nullptr;
+  if (::google::protobuf::internal::DebugHardenForceCopyInRelease()) {
+    auto* old = reinterpret_cast<::google::protobuf::MessageLite*>(released);
+    released = ::google::protobuf::internal::DuplicateIfNonNull(released);
+    if (GetArena() == nullptr) {
+      delete old;
+    }
+  } else {
+    if (GetArena() != nullptr) {
+      released = ::google::protobuf::internal::DuplicateIfNonNull(released);
+    }
+  }
+  return released;
+}
+inline ::hyleon::dag::v1::OperatorDag* PROTOBUF_NULLABLE TaskPayload::unsafe_arena_release_operator_dag() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  // @@protoc_insertion_point(field_release:hyleon.dag.v1.TaskPayload.operator_dag)
+
+  ClearHasBit(_impl_._has_bits_[0], 0x00000400U);
+  ::hyleon::dag::v1::OperatorDag* temp = _impl_.operator_dag_;
+  _impl_.operator_dag_ = nullptr;
+  return temp;
+}
+inline ::hyleon::dag::v1::OperatorDag* PROTOBUF_NONNULL TaskPayload::_internal_mutable_operator_dag() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  if (_impl_.operator_dag_ == nullptr) {
+    auto* p = ::google::protobuf::Message::DefaultConstruct<::hyleon::dag::v1::OperatorDag>(GetArena());
+    _impl_.operator_dag_ = reinterpret_cast<::hyleon::dag::v1::OperatorDag*>(p);
+  }
+  return _impl_.operator_dag_;
+}
+inline ::hyleon::dag::v1::OperatorDag* PROTOBUF_NONNULL TaskPayload::mutable_operator_dag()
+    ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  SetHasBit(_impl_._has_bits_[0], 0x00000400U);
+  ::hyleon::dag::v1::OperatorDag* _msg = _internal_mutable_operator_dag();
+  // @@protoc_insertion_point(field_mutable:hyleon.dag.v1.TaskPayload.operator_dag)
+  return _msg;
+}
+inline void TaskPayload::set_allocated_operator_dag(::hyleon::dag::v1::OperatorDag* PROTOBUF_NULLABLE value) {
+  ::google::protobuf::Arena* message_arena = GetArena();
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  if (message_arena == nullptr) {
+    delete reinterpret_cast<::google::protobuf::MessageLite*>(_impl_.operator_dag_);
+  }
+
+  if (value != nullptr) {
+    ::google::protobuf::Arena* submessage_arena = value->GetArena();
+    if (message_arena != submessage_arena) {
+      value = ::google::protobuf::internal::GetOwnedMessage(message_arena, value, submessage_arena);
+    }
+    SetHasBit(_impl_._has_bits_[0], 0x00000400U);
+  } else {
+    ClearHasBit(_impl_._has_bits_[0], 0x00000400U);
+  }
+
+  _impl_.operator_dag_ = reinterpret_cast<::hyleon::dag::v1::OperatorDag*>(value);
+  // @@protoc_insertion_point(field_set_allocated:hyleon.dag.v1.TaskPayload.operator_dag)
 }
 
 // -------------------------------------------------------------------

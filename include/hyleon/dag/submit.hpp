@@ -2,6 +2,8 @@
 
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace hyleon::dag {
 
@@ -31,6 +33,7 @@ struct PlanSubmitResult {
   std::string error_sqlstate;
   std::string error_message;
   std::string metrics_json;
+  std::vector<std::pair<std::string, std::string>> runtime_rows;
 };
 
 using PlanSubmitter = std::function<PlanSubmitResult(const PlanSubmitRequest&)>;

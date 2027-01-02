@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -9,42 +8,33 @@
 
 namespace hyleon::dag {
 
-class ExchangeServer {
+// One Arrow IPC record batch carried by the Flight data plane. The schema is
+// the Arrow IPC Schema message stored in FlightInfo.schema; data_header and
+// data_body are the FlightData fields for one RecordBatch message.
+struct ArrowIpcBatch {
+  std::string schema;
+  std::string data_header;
+  std::string data_body;
+  int64_t num_rows = 0;
+
+  [[nodiscard]] int64_t NumBytes() const {
+    return static_cast<int64_t>(schema.size() + data_header.size() + data_body.size());
+  }
+};
+
+// Data-plane interface implemented by the server-side Exchange service. DAG
+// operators depend only on this interface, not on gRPC or Flight protobufs.
+class ExchangeRuntime {
 public:
-  explicit ExchangeServer(std::string advertise_host);
-  ~ExchangeServer();
-  ExchangeServer(const ExchangeServer&) = delete;
-  ExchangeServer& operator=(const ExchangeServer&) = delete;
+  virtual ~ExchangeRuntime() = default;
 
-  void Start();
-  void Stop();
-  [[nodiscard]] uint32_t Port() const;
-  [[nodiscard]] const std::string& AdvertiseHost() const;
+  virtual bool Publish(const std::string& exchange_id, const std::string& writer_task_id,
+                       uint32_t attempt, uint64_t lease_epoch,
+                       const std::vector<ArrowIpcBatch>& batches, uint32_t lease_seconds,
+                       v1::ExchangeEndpoint& out_endpoint, std::string& error) = 0;
 
-  // Registers an in-memory exchange stream. Ticket key is the serialized
-  // ExchangeTicket bytes (hex-safe binary string). The stream remains readable
-  // until lease_seconds elapses or Stop() is called.
-  void Publish(const std::string& ticket_key, std::vector<std::string> chunks, uint32_t lease_seconds);
-
-private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  virtual bool Pull(const v1::ExchangeEndpoint& endpoint, uint32_t timeout_ms,
+                    std::vector<ArrowIpcBatch>& out_batches, std::string& error) = 0;
 };
-
-struct ExchangePullResult {
-  bool ok = false;
-  std::vector<std::string> chunks;
-  std::string error;
-};
-
-v1::ExchangeTicket MakeExchangeTicket(const std::string& exchange_id,
-                                      const std::string& writer_task_id, uint32_t reader_index,
-                                      uint64_t lease_epoch);
-std::string SerializeExchangeTicket(const v1::ExchangeTicket& ticket);
-v1::ExchangeEndpoint PublishExchange(ExchangeServer& server, const std::string& exchange_id,
-                                     const std::string& writer_task_id, uint32_t attempt,
-                                     uint64_t lease_epoch, std::vector<std::string> chunks,
-                                     uint32_t lease_seconds = 600);
-ExchangePullResult PullExchange(const v1::ExchangeEndpoint& endpoint, uint32_t timeout_ms = 30000);
 
 }  // namespace hyleon::dag

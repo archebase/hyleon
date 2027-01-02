@@ -14,7 +14,11 @@ inline constexpr const char* kHelperSchemaName = "main";
 inline constexpr const char* kScanSchemaName = "main";
 inline constexpr const char* kScanFunctionName = "__lance_scan";
 
-inline constexpr std::array<const char*, 55> kHelperNames = {
+inline constexpr std::array<const char*, 59> kHelperNames = {
+    "__hyleon_dag_queries",
+    "__hyleon_dag_query_exchanges",
+    "__hyleon_dag_query_stages",
+    "__hyleon_dag_query_tasks",
     "__hyleon_bootstrap_role",
     "__hyleon_column_list",
     "__hyleon_create_table",

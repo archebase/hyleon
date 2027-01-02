@@ -365,53 +365,6 @@ struct TaskResultDefaultTypeInternal {
 PROTOBUF_ATTRIBUTE_NO_DESTROY PROTOBUF_CONSTINIT
     PROTOBUF_ATTRIBUTE_INIT_PRIORITY1 TaskResultDefaultTypeInternal _TaskResult_default_instance_;
 
-inline constexpr TaskPayload::Impl_::Impl_(
-    ::_pbi::ConstantInitialized) noexcept
-      : _cached_size_{0},
-        input_exchanges_{},
-        input_endpoints_{},
-        output_exchanges_{},
-        query_id_(
-            &::google::protobuf::internal::fixed_address_empty_string,
-            ::_pbi::ConstantInitialized()),
-        plan_id_(
-            &::google::protobuf::internal::fixed_address_empty_string,
-            ::_pbi::ConstantInitialized()),
-        stage_id_(
-            &::google::protobuf::internal::fixed_address_empty_string,
-            ::_pbi::ConstantInitialized()),
-        task_id_(
-            &::google::protobuf::internal::fixed_address_empty_string,
-            ::_pbi::ConstantInitialized()),
-        operator_name_(
-            &::google::protobuf::internal::fixed_address_empty_string,
-            ::_pbi::ConstantInitialized()),
-        partition_key_(
-            &::google::protobuf::internal::fixed_address_empty_string,
-            ::_pbi::ConstantInitialized()),
-        params_{nullptr},
-        attempt_{0u} {}
-
-template <typename>
-PROTOBUF_CONSTEXPR TaskPayload::TaskPayload(::_pbi::ConstantInitialized)
-#if defined(PROTOBUF_CUSTOM_VTABLE)
-    : ::google::protobuf::Message(TaskPayload_class_data_.base()),
-#else   // PROTOBUF_CUSTOM_VTABLE
-    : ::google::protobuf::Message(),
-#endif  // PROTOBUF_CUSTOM_VTABLE
-      _impl_(::_pbi::ConstantInitialized()) {
-}
-struct TaskPayloadDefaultTypeInternal {
-  PROTOBUF_CONSTEXPR TaskPayloadDefaultTypeInternal() : _instance(::_pbi::ConstantInitialized{}) {}
-  ~TaskPayloadDefaultTypeInternal() {}
-  union {
-    TaskPayload _instance;
-  };
-};
-
-PROTOBUF_ATTRIBUTE_NO_DESTROY PROTOBUF_CONSTINIT
-    PROTOBUF_ATTRIBUTE_INIT_PRIORITY1 TaskPayloadDefaultTypeInternal _TaskPayload_default_instance_;
-
 inline constexpr OperatorDag::Impl_::Impl_(
     ::_pbi::ConstantInitialized) noexcept
       : _cached_size_{0},
@@ -440,6 +393,54 @@ struct OperatorDagDefaultTypeInternal {
 
 PROTOBUF_ATTRIBUTE_NO_DESTROY PROTOBUF_CONSTINIT
     PROTOBUF_ATTRIBUTE_INIT_PRIORITY1 OperatorDagDefaultTypeInternal _OperatorDag_default_instance_;
+
+inline constexpr TaskPayload::Impl_::Impl_(
+    ::_pbi::ConstantInitialized) noexcept
+      : _cached_size_{0},
+        input_exchanges_{},
+        input_endpoints_{},
+        output_exchanges_{},
+        query_id_(
+            &::google::protobuf::internal::fixed_address_empty_string,
+            ::_pbi::ConstantInitialized()),
+        plan_id_(
+            &::google::protobuf::internal::fixed_address_empty_string,
+            ::_pbi::ConstantInitialized()),
+        stage_id_(
+            &::google::protobuf::internal::fixed_address_empty_string,
+            ::_pbi::ConstantInitialized()),
+        task_id_(
+            &::google::protobuf::internal::fixed_address_empty_string,
+            ::_pbi::ConstantInitialized()),
+        operator_name_(
+            &::google::protobuf::internal::fixed_address_empty_string,
+            ::_pbi::ConstantInitialized()),
+        partition_key_(
+            &::google::protobuf::internal::fixed_address_empty_string,
+            ::_pbi::ConstantInitialized()),
+        params_{nullptr},
+        operator_dag_{nullptr},
+        attempt_{0u} {}
+
+template <typename>
+PROTOBUF_CONSTEXPR TaskPayload::TaskPayload(::_pbi::ConstantInitialized)
+#if defined(PROTOBUF_CUSTOM_VTABLE)
+    : ::google::protobuf::Message(TaskPayload_class_data_.base()),
+#else   // PROTOBUF_CUSTOM_VTABLE
+    : ::google::protobuf::Message(),
+#endif  // PROTOBUF_CUSTOM_VTABLE
+      _impl_(::_pbi::ConstantInitialized()) {
+}
+struct TaskPayloadDefaultTypeInternal {
+  PROTOBUF_CONSTEXPR TaskPayloadDefaultTypeInternal() : _instance(::_pbi::ConstantInitialized{}) {}
+  ~TaskPayloadDefaultTypeInternal() {}
+  union {
+    TaskPayload _instance;
+  };
+};
+
+PROTOBUF_ATTRIBUTE_NO_DESTROY PROTOBUF_CONSTINIT
+    PROTOBUF_ATTRIBUTE_INIT_PRIORITY1 TaskPayloadDefaultTypeInternal _TaskPayload_default_instance_;
 
 inline constexpr PlanFragment::Impl_::Impl_(
     ::_pbi::ConstantInitialized) noexcept
@@ -683,7 +684,7 @@ const ::uint32_t
         3,
         0x081, // bitmap
         PROTOBUF_FIELD_OFFSET(::hyleon::dag::v1::TaskPayload, _impl_._has_bits_),
-        14, // hasbit index offset
+        15, // hasbit index offset
         PROTOBUF_FIELD_OFFSET(::hyleon::dag::v1::TaskPayload, _impl_.query_id_),
         PROTOBUF_FIELD_OFFSET(::hyleon::dag::v1::TaskPayload, _impl_.plan_id_),
         PROTOBUF_FIELD_OFFSET(::hyleon::dag::v1::TaskPayload, _impl_.stage_id_),
@@ -695,17 +696,19 @@ const ::uint32_t
         PROTOBUF_FIELD_OFFSET(::hyleon::dag::v1::TaskPayload, _impl_.input_endpoints_),
         PROTOBUF_FIELD_OFFSET(::hyleon::dag::v1::TaskPayload, _impl_.output_exchanges_),
         PROTOBUF_FIELD_OFFSET(::hyleon::dag::v1::TaskPayload, _impl_.params_),
+        PROTOBUF_FIELD_OFFSET(::hyleon::dag::v1::TaskPayload, _impl_.operator_dag_),
         3,
         4,
         5,
         6,
         7,
         8,
-        10,
+        11,
         0,
         1,
         2,
         9,
+        10,
         0x081, // bitmap
         PROTOBUF_FIELD_OFFSET(::hyleon::dag::v1::TaskResult, _impl_._has_bits_),
         13, // hasbit index offset
@@ -746,7 +749,7 @@ static const ::_pbi::MigrationSchema
         {114, sizeof(::hyleon::dag::v1::PlanFragment)},
         {141, sizeof(::hyleon::dag::v1::DistributedPlan)},
         {154, sizeof(::hyleon::dag::v1::TaskPayload)},
-        {179, sizeof(::hyleon::dag::v1::TaskResult)},
+        {181, sizeof(::hyleon::dag::v1::TaskResult)},
 };
 static const ::_pb::Message* PROTOBUF_NONNULL const file_default_instances[] = {
     &::hyleon::dag::v1::_OperatorNode_default_instance_._instance,
@@ -817,7 +820,7 @@ const char descriptor_table_protodef_hyleon_2fdag_2fv1_2fplan_2eproto[] ABSL_ATT
     "hyleon.dag.v1.PlanKind\022+\n\006stages\030\003 \003(\0132\033"
     ".hyleon.dag.v1.PlanFragment\022\036\n\026scenario_"
     "spec_type_url\030\004 \001(\t\022\025\n\rscenario_spec\030\005 \001"
-    "(\014\"\337\002\n\013TaskPayload\022\020\n\010query_id\030\001 \001(\t\022\017\n\007"
+    "(\014\"\221\003\n\013TaskPayload\022\020\n\010query_id\030\001 \001(\t\022\017\n\007"
     "plan_id\030\002 \001(\t\022\020\n\010stage_id\030\003 \001(\t\022\017\n\007task_"
     "id\030\004 \001(\t\022\025\n\roperator_name\030\005 \001(\t\022\025\n\rparti"
     "tion_key\030\006 \001(\t\022\017\n\007attempt\030\007 \001(\r\0224\n\017input"
@@ -825,34 +828,35 @@ const char descriptor_table_protodef_hyleon_2fdag_2fv1_2fplan_2eproto[] ABSL_ATT
     "eSpec\0228\n\017input_endpoints\030\t \003(\0132\037.hyleon."
     "dag.v1.ExchangeEndpoint\0225\n\020output_exchan"
     "ges\030\n \003(\0132\033.hyleon.dag.v1.ExchangeSpec\022$"
-    "\n\006params\030\013 \001(\0132\024.google.protobuf.Any\"\204\002\n"
-    "\nTaskResult\022\017\n\007task_id\030\001 \001(\t\022\n\n\002ok\030\002 \001(\010"
-    "\022\025\n\rerror_message\030\003 \001(\t\022\026\n\016error_sqlstat"
-    "e\030\004 \001(\t\022\024\n\014metrics_json\030\005 \001(\t\022\026\n\016result_"
-    "payload\030\006 \001(\014\022\022\n\nresult_uri\030\007 \001(\t\0229\n\020out"
-    "put_endpoints\030\010 \003(\0132\037.hyleon.dag.v1.Exch"
-    "angeEndpoint\022\026\n\016rows_processed\030\t \001(\003\022\025\n\r"
-    "bytes_written\030\n \001(\003*>\n\010PlanKind\022\031\n\025PLAN_"
-    "KIND_UNSPECIFIED\020\000\022\027\n\023PLAN_KIND_ADD_INDE"
-    "X\020\001*X\n\tStageKind\022\032\n\026STAGE_KIND_UNSPECIFI"
-    "ED\020\000\022\026\n\022STAGE_KIND_EXECUTE\020\001\022\027\n\023STAGE_KI"
-    "ND_FINALIZE\020\002*\267\001\n\014ExchangeKind\022\035\n\031EXCHAN"
-    "GE_KIND_UNSPECIFIED\020\000\022\027\n\023EXCHANGE_KIND_L"
-    "OCAL\020\001\022\030\n\024EXCHANGE_KIND_GATHER\020\002\022\030\n\024EXCH"
-    "ANGE_KIND_SINGLE\020\003\022\033\n\027EXCHANGE_KIND_BROA"
-    "DCAST\020\004\022\036\n\032EXCHANGE_KIND_REDISTRIBUTE\020\005*"
-    "\352\001\n\020PartitioningType\022\034\n\030PARTITIONING_UNS"
-    "PECIFIED\020\000\022\036\n\032PARTITIONING_UNPARTITIONED"
-    "\020\001\022\031\n\025PARTITIONING_FRAGMENT\020\002\022\025\n\021PARTITI"
-    "ONING_HASH\020\003\022\026\n\022PARTITIONING_RANGE\020\004\022\025\n\021"
-    "PARTITIONING_LIST\020\005\022\034\n\030PARTITIONING_ROUN"
-    "D_ROBIN\020\006\022\031\n\025PARTITIONING_DIRECTED\020\007*v\n\020"
-    "ExchangeDelivery\022!\n\035EXCHANGE_DELIVERY_UN"
-    "SPECIFIED\020\000\022\034\n\030EXCHANGE_DELIVERY_STREAM\020"
-    "\001\022!\n\035EXCHANGE_DELIVERY_MATERIALIZE\020\002*\\\n\021"
-    "ExchangeTransport\022\"\n\036EXCHANGE_TRANSPORT_"
-    "UNSPECIFIED\020\000\022#\n\037EXCHANGE_TRANSPORT_ARRO"
-    "W_FLIGHT\020\001b\006proto3"
+    "\n\006params\030\013 \001(\0132\024.google.protobuf.Any\0220\n\014"
+    "operator_dag\030\014 \001(\0132\032.hyleon.dag.v1.Opera"
+    "torDag\"\204\002\n\nTaskResult\022\017\n\007task_id\030\001 \001(\t\022\n"
+    "\n\002ok\030\002 \001(\010\022\025\n\rerror_message\030\003 \001(\t\022\026\n\016err"
+    "or_sqlstate\030\004 \001(\t\022\024\n\014metrics_json\030\005 \001(\t\022"
+    "\026\n\016result_payload\030\006 \001(\014\022\022\n\nresult_uri\030\007 "
+    "\001(\t\0229\n\020output_endpoints\030\010 \003(\0132\037.hyleon.d"
+    "ag.v1.ExchangeEndpoint\022\026\n\016rows_processed"
+    "\030\t \001(\003\022\025\n\rbytes_written\030\n \001(\003*>\n\010PlanKin"
+    "d\022\031\n\025PLAN_KIND_UNSPECIFIED\020\000\022\027\n\023PLAN_KIN"
+    "D_ADD_INDEX\020\001*X\n\tStageKind\022\032\n\026STAGE_KIND"
+    "_UNSPECIFIED\020\000\022\026\n\022STAGE_KIND_EXECUTE\020\001\022\027"
+    "\n\023STAGE_KIND_FINALIZE\020\002*\267\001\n\014ExchangeKind"
+    "\022\035\n\031EXCHANGE_KIND_UNSPECIFIED\020\000\022\027\n\023EXCHA"
+    "NGE_KIND_LOCAL\020\001\022\030\n\024EXCHANGE_KIND_GATHER"
+    "\020\002\022\030\n\024EXCHANGE_KIND_SINGLE\020\003\022\033\n\027EXCHANGE"
+    "_KIND_BROADCAST\020\004\022\036\n\032EXCHANGE_KIND_REDIS"
+    "TRIBUTE\020\005*\352\001\n\020PartitioningType\022\034\n\030PARTIT"
+    "IONING_UNSPECIFIED\020\000\022\036\n\032PARTITIONING_UNP"
+    "ARTITIONED\020\001\022\031\n\025PARTITIONING_FRAGMENT\020\002\022"
+    "\025\n\021PARTITIONING_HASH\020\003\022\026\n\022PARTITIONING_R"
+    "ANGE\020\004\022\025\n\021PARTITIONING_LIST\020\005\022\034\n\030PARTITI"
+    "ONING_ROUND_ROBIN\020\006\022\031\n\025PARTITIONING_DIRE"
+    "CTED\020\007*v\n\020ExchangeDelivery\022!\n\035EXCHANGE_D"
+    "ELIVERY_UNSPECIFIED\020\000\022\034\n\030EXCHANGE_DELIVE"
+    "RY_STREAM\020\001\022!\n\035EXCHANGE_DELIVERY_MATERIA"
+    "LIZE\020\002*\\\n\021ExchangeTransport\022\"\n\036EXCHANGE_"
+    "TRANSPORT_UNSPECIFIED\020\000\022#\n\037EXCHANGE_TRAN"
+    "SPORT_ARROW_FLIGHT\020\001b\006proto3"
 };
 static const ::_pbi::DescriptorTable* PROTOBUF_NONNULL const
     descriptor_table_hyleon_2fdag_2fv1_2fplan_2eproto_deps[2] = {
@@ -863,7 +867,7 @@ static ::absl::once_flag descriptor_table_hyleon_2fdag_2fv1_2fplan_2eproto_once;
 PROTOBUF_CONSTINIT const ::_pbi::DescriptorTable descriptor_table_hyleon_2fdag_2fv1_2fplan_2eproto = {
     false,
     false,
-    3458,
+    3508,
     descriptor_table_protodef_hyleon_2fdag_2fv1_2fplan_2eproto,
     "hyleon/dag/v1/plan.proto",
     &descriptor_table_hyleon_2fdag_2fv1_2fplan_2eproto_once,
@@ -6216,6 +6220,9 @@ TaskPayload::TaskPayload(
   _impl_.params_ = (CheckHasBit(cached_has_bits, 0x00000200U))
                 ? ::google::protobuf::Message::CopyConstruct(arena, *from._impl_.params_)
                 : nullptr;
+  _impl_.operator_dag_ = (CheckHasBit(cached_has_bits, 0x00000400U))
+                ? ::google::protobuf::Message::CopyConstruct(arena, *from._impl_.operator_dag_)
+                : nullptr;
   _impl_.attempt_ = from._impl_.attempt_;
 
   // @@protoc_insertion_point(copy_constructor:hyleon.dag.v1.TaskPayload)
@@ -6261,6 +6268,7 @@ inline void TaskPayload::SharedDtor(MessageLite& self) {
   this_._impl_.operator_name_.Destroy();
   this_._impl_.partition_key_.Destroy();
   delete this_._impl_.params_;
+  delete this_._impl_.operator_dag_;
   this_._impl_.~Impl_();
 }
 
@@ -6327,17 +6335,17 @@ TaskPayload::GetClassData() const {
   return TaskPayload_class_data_.base();
 }
 PROTOBUF_CONSTINIT PROTOBUF_ATTRIBUTE_INIT_PRIORITY1
-const ::_pbi::TcParseTable<4, 11, 4, 98, 2>
+const ::_pbi::TcParseTable<4, 12, 5, 98, 2>
 TaskPayload::_table_ = {
   {
     PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_._has_bits_),
     0, // no _extensions_
-    11, 120,  // max_field_number, fast_idx_mask
+    12, 120,  // max_field_number, fast_idx_mask
     offsetof(decltype(_table_), field_lookup_table),
-    4294965248,  // skipmap
+    4294963200,  // skipmap
     offsetof(decltype(_table_), field_entries),
-    11,  // num_field_entries
-    4,  // num_aux_entries
+    12,  // num_field_entries
+    5,  // num_aux_entries
     offsetof(decltype(_table_), aux_entries),
     TaskPayload_class_data_.base(),
     nullptr,  // post_loop_handler
@@ -6372,8 +6380,8 @@ TaskPayload::_table_ = {
      {50, 8, 0,
       PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.partition_key_)}},
     // uint32 attempt = 7;
-    {::_pbi::TcParser::SingularVarintNoZag1<::uint32_t, offsetof(TaskPayload, _impl_.attempt_), 10>(),
-     {56, 10, 0,
+    {::_pbi::TcParser::SingularVarintNoZag1<::uint32_t, offsetof(TaskPayload, _impl_.attempt_), 11>(),
+     {56, 11, 0,
       PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.attempt_)}},
     // repeated .hyleon.dag.v1.ExchangeSpec input_exchanges = 8;
     {::_pbi::TcParser::FastMtR1,
@@ -6391,7 +6399,10 @@ TaskPayload::_table_ = {
     {::_pbi::TcParser::FastMtS1,
      {90, 9, 3,
       PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.params_)}},
-    {::_pbi::TcParser::MiniParse, {}},
+    // .hyleon.dag.v1.OperatorDag operator_dag = 12;
+    {::_pbi::TcParser::FastMtS1,
+     {98, 10, 4,
+      PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.operator_dag_)}},
     {::_pbi::TcParser::MiniParse, {}},
     {::_pbi::TcParser::MiniParse, {}},
     {::_pbi::TcParser::MiniParse, {}},
@@ -6411,7 +6422,7 @@ TaskPayload::_table_ = {
     // string partition_key = 6;
     {PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.partition_key_), _Internal::kHasBitsOffset + 8, 0, (0 | ::_fl::kFcOptional | ::_fl::kUtf8String | ::_fl::kRepAString)},
     // uint32 attempt = 7;
-    {PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.attempt_), _Internal::kHasBitsOffset + 10, 0, (0 | ::_fl::kFcOptional | ::_fl::kUInt32)},
+    {PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.attempt_), _Internal::kHasBitsOffset + 11, 0, (0 | ::_fl::kFcOptional | ::_fl::kUInt32)},
     // repeated .hyleon.dag.v1.ExchangeSpec input_exchanges = 8;
     {PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.input_exchanges_), _Internal::kHasBitsOffset + 0, 0, (0 | ::_fl::kFcRepeated | ::_fl::kMessage | ::_fl::kTvTable)},
     // repeated .hyleon.dag.v1.ExchangeEndpoint input_endpoints = 9;
@@ -6420,12 +6431,15 @@ TaskPayload::_table_ = {
     {PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.output_exchanges_), _Internal::kHasBitsOffset + 2, 2, (0 | ::_fl::kFcRepeated | ::_fl::kMessage | ::_fl::kTvTable)},
     // .google.protobuf.Any params = 11;
     {PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.params_), _Internal::kHasBitsOffset + 9, 3, (0 | ::_fl::kFcOptional | ::_fl::kMessage | ::_fl::kTvTable)},
+    // .hyleon.dag.v1.OperatorDag operator_dag = 12;
+    {PROTOBUF_FIELD_OFFSET(TaskPayload, _impl_.operator_dag_), _Internal::kHasBitsOffset + 10, 4, (0 | ::_fl::kFcOptional | ::_fl::kMessage | ::_fl::kTvTable)},
   }},
   {{
       {::_pbi::TcParser::GetTable<::hyleon::dag::v1::ExchangeSpec>()},
       {::_pbi::TcParser::GetTable<::hyleon::dag::v1::ExchangeEndpoint>()},
       {::_pbi::TcParser::GetTable<::hyleon::dag::v1::ExchangeSpec>()},
       {::_pbi::TcParser::GetTable<::google::protobuf::Any>()},
+      {::_pbi::TcParser::GetTable<::hyleon::dag::v1::OperatorDag>()},
   }},
   {{
     "\31\10\7\10\7\15\15\0\0\0\0\0\0\0\0\0"
@@ -6472,13 +6486,17 @@ PROTOBUF_NOINLINE void TaskPayload::Clear() {
       _impl_.operator_name_.ClearNonDefaultToEmpty();
     }
   }
-  if (BatchCheckHasBit(cached_has_bits, 0x00000300U)) {
+  if (BatchCheckHasBit(cached_has_bits, 0x00000700U)) {
     if (CheckHasBit(cached_has_bits, 0x00000100U)) {
       _impl_.partition_key_.ClearNonDefaultToEmpty();
     }
     if (CheckHasBit(cached_has_bits, 0x00000200U)) {
       ABSL_DCHECK(_impl_.params_ != nullptr);
       _impl_.params_->Clear();
+    }
+    if (CheckHasBit(cached_has_bits, 0x00000400U)) {
+      ABSL_DCHECK(_impl_.operator_dag_ != nullptr);
+      _impl_.operator_dag_->Clear();
     }
   }
   _impl_.attempt_ = 0u;
@@ -6566,7 +6584,7 @@ PROTOBUF_NOINLINE void TaskPayload::Clear() {
   }
 
   // uint32 attempt = 7;
-  if (CheckHasBit(cached_has_bits, 0x00000400U)) {
+  if (CheckHasBit(cached_has_bits, 0x00000800U)) {
     if (this_._internal_attempt() != 0) {
       target = stream->EnsureSpace(target);
       target = ::_pbi::WireFormatLite::WriteUInt32ToArray(
@@ -6617,6 +6635,13 @@ PROTOBUF_NOINLINE void TaskPayload::Clear() {
   if (CheckHasBit(cached_has_bits, 0x00000200U)) {
     target = ::google::protobuf::internal::WireFormatLite::InternalWriteMessage(
         11, *this_._impl_.params_, this_._impl_.params_->GetCachedSize(), target,
+        stream);
+  }
+
+  // .hyleon.dag.v1.OperatorDag operator_dag = 12;
+  if (CheckHasBit(cached_has_bits, 0x00000400U)) {
+    target = ::google::protobuf::internal::WireFormatLite::InternalWriteMessage(
+        12, *this_._impl_.operator_dag_, this_._impl_.operator_dag_->GetCachedSize(), target,
         stream);
   }
 
@@ -6703,7 +6728,7 @@ PROTOBUF_NOINLINE void TaskPayload::Clear() {
       }
     }
   }
-  if (BatchCheckHasBit(cached_has_bits, 0x00000700U)) {
+  if (BatchCheckHasBit(cached_has_bits, 0x00000f00U)) {
     // string partition_key = 6;
     if (CheckHasBit(cached_has_bits, 0x00000100U)) {
       if (!this_._internal_partition_key().empty()) {
@@ -6716,8 +6741,13 @@ PROTOBUF_NOINLINE void TaskPayload::Clear() {
       total_size += 1 +
                     ::google::protobuf::internal::WireFormatLite::MessageSize(*this_._impl_.params_);
     }
-    // uint32 attempt = 7;
+    // .hyleon.dag.v1.OperatorDag operator_dag = 12;
     if (CheckHasBit(cached_has_bits, 0x00000400U)) {
+      total_size += 1 +
+                    ::google::protobuf::internal::WireFormatLite::MessageSize(*this_._impl_.operator_dag_);
+    }
+    // uint32 attempt = 7;
+    if (CheckHasBit(cached_has_bits, 0x00000800U)) {
       if (this_._internal_attempt() != 0) {
         total_size += ::_pbi::WireFormatLite::UInt32SizePlusOne(
             this_._internal_attempt());
@@ -6805,7 +6835,7 @@ void TaskPayload::MergeImpl(::google::protobuf::MessageLite& to_msg,
       }
     }
   }
-  if (BatchCheckHasBit(cached_has_bits, 0x00000700U)) {
+  if (BatchCheckHasBit(cached_has_bits, 0x00000f00U)) {
     if (CheckHasBit(cached_has_bits, 0x00000100U)) {
       if (!from._internal_partition_key().empty()) {
         _this->_internal_set_partition_key(from._internal_partition_key());
@@ -6824,6 +6854,14 @@ void TaskPayload::MergeImpl(::google::protobuf::MessageLite& to_msg,
       }
     }
     if (CheckHasBit(cached_has_bits, 0x00000400U)) {
+      ABSL_DCHECK(from._impl_.operator_dag_ != nullptr);
+      if (_this->_impl_.operator_dag_ == nullptr) {
+        _this->_impl_.operator_dag_ = ::google::protobuf::Message::CopyConstruct(arena, *from._impl_.operator_dag_);
+      } else {
+        _this->_impl_.operator_dag_->MergeFrom(*from._impl_.operator_dag_);
+      }
+    }
+    if (CheckHasBit(cached_has_bits, 0x00000800U)) {
       if (from._internal_attempt() != 0) {
         _this->_impl_.attempt_ = from._impl_.attempt_;
       }

@@ -1384,6 +1384,7 @@ class FlightInfo final : public ::google::protobuf::Message
   // accessors -------------------------------------------------------
   enum : int {
     kEndpointFieldNumber = 2,
+    kSchemaFieldNumber = 6,
     kFlightDescriptorFieldNumber = 1,
     kTotalRecordsFieldNumber = 3,
     kTotalBytesFieldNumber = 4,
@@ -1406,6 +1407,21 @@ class FlightInfo final : public ::google::protobuf::Message
   const ::arrow::flight::protocol::FlightEndpoint& endpoint(int index) const;
   ::arrow::flight::protocol::FlightEndpoint* PROTOBUF_NONNULL add_endpoint();
   const ::google::protobuf::RepeatedPtrField<::arrow::flight::protocol::FlightEndpoint>& endpoint() const;
+  // bytes schema = 6;
+  void clear_schema() ;
+  const ::std::string& schema() const;
+  template <typename Arg_ = const ::std::string&, typename... Args_>
+  void set_schema(Arg_&& arg, Args_... args);
+  ::std::string* PROTOBUF_NONNULL mutable_schema();
+  [[nodiscard]] ::std::string* PROTOBUF_NULLABLE release_schema();
+  void set_allocated_schema(::std::string* PROTOBUF_NULLABLE value);
+
+  private:
+  const ::std::string& _internal_schema() const;
+  PROTOBUF_ALWAYS_INLINE void _internal_set_schema(const ::std::string& value);
+  ::std::string* PROTOBUF_NONNULL _internal_mutable_schema();
+
+  public:
   // .arrow.flight.protocol.FlightDescriptor flight_descriptor = 1;
   bool has_flight_descriptor() const;
   void clear_flight_descriptor() ;
@@ -1455,7 +1471,7 @@ class FlightInfo final : public ::google::protobuf::Message
  private:
   class _Internal;
   friend class ::google::protobuf::internal::TcParser;
-  static const ::google::protobuf::internal::TcParseTable<3, 5,
+  static const ::google::protobuf::internal::TcParseTable<3, 6,
                                    2, 0,
                                    2>
       _table_;
@@ -1478,6 +1494,7 @@ class FlightInfo final : public ::google::protobuf::Message
     ::google::protobuf::internal::HasBits<1> _has_bits_;
     ::google::protobuf::internal::CachedSize _cached_size_;
     ::google::protobuf::RepeatedPtrField< ::arrow::flight::protocol::FlightEndpoint > endpoint_;
+    ::google::protobuf::internal::ArenaStringPtr schema_;
     ::arrow::flight::protocol::FlightDescriptor* PROTOBUF_NULLABLE flight_descriptor_;
     ::int64_t total_records_;
     ::int64_t total_bytes_;
@@ -1971,7 +1988,7 @@ FlightEndpoint::_internal_mutable_location() {
 
 // .arrow.flight.protocol.FlightDescriptor flight_descriptor = 1;
 inline bool FlightInfo::has_flight_descriptor() const {
-  bool value = CheckHasBit(_impl_._has_bits_[0], 0x00000002U);
+  bool value = CheckHasBit(_impl_._has_bits_[0], 0x00000004U);
   PROTOBUF_ASSUME(!value || _impl_.flight_descriptor_ != nullptr);
   return value;
 }
@@ -1979,7 +1996,7 @@ inline void FlightInfo::clear_flight_descriptor() {
   ::google::protobuf::internal::TSanWrite(&_impl_);
   if (_impl_.flight_descriptor_ != nullptr) _impl_.flight_descriptor_->Clear();
   ClearHasBit(_impl_._has_bits_[0],
-                  0x00000002U);
+                  0x00000004U);
 }
 inline const ::arrow::flight::protocol::FlightDescriptor& FlightInfo::_internal_flight_descriptor() const {
   ::google::protobuf::internal::TSanRead(&_impl_);
@@ -1998,16 +2015,16 @@ inline void FlightInfo::unsafe_arena_set_allocated_flight_descriptor(
   }
   _impl_.flight_descriptor_ = reinterpret_cast<::arrow::flight::protocol::FlightDescriptor*>(value);
   if (value != nullptr) {
-    SetHasBit(_impl_._has_bits_[0], 0x00000002U);
+    SetHasBit(_impl_._has_bits_[0], 0x00000004U);
   } else {
-    ClearHasBit(_impl_._has_bits_[0], 0x00000002U);
+    ClearHasBit(_impl_._has_bits_[0], 0x00000004U);
   }
   // @@protoc_insertion_point(field_unsafe_arena_set_allocated:arrow.flight.protocol.FlightInfo.flight_descriptor)
 }
 inline ::arrow::flight::protocol::FlightDescriptor* PROTOBUF_NULLABLE FlightInfo::release_flight_descriptor() {
   ::google::protobuf::internal::TSanWrite(&_impl_);
 
-  ClearHasBit(_impl_._has_bits_[0], 0x00000002U);
+  ClearHasBit(_impl_._has_bits_[0], 0x00000004U);
   ::arrow::flight::protocol::FlightDescriptor* released = _impl_.flight_descriptor_;
   _impl_.flight_descriptor_ = nullptr;
   if (::google::protobuf::internal::DebugHardenForceCopyInRelease()) {
@@ -2027,7 +2044,7 @@ inline ::arrow::flight::protocol::FlightDescriptor* PROTOBUF_NULLABLE FlightInfo
   ::google::protobuf::internal::TSanWrite(&_impl_);
   // @@protoc_insertion_point(field_release:arrow.flight.protocol.FlightInfo.flight_descriptor)
 
-  ClearHasBit(_impl_._has_bits_[0], 0x00000002U);
+  ClearHasBit(_impl_._has_bits_[0], 0x00000004U);
   ::arrow::flight::protocol::FlightDescriptor* temp = _impl_.flight_descriptor_;
   _impl_.flight_descriptor_ = nullptr;
   return temp;
@@ -2042,7 +2059,7 @@ inline ::arrow::flight::protocol::FlightDescriptor* PROTOBUF_NONNULL FlightInfo:
 }
 inline ::arrow::flight::protocol::FlightDescriptor* PROTOBUF_NONNULL FlightInfo::mutable_flight_descriptor()
     ABSL_ATTRIBUTE_LIFETIME_BOUND {
-  SetHasBit(_impl_._has_bits_[0], 0x00000002U);
+  SetHasBit(_impl_._has_bits_[0], 0x00000004U);
   ::arrow::flight::protocol::FlightDescriptor* _msg = _internal_mutable_flight_descriptor();
   // @@protoc_insertion_point(field_mutable:arrow.flight.protocol.FlightInfo.flight_descriptor)
   return _msg;
@@ -2059,9 +2076,9 @@ inline void FlightInfo::set_allocated_flight_descriptor(::arrow::flight::protoco
     if (message_arena != submessage_arena) {
       value = ::google::protobuf::internal::GetOwnedMessage(message_arena, value, submessage_arena);
     }
-    SetHasBit(_impl_._has_bits_[0], 0x00000002U);
+    SetHasBit(_impl_._has_bits_[0], 0x00000004U);
   } else {
-    ClearHasBit(_impl_._has_bits_[0], 0x00000002U);
+    ClearHasBit(_impl_._has_bits_[0], 0x00000004U);
   }
 
   _impl_.flight_descriptor_ = reinterpret_cast<::arrow::flight::protocol::FlightDescriptor*>(value);
@@ -2129,7 +2146,7 @@ inline void FlightInfo::clear_total_records() {
   ::google::protobuf::internal::TSanWrite(&_impl_);
   _impl_.total_records_ = ::int64_t{0};
   ClearHasBit(_impl_._has_bits_[0],
-                  0x00000004U);
+                  0x00000008U);
 }
 inline ::int64_t FlightInfo::total_records() const {
   // @@protoc_insertion_point(field_get:arrow.flight.protocol.FlightInfo.total_records)
@@ -2137,7 +2154,7 @@ inline ::int64_t FlightInfo::total_records() const {
 }
 inline void FlightInfo::set_total_records(::int64_t value) {
   _internal_set_total_records(value);
-  SetHasBit(_impl_._has_bits_[0], 0x00000004U);
+  SetHasBit(_impl_._has_bits_[0], 0x00000008U);
   // @@protoc_insertion_point(field_set:arrow.flight.protocol.FlightInfo.total_records)
 }
 inline ::int64_t FlightInfo::_internal_total_records() const {
@@ -2154,7 +2171,7 @@ inline void FlightInfo::clear_total_bytes() {
   ::google::protobuf::internal::TSanWrite(&_impl_);
   _impl_.total_bytes_ = ::int64_t{0};
   ClearHasBit(_impl_._has_bits_[0],
-                  0x00000008U);
+                  0x00000010U);
 }
 inline ::int64_t FlightInfo::total_bytes() const {
   // @@protoc_insertion_point(field_get:arrow.flight.protocol.FlightInfo.total_bytes)
@@ -2162,7 +2179,7 @@ inline ::int64_t FlightInfo::total_bytes() const {
 }
 inline void FlightInfo::set_total_bytes(::int64_t value) {
   _internal_set_total_bytes(value);
-  SetHasBit(_impl_._has_bits_[0], 0x00000008U);
+  SetHasBit(_impl_._has_bits_[0], 0x00000010U);
   // @@protoc_insertion_point(field_set:arrow.flight.protocol.FlightInfo.total_bytes)
 }
 inline ::int64_t FlightInfo::_internal_total_bytes() const {
@@ -2179,7 +2196,7 @@ inline void FlightInfo::clear_ordered() {
   ::google::protobuf::internal::TSanWrite(&_impl_);
   _impl_.ordered_ = false;
   ClearHasBit(_impl_._has_bits_[0],
-                  0x00000010U);
+                  0x00000020U);
 }
 inline bool FlightInfo::ordered() const {
   // @@protoc_insertion_point(field_get:arrow.flight.protocol.FlightInfo.ordered)
@@ -2187,7 +2204,7 @@ inline bool FlightInfo::ordered() const {
 }
 inline void FlightInfo::set_ordered(bool value) {
   _internal_set_ordered(value);
-  SetHasBit(_impl_._has_bits_[0], 0x00000010U);
+  SetHasBit(_impl_._has_bits_[0], 0x00000020U);
   // @@protoc_insertion_point(field_set:arrow.flight.protocol.FlightInfo.ordered)
 }
 inline bool FlightInfo::_internal_ordered() const {
@@ -2197,6 +2214,71 @@ inline bool FlightInfo::_internal_ordered() const {
 inline void FlightInfo::_internal_set_ordered(bool value) {
   ::google::protobuf::internal::TSanWrite(&_impl_);
   _impl_.ordered_ = value;
+}
+
+// bytes schema = 6;
+inline void FlightInfo::clear_schema() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.schema_.ClearToEmpty();
+  ClearHasBit(_impl_._has_bits_[0],
+                  0x00000002U);
+}
+inline const ::std::string& FlightInfo::schema() const
+    ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  // @@protoc_insertion_point(field_get:arrow.flight.protocol.FlightInfo.schema)
+  return _internal_schema();
+}
+template <typename Arg_, typename... Args_>
+PROTOBUF_ALWAYS_INLINE void FlightInfo::set_schema(Arg_&& arg, Args_... args) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  SetHasBit(_impl_._has_bits_[0], 0x00000002U);
+  _impl_.schema_.SetBytes(static_cast<Arg_&&>(arg), args..., GetArena());
+  // @@protoc_insertion_point(field_set:arrow.flight.protocol.FlightInfo.schema)
+}
+inline ::std::string* PROTOBUF_NONNULL FlightInfo::mutable_schema()
+    ABSL_ATTRIBUTE_LIFETIME_BOUND {
+  SetHasBit(_impl_._has_bits_[0], 0x00000002U);
+  ::std::string* _s = _internal_mutable_schema();
+  // @@protoc_insertion_point(field_mutable:arrow.flight.protocol.FlightInfo.schema)
+  return _s;
+}
+inline const ::std::string& FlightInfo::_internal_schema() const {
+  ::google::protobuf::internal::TSanRead(&_impl_);
+  return _impl_.schema_.Get();
+}
+inline void FlightInfo::_internal_set_schema(const ::std::string& value) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  _impl_.schema_.Set(value, GetArena());
+}
+inline ::std::string* PROTOBUF_NONNULL FlightInfo::_internal_mutable_schema() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  return _impl_.schema_.Mutable( GetArena());
+}
+inline ::std::string* PROTOBUF_NULLABLE FlightInfo::release_schema() {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  // @@protoc_insertion_point(field_release:arrow.flight.protocol.FlightInfo.schema)
+  if (!CheckHasBit(_impl_._has_bits_[0], 0x00000002U)) {
+    return nullptr;
+  }
+  ClearHasBit(_impl_._has_bits_[0], 0x00000002U);
+  auto* released = _impl_.schema_.Release();
+  if (::google::protobuf::internal::DebugHardenForceCopyDefaultString()) {
+    _impl_.schema_.Set("", GetArena());
+  }
+  return released;
+}
+inline void FlightInfo::set_allocated_schema(::std::string* PROTOBUF_NULLABLE value) {
+  ::google::protobuf::internal::TSanWrite(&_impl_);
+  if (value != nullptr) {
+    SetHasBit(_impl_._has_bits_[0], 0x00000002U);
+  } else {
+    ClearHasBit(_impl_._has_bits_[0], 0x00000002U);
+  }
+  _impl_.schema_.SetAllocated(value, GetArena());
+  if (::google::protobuf::internal::DebugHardenForceCopyDefaultString() && _impl_.schema_.IsDefault()) {
+    _impl_.schema_.Set("", GetArena());
+  }
+  // @@protoc_insertion_point(field_set_allocated:arrow.flight.protocol.FlightInfo.schema)
 }
 
 // -------------------------------------------------------------------

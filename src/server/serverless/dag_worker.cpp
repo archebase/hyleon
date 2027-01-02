@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -14,45 +13,49 @@
 #include <utility>
 
 #include "duckdb/main/connection.hpp"
-#include "hyleon/dag/exchange.hpp"
-#include "hyleon/dag/task.hpp"
+#include "hyleon/dag/operator.hpp"
 #include "hyleon/dag/v1/plan.pb.h"
+#include "hyleon/server/exchange_service.hpp"
+#include "hyleon/sql/operators/exchange_operators.hpp"
 
 namespace hyleon::server {
 namespace {
 
 hyleon::dag::v1::TaskResult ExecuteTask(const hyleon::dag::v1::TaskPayload& payload,
                                         duckdb::Connection& connection,
-                                        hyleon::dag::ExchangeServer& exchange,
+                                        hyleon::dag::ExchangeRuntime& exchange,
                                         const std::string& worker_id, const std::string& pod_ip,
                                         uint32_t exchange_port) {
   hyleon::dag::v1::TaskResult result;
   result.set_task_id(payload.task_id());
-  auto handler = hyleon::dag::FindTaskHandler(payload.operator_name());
-  if (!handler) {
+  if (!payload.has_operator_dag() ||
+      payload.operator_dag().root_operator_id().empty()) {
     result.set_ok(false);
-    result.set_error_sqlstate("0A000");
-    result.set_error_message("no task handler registered for operator " + payload.operator_name());
+    result.set_error_sqlstate("XX000");
+    result.set_error_message("task payload has no operator DAG");
     return result;
   }
-  hyleon::dag::TaskContext context;
+  hyleon::dag::OperatorExecution context;
+  context.payload = &payload;
   context.connection = &connection;
   context.exchange = &exchange;
   context.worker_id = worker_id;
   context.pod_ip = pod_ip;
   context.exchange_port = exchange_port;
-  try {
-    hyleon::dag::CancellationFn cancelled = []() { return false; };
-    result = handler(payload, context, cancelled);
-    if (result.task_id().empty()) result.set_task_id(payload.task_id());
-  } catch (const std::exception& error) {
-    result.set_ok(false);
-    result.set_error_sqlstate("XX000");
-    result.set_error_message(error.what());
-  } catch (...) {
-    result.set_ok(false);
-    result.set_error_sqlstate("XX000");
-    result.set_error_message("unknown task exception");
+  context.cancelled = []() { return false; };
+  const hyleon::dag::OperatorOutput output =
+      hyleon::dag::ExecuteOperatorDag(payload.operator_dag(), context);
+  result.set_ok(output.ok);
+  if (!output.ok) {
+    result.set_error_sqlstate(output.error_sqlstate.empty() ? "XX000" : output.error_sqlstate);
+    result.set_error_message(output.error_message);
+  }
+  result.set_metrics_json(output.metrics_json);
+  result.set_result_uri(output.result_uri);
+  result.set_rows_processed(output.rows_processed);
+  result.set_bytes_written(output.bytes_written);
+  for (const auto& endpoint : output.output_endpoints) {
+    *result.add_output_endpoints() = endpoint;
   }
   return result;
 }
@@ -69,11 +72,12 @@ DagWorker::DagWorker(WorkerConfig config, std::string pod_name, std::string pod_
 void DagWorker::Run() {
   DagStore store(config_.metadata_dsn);
   store.Initialize();
-  hyleon::dag::ExchangeServer exchange(pod_ip_);
+  hyleon::sql::RegisterExchangeOperators();
+  ExchangeServer exchange(pod_ip_);
   exchange.Start();
   std::cerr << "hyleon-worker: pod=" << pod_name_ << " exchange=" << pod_ip_ << ':'
             << exchange.Port() << " operators=";
-  const auto operators = hyleon::dag::RegisteredTaskOperators();
+  const auto operators = hyleon::dag::RegisteredOperators();
   for (std::size_t i = 0; i < operators.size(); ++i) {
     if (i != 0) std::cerr << ',';
     std::cerr << operators[i];

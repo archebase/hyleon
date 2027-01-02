@@ -19,6 +19,7 @@
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/common/text/whitespace.hpp"
 #include "hyleon/dag/submit.hpp"
+#include "hyleon/dag/plan_renderer.hpp"
 #include "hyleon/dag/v1/plan.pb.h"
 #include "hyleon/scenario/add_index/v1/add_index.pb.h"
 #include "hyleon/metadata/metadata_store.hpp"
@@ -155,6 +156,8 @@ struct LanceIndexApplyBindData final : public TableFunctionData {
   bool no_op = false;
   bool had_existing = false;
   bool is_replace = false;
+  bool explain = false;
+  bool explain_analyze = false;
   int64_t table_id = 0;
   int64_t index_id = 0;
   int64_t index_version = 0;
@@ -177,6 +180,8 @@ struct LanceIndexApplyBindData final : public TableFunctionData {
     copy->no_op = no_op;
     copy->had_existing = had_existing;
     copy->is_replace = is_replace;
+    copy->explain = explain;
+    copy->explain_analyze = explain_analyze;
     copy->table_id = table_id;
     copy->index_id = index_id;
     copy->index_version = index_version;
@@ -191,7 +196,8 @@ struct LanceIndexApplyBindData final : public TableFunctionData {
            index_type == other.index_type && params_json == other.params_json &&
            options_json == other.options_json && mode == other.mode && replace == other.replace &&
            if_not_exists == other.if_not_exists &&
-           has_fragment_filter == other.has_fragment_filter && no_op == other.no_op;
+           has_fragment_filter == other.has_fragment_filter && no_op == other.no_op &&
+           explain == other.explain && explain_analyze == other.explain_analyze;
   }
 };
 
@@ -440,10 +446,45 @@ OperatorResultType LanceIndexApplyInOut([[maybe_unused]] ExecutionContext& conte
   return OperatorResultType::NEED_MORE_INPUT;
 }
 
-void SubmitServerlessIndex(ClientContext& context, const LanceIndexApplyBindData& bind_data,
-                           LanceTableEntry* table, const TableInfo& table_row,
-                           int64_t snapshot_tsn, string& out_mode, string& out_target,
-                           string& out_metrics) {
+struct ResolvedServerlessIndexTarget {
+  LanceTableEntry* table = nullptr;
+  TableInfo table_row;
+  int64_t snapshot_tsn = 0;
+};
+
+ResolvedServerlessIndexTarget ResolveServerlessIndexTarget(
+    ClientContext& context, const LanceIndexApplyBindData& bind_data) {
+  auto& store = GetMetadataStore(context);
+  ::hyleon::metadata::ResolvedTableEntry resolved;
+  if (!::hyleon::metadata::ResolveCatalogTable(store, bind_data.catalog, bind_data.schema,
+                                               bind_data.table, resolved)) {
+    throw CatalogException("Table \"%s\" is not registered", bind_data.table_text);
+  }
+  LanceTableEntry* table = nullptr;
+  ResolveTargetTable(context, bind_data.catalog, bind_data.schema, bind_data.table, table);
+  table->CheckCatalogWritable("CREATE INDEX");
+  RequireLanceTableOwner(context, resolved.table.id, bind_data.catalog, bind_data.schema,
+                         bind_data.table, "CREATE INDEX");
+  ResolvedServerlessIndexTarget target;
+  target.table = table;
+  target.table_row = resolved.table;
+  target.snapshot_tsn = LanceEnsureTransactionSnapshot(context, table->catalog, store);
+  return target;
+}
+
+struct ServerlessIndexPlanBuild {
+  ::hyleon::dag::v1::DistributedPlan plan;
+  ::hyleon::dag::PlanSubmitRequest request;
+  string target;
+  bool no_op = false;
+};
+
+ServerlessIndexPlanBuild BuildServerlessIndexPlan(ClientContext& context,
+                                                  const LanceIndexApplyBindData& bind_data,
+                                                  LanceTableEntry* table,
+                                                  const TableInfo& table_row,
+                                                  int64_t snapshot_tsn) {
+  ServerlessIndexPlanBuild build;
   string display_uri;
   LanceInvalidateDatasetCacheForTable(context, *table);
   auto dataset = LanceOpenTableDataset(context, *table, display_uri, false);
@@ -451,11 +492,10 @@ void SubmitServerlessIndex(ClientContext& context, const LanceIndexApplyBindData
     throw IOException("Failed to open Lance dataset for serverless CREATE INDEX" +
                       LanceFormatErrorSuffix());
   }
-  out_mode = bind_data.mode;
-  out_target = display_uri;
+  build.target = display_uri;
   if (bind_data.no_op) {
-    out_metrics = "{}";
-    return;
+    build.no_op = true;
+    return build;
   }
   if (bind_data.mode != "create") {
     throw NotImplementedException(
@@ -490,14 +530,15 @@ void SubmitServerlessIndex(ClientContext& context, const LanceIndexApplyBindData
   spec.set_table_id(table_row.id);
   spec.set_base_dataset_version(lance_dataset_version(dataset.Handle()));
 
-  ::hyleon::dag::v1::DistributedPlan plan;
+  auto& plan = build.plan;
   const string plan_id = GeneratePlanIdLocal();
   plan.set_plan_id(plan_id);
   plan.set_plan_kind(::hyleon::dag::v1::PLAN_KIND_ADD_INDEX);
   plan.set_scenario_spec_type_url("type.googleapis.com/hyleon.scenario.add_index.v1.AddIndexPlanSpec");
   spec.SerializeToString(plan.mutable_scenario_spec());
   const string table_text = bind_data.catalog + "." + bind_data.schema + "." + bind_data.table;
-  const string plan_suffix = plan_id.substr(0, 8) + plan_id.substr(plan_id.size() > 4 ? plan_id.size() - 4 : 0);
+  const string plan_suffix =
+      plan_id.substr(0, 8) + plan_id.substr(plan_id.size() > 4 ? plan_id.size() - 4 : 0);
   const string exchange_id = "ex_0_" + plan_suffix;
   const auto exchange_spec = MakeGatherExchangeSpec(exchange_id, table_text);
 
@@ -532,12 +573,12 @@ void SubmitServerlessIndex(ClientContext& context, const LanceIndexApplyBindData
     SetStringProperty(writer->mutable_properties(), "transport", "arrow_flight");
     SetStringProperty(writer->mutable_properties(), "delivery", "materialize");
     SetBoolProperty(writer->mutable_properties(), "barrier", true);
-    auto* build = dag->add_nodes();
-    build->set_id("op_index_build");
-    build->set_name("LanceIndexBuild");
-    SetStringProperty(build->mutable_properties(), "index", bind_data.index_name);
-    SetStringProperty(build->mutable_properties(), "type", bind_data.index_type);
-    SetStringProperty(build->mutable_properties(), "column", bind_data.column);
+    auto* build_node = dag->add_nodes();
+    build_node->set_id("op_index_build");
+    build_node->set_name("LanceIndexBuild");
+    SetStringProperty(build_node->mutable_properties(), "index", bind_data.index_name);
+    SetStringProperty(build_node->mutable_properties(), "type", bind_data.index_type);
+    SetStringProperty(build_node->mutable_properties(), "column", bind_data.column);
     auto* source = dag->add_nodes();
     source->set_id("op_fragment_source");
     source->set_name("FragmentSource");
@@ -608,27 +649,41 @@ void SubmitServerlessIndex(ClientContext& context, const LanceIndexApplyBindData
   finalize_task->set_operator_name("LanceIndexFinalize");
   ::hyleon::scenario::add_index::v1::FinalizeIndexTaskParams finalize_params;
   *finalize_params.mutable_spec() = spec;
-  finalize_params.mutable_fragment_task_ids()->Add(fragment_task_ids.begin(), fragment_task_ids.end());
+  finalize_params.mutable_fragment_task_ids()->Add(fragment_task_ids.begin(),
+                                                   fragment_task_ids.end());
   finalize_task->mutable_params()->PackFrom(finalize_params);
 
-  string plan_proto;
-  plan.SerializeToString(&plan_proto);
-  ::hyleon::dag::PlanSubmitRequest request;
-  request.plan_proto = std::move(plan_proto);
-  request.command = "CREATE INDEX";
-  request.sql_text = "CREATE INDEX " + bind_data.index_name + " ON " + table_text + " USING " +
-                     bind_data.index_type + " (" + bind_data.column + ")";
-  request.table_catalog = bind_data.catalog;
-  request.table_schema = bind_data.schema;
-  request.table_name = bind_data.table;
-  request.table_id = table_row.id;
-  request.base_dataset_version = lance_dataset_version(dataset.Handle());
-  request.base_tsn = snapshot_tsn;
-  const auto submitted = ::hyleon::dag::SubmitPlan(request);
+  plan.SerializeToString(&build.request.plan_proto);
+  build.request.command = "CREATE INDEX";
+  build.request.sql_text = "CREATE INDEX " + bind_data.index_name + " ON " + table_text +
+                           " USING " + bind_data.index_type + " (" + bind_data.column + ")";
+  build.request.table_catalog = bind_data.catalog;
+  build.request.table_schema = bind_data.schema;
+  build.request.table_name = bind_data.table;
+  build.request.table_id = table_row.id;
+  build.request.base_dataset_version = lance_dataset_version(dataset.Handle());
+  build.request.base_tsn = snapshot_tsn;
+  return build;
+}
+
+void SubmitServerlessIndex(ClientContext& context, const LanceIndexApplyBindData& bind_data,
+                           LanceTableEntry* table, const TableInfo& table_row,
+                           int64_t snapshot_tsn, string& out_mode, string& out_target,
+                           string& out_metrics) {
+  out_mode = bind_data.mode;
+  ServerlessIndexPlanBuild build =
+      BuildServerlessIndexPlan(context, bind_data, table, table_row, snapshot_tsn);
+  out_target = build.target;
+  if (build.no_op) {
+    out_metrics = "{}";
+    return;
+  }
+  const auto submitted = ::hyleon::dag::SubmitPlan(build.request);
   if (!submitted.ok) {
     if (submitted.error_sqlstate == "40001") {
       throw SerializationException("Index \"%s\" changed concurrently: retry CREATE INDEX: %s",
-                                   bind_data.index_name.c_str(), submitted.error_message.c_str());
+                                   bind_data.index_name.c_str(),
+                                   submitted.error_message.c_str());
     }
     throw IOException("Serverless CREATE INDEX failed: %s", submitted.error_message.c_str());
   }
@@ -753,6 +808,79 @@ void ExecuteIndexApply(ClientContext& context, const LanceIndexApplyBindData& bi
   (void)table_row;
 }
 
+struct LanceIndexExplainState final : public GlobalTableFunctionState {
+  vector<pair<string, string>> rows;
+  bool loaded = false;
+  idx_t offset = 0;
+
+  [[nodiscard]] idx_t MaxThreads() const override { return 1; }
+};
+
+unique_ptr<GlobalTableFunctionState> LanceIndexExplainInit(
+    [[maybe_unused]] ClientContext& context, [[maybe_unused]] TableFunctionInitInput& input) {
+  return make_uniq<LanceIndexExplainState>();
+}
+
+void LanceIndexExplainExecute(ClientContext& context, TableFunctionInput& data, DataChunk& output) {
+  auto& state = data.global_state->Cast<LanceIndexExplainState>();
+  if (!state.loaded) {
+    const auto& bind_data = data.bind_data->Cast<LanceIndexApplyBindData>();
+    const ResolvedServerlessIndexTarget resolved = ResolveServerlessIndexTarget(context, bind_data);
+    const ServerlessIndexPlanBuild build = BuildServerlessIndexPlan(
+        context, bind_data, resolved.table, resolved.table_row, resolved.snapshot_tsn);
+    state.loaded = true;
+    if (build.no_op) {
+      state.rows.emplace_back("stage_dag", "stage_dag\n(no-op: index already exists)");
+    } else {
+      state.rows = ::hyleon::dag::RenderDistributedPlan(build.plan);
+      if (bind_data.explain_analyze) {
+        if (::hyleon::dag::HasPlanSubmitter()) {
+          const auto submitted = ::hyleon::dag::SubmitPlan(build.request);
+          if (!submitted.ok) {
+            if (submitted.error_sqlstate == "40001") {
+              throw SerializationException(
+                  "Index \"%s\" changed concurrently: retry CREATE INDEX: %s",
+                  bind_data.index_name.c_str(), submitted.error_message.c_str());
+            }
+            throw IOException("EXPLAIN ANALYZE CREATE INDEX failed: %s",
+                              submitted.error_message.c_str());
+          }
+          for (const auto& row : submitted.runtime_rows) state.rows.push_back(row);
+          LanceInvalidateDatasetCacheForTable(context, *resolved.table);
+          try {
+            if (context.transaction.IsAutoCommit()) {
+              LanceRefreshAutoCommitSnapshot(context, resolved.table->catalog,
+                                            *resolved.table->RegistryStore());
+            }
+          } catch (...) {
+          }
+        } else {
+          string mode;
+          string target;
+          string metrics;
+          ExecuteIndexApply(context, bind_data, {}, mode, target, metrics);
+          state.rows.emplace_back("actual_mode", mode);
+          state.rows.emplace_back("actual_target", target);
+          state.rows.emplace_back("actual_metrics", metrics);
+        }
+      }
+    }
+  }
+  if (state.offset >= state.rows.size()) {
+    output.SetChildCardinality(0);
+    return;
+  }
+  const idx_t count =
+      std::min<idx_t>(state.rows.size() - state.offset, static_cast<idx_t>(STANDARD_VECTOR_SIZE));
+  output.SetChildCardinality(count);
+  for (idx_t row = 0; row < count; ++row) {
+    output.data[0].SetValue(row, Value(state.rows[state.offset + row].first));
+    output.data[1].SetValue(row, Value(state.rows[state.offset + row].second));
+  }
+  state.offset += count;
+}
+
+
 OperatorFinalizeResultType LanceIndexApplyFinal(ExecutionContext& context, TableFunctionInput& data,
                                                 DataChunk& output) {
   auto& state = data.global_state->Cast<LanceIndexApplyState>();
@@ -801,6 +929,26 @@ unique_ptr<LogicalOperator> LanceIndexCreatePlanBindOperator(ClientContext& cont
                                                              TableIndex bind_index,
                                                              vector<Identifier>& return_names) {
   auto* info = input.info ? dynamic_cast<LanceIndexPlanInfo*>(input.info.get()) : nullptr;
+  vector<LogicalType> return_types;
+  auto bind_data = BindLanceIndexApply(context, input.inputs, return_types, return_names);
+  const bool explain = info != nullptr && info->explain;
+  if (explain) {
+    bind_data->explain = true;
+    bind_data->explain_analyze = info->explain_analyze;
+    return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+    return_names = {Identifier("explain_key"), Identifier("explain_value")};
+    auto function = LanceIndexExplainTableFunction();
+    auto get = make_uniq<LogicalGet>(bind_index, BoundTableFunction(function),
+                                     std::move(bind_data), std::move(return_types),
+                                     return_names);
+    get->parameters = input.inputs;
+    get->named_parameters = input.named_parameters;
+    for (idx_t i = 0; i < get->returned_types.size(); i++) {
+      get->AddColumnId(i);
+    }
+    return get;
+  }
+
   unique_ptr<SelectStatement> statement;
   if (info != nullptr && info->fragment_query) {
     auto copied = unique_ptr_cast<SQLStatement, SelectStatement>(info->fragment_query->Copy());
@@ -823,9 +971,6 @@ unique_ptr<LogicalOperator> LanceIndexCreatePlanBindOperator(ClientContext& cont
     }
     statement = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
   }
-
-  vector<LogicalType> return_types;
-  auto bind_data = BindLanceIndexApply(context, input.inputs, return_types, return_names);
   auto binder = Binder::CreateBinder(context, input.binder.get());
   auto child = binder->Bind(*statement->node);
   if (child.types.size() != 1 || !child.types[0].IsIntegral()) {
@@ -845,6 +990,7 @@ unique_ptr<LogicalOperator> LanceIndexCreatePlanBindOperator(ClientContext& cont
   return get;
 }
 
+
 }
 
 TableFunction LanceIndexCreatePlanTableFunction() {
@@ -855,6 +1001,18 @@ TableFunction LanceIndexCreatePlanTableFunction() {
        LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN},
       nullptr, nullptr);
   function.bind_operator = LanceIndexCreatePlanBindOperator;
+  return function;
+}
+
+TableFunction LanceIndexExplainTableFunction() {
+  auto function = TableFunction(
+      "__lance_explain_index",
+      {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+       LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+       LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN},
+      LanceIndexExplainExecute, nullptr, LanceIndexExplainInit);
+  function.projection_pushdown = false;
+  function.parallelism = TableFunctionParallelism::FORCE_SINGLE_THREADED;
   return function;
 }
 

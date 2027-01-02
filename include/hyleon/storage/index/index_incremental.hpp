@@ -20,9 +20,14 @@ using duckdb::Value;
 using std::string;
 
 struct LanceIndexPlanInfo final : public TableFunctionInfo {
-  explicit LanceIndexPlanInfo(unique_ptr<SelectStatement> query_p)
-      : fragment_query(std::move(query_p)) {}
+  explicit LanceIndexPlanInfo(unique_ptr<SelectStatement> query_p, bool explain_p = false,
+                              bool explain_analyze_p = false)
+      : fragment_query(std::move(query_p)),
+        explain(explain_p),
+        explain_analyze(explain_analyze_p) {}
   unique_ptr<SelectStatement> fragment_query;
+  bool explain = false;
+  bool explain_analyze = false;
 };
 
 struct LanceIndexStatementOptions {
@@ -49,6 +54,8 @@ string LanceIndexExistsMessage(const string& index_name);
 [[noreturn]] void ThrowLanceIndexExists(const string& index_name);
 
 TableFunction LanceIndexCreatePlanTableFunction();
+
+TableFunction LanceIndexExplainTableFunction();
 
 void LanceSyncTableIndexMetadataRow(ClientContext& context,
                                     const ::hyleon::metadata::TableInfo& table, void* dataset);

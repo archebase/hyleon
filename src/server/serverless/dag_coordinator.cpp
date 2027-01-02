@@ -184,6 +184,9 @@ void DagCoordinator::SchedulePlan(const DagPlanRecord& plan_record) {
     auto& stage_task_list = stage_tasks[fragment.stage_id()];
 
     if (stage.state == "PENDING") {
+      // Stage barrier: the Coordinator's StageScheduler advances a stage only
+      // after every stage dependency is SUCCEEDED and every non-LOCAL input
+      // exchange is WRITER_READY. Workers never decide barrier passage.
       bool deps_ready = true;
       for (const auto& dep : stage.depends_on_stage_ids) {
         auto it = stage_by_id.find(dep);
@@ -366,6 +369,11 @@ hyleon::dag::PlanSubmitResult DagCoordinator::Submit(const hyleon::dag::PlanSubm
       if (status->state == "SUCCEEDED") {
         result.ok = true;
         result.metrics_json = status->metrics_json;
+        try {
+          result.runtime_rows = store_.ExplainAnalyzeRows(result.plan_id);
+        } catch (...) {
+          result.runtime_rows.clear();
+        }
         return result;
       }
       if (status->state == "FAILED" || status->state == "CANCELLED") {

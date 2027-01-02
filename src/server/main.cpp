@@ -21,6 +21,7 @@
 #include "hyleon/server/dag_worker.hpp"
 #include "hyleon/server/engine.hpp"
 #include "hyleon/dag/submit.hpp"
+#include "hyleon/dag/observation.hpp"
 
 using namespace ::hyleon::common;
 using namespace ::hyleon::metadata;
@@ -125,6 +126,7 @@ int RunCoordinator(::hyleon::server::ServerConfig& config) {
   }
 
   std::unique_ptr<::hyleon::server::DagStore> dag_store;
+  std::unique_ptr<::hyleon::server::DagStoreObservationSource> dag_observation;
   std::unique_ptr<::hyleon::server::ServerlessPodClient> pod_client;
   std::unique_ptr<::hyleon::server::DagCoordinator> dag_coordinator;
   if (config.serverless.enabled) {
@@ -136,6 +138,9 @@ int RunCoordinator(::hyleon::server::ServerConfig& config) {
     try {
       dag_store = std::make_unique<::hyleon::server::DagStore>(config.metadata.dsn);
       dag_store->Initialize();
+      dag_observation =
+          std::make_unique<::hyleon::server::DagStoreObservationSource>(*dag_store);
+      ::hyleon::dag::SetDagObservationSource(dag_observation.get());
       pod_client = ::hyleon::server::MakeKubernetesPodClient(config.serverless.coordinator);
       auto pod_template = ::hyleon::server::ServerlessWorkerPodTemplate::Load(
           config.serverless.coordinator.worker_pod_template_file);
@@ -156,11 +161,13 @@ int RunCoordinator(::hyleon::server::ServerConfig& config) {
   ::hyleon::pgwire::PgWireServer server(runtime.database, config.wire);
   if (StartServer(server) != 0) {
     ::hyleon::dag::SetPlanSubmitter({});
+    ::hyleon::dag::SetDagObservationSource(nullptr);
     return 1;
   }
   PrintListeningSummary(config, server, runtime);
   const int result = ServeUntilStopped(server);
   ::hyleon::dag::SetPlanSubmitter({});
+  ::hyleon::dag::SetDagObservationSource(nullptr);
   if (dag_coordinator) dag_coordinator->Stop();
   return result;
 }

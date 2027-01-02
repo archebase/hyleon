@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "hyleon/dag/submit.hpp"
+#include "hyleon/dag/observation.hpp"
 #include "hyleon/dag/v1/plan.pb.h"
 
 namespace hyleon::server {
@@ -24,6 +25,35 @@ struct DagQueryStatus {
   std::string metrics_json;
   std::string error_sqlstate;
   std::string error_message;
+};
+
+struct DagQueryRecord {
+  std::string query_id;
+  std::string plan_id;
+  std::string plan_kind;
+  std::string execution_mode;
+  std::string state;
+  std::string command;
+  std::string sql_text;
+  std::string user_name;
+  std::string session_id;
+  int32_t pg_backend_pid = 0;
+  std::string current_stage;
+  int32_t stage_count = 0;
+  int32_t tasks_total = 0;
+  int32_t tasks_done = 0;
+  int64_t table_id = 0;
+  int64_t base_dataset_version = 0;
+  int64_t base_tsn = 0;
+  std::string scenario_spec_type_url;
+  std::string scenario_spec_proto;
+  std::string plan_proto;
+  std::string metrics_json;
+  std::string error_sqlstate;
+  std::string error_message;
+  std::string created_at;
+  std::string started_at;
+  std::string finished_at;
 };
 
 struct DagPlanRecord {
@@ -106,6 +136,17 @@ public:
   [[nodiscard]] std::vector<DagTaskRecord> ListTasks(const std::string& plan_id);
   [[nodiscard]] std::vector<DagExchangeRecord> ListExchanges(const std::string& plan_id);
   [[nodiscard]] std::vector<DagEndpointRecord> ListEndpoints(const std::string& plan_id);
+  [[nodiscard]] std::vector<DagQueryRecord> ListQueries();
+  [[nodiscard]] std::optional<DagQueryRecord> FindQuery(const std::string& query_id);
+  [[nodiscard]] std::vector<std::pair<std::string, std::string>> ExplainAnalyzeRows(
+      const std::string& plan_id);
+  [[nodiscard]] std::vector<hyleon::dag::DagQueryObservation> ObserveQueries();
+  [[nodiscard]] std::vector<hyleon::dag::DagStageObservation> ObserveStages(
+      const std::string& query_id);
+  [[nodiscard]] std::vector<hyleon::dag::DagTaskObservation> ObserveTasks(
+      const std::string& query_id);
+  [[nodiscard]] std::vector<hyleon::dag::DagExchangeObservation> ObserveExchanges(
+      const std::string& query_id);
   void UpdateStageState(const std::string& plan_id, const std::string& stage_id,
                         const std::string& state);
   void QueueTask(const std::string& task_id, const std::string& payload_proto);
@@ -129,6 +170,27 @@ public:
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
+};
+
+class DagStoreObservationSource final : public hyleon::dag::DagObservationSource {
+public:
+  explicit DagStoreObservationSource(DagStore& store) : store_(store) {}
+  std::vector<hyleon::dag::DagQueryObservation> ListQueries() override {
+    return store_.ObserveQueries();
+  }
+  std::vector<hyleon::dag::DagStageObservation> ListStages(const std::string& query_id) override {
+    return store_.ObserveStages(query_id);
+  }
+  std::vector<hyleon::dag::DagTaskObservation> ListTasks(const std::string& query_id) override {
+    return store_.ObserveTasks(query_id);
+  }
+  std::vector<hyleon::dag::DagExchangeObservation> ListExchanges(
+      const std::string& query_id) override {
+    return store_.ObserveExchanges(query_id);
+  }
+
+private:
+  DagStore& store_;
 };
 
 }  // namespace hyleon::server

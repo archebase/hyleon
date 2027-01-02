@@ -438,6 +438,11 @@ int32_t lance_dataset_commit_index_fragments(void* dataset, const char* index_na
                                              const char* params_json, uint8_t replace,
                                              const char* fragments_json,
                                              char** out_metrics_json);
+int32_t lance_arrow_ipc_encode_binary_batch(const uint8_t* const* values,
+                                            const int64_t* lengths, int64_t count,
+                                            char** out_json);
+int32_t lance_arrow_ipc_decode_binary_batch(const char* schema_b64, const char* header_b64,
+                                            const char* body_b64, char** out_json);
 
 void lance_free_batch(void* batch);
 int32_t lance_batch_to_arrow(void* batch, ArrowArray* out_array, ArrowSchema* out_schema);

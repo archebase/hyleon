@@ -1,6 +1,7 @@
 #[macro_use]
 pub mod guard;
 
+mod arrow_ipc;
 mod arrow_export;
 mod cache_config;
 mod dataset;

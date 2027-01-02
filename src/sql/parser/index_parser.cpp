@@ -14,6 +14,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/parser_extension.hpp"
+#include "duckdb/parser/peg/ast/generic_copy_option.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/operator/logical_create_index.hpp"
@@ -37,6 +38,7 @@
 #include "hyleon/storage/index/index_ddl.hpp"
 #include "hyleon/storage/index/index_incremental.hpp"
 #include "hyleon/storage/index/index_serverless.hpp"
+#include "hyleon/storage/dag/observation_functions.hpp"
 #include "hyleon/storage/index/index_list.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
@@ -180,6 +182,8 @@ struct LanceIndexParseData final : public ParserExtensionParseData {
   bool if_not_exists = false;
   bool if_exists = false;
   bool has_from_clause = false;
+  bool explain = false;
+  bool explain_analyze = false;
   unique_ptr<SelectStatement> fragment_query;
 
   [[nodiscard]] unique_ptr<ParserExtensionParseData> Copy() const override {
@@ -198,6 +202,8 @@ struct LanceIndexParseData final : public ParserExtensionParseData {
     out->if_not_exists = if_not_exists;
     out->if_exists = if_exists;
     out->has_from_clause = has_from_clause;
+    out->explain = explain;
+    out->explain_analyze = explain_analyze;
     if (fragment_query) {
       out->fragment_query = unique_ptr_cast<SQLStatement, SelectStatement>(fragment_query->Copy());
     }
@@ -296,8 +302,9 @@ ParserExtensionPlanResult LanceIndexPlan([[maybe_unused]] ParserExtensionInfo* i
         }
       }
       auto function = LanceIndexCreatePlanTableFunction();
-      function.function_info =
-          make_shared_ptr<LanceIndexPlanInfo>(std::move(parse_data->fragment_query));
+      function.function_info = make_shared_ptr<LanceIndexPlanInfo>(
+          std::move(parse_data->fragment_query), parse_data->explain,
+          parse_data->explain_analyze);
       result.function = std::move(function);
       result.parameters = {
           Value(catalog),
@@ -343,9 +350,10 @@ void RegisterLanceIndex([[maybe_unused]] DBConfig& config, ExtensionLoader& load
   hyleon::sql::InstallStatementParserExtension(
       hyleon::sql::StatementParserExtension(LanceIndexPlan), LanceIndexPlan);
 
-  hyleon::storage::RegisterServerlessIndexTaskHandlers();
+  hyleon::storage::RegisterServerlessIndexOperators();
 
   RegisterLanceIndexListFunctions(loader);
+  hyleon::storage::RegisterDagObservationFunctions(loader);
 }
 
 namespace {
@@ -501,6 +509,40 @@ arena_ptr<TransformResultValue> FinalizeHyleonCreateIndexDiagnostic(
   throw ParserException("CREATE INDEX requires a non-empty column list");
 }
 
+arena_ptr<TransformResultValue> FinalizeHyleonExplainIndex(PEGTransformer& transformer,
+                                                             ParseResult& parse_result) {
+  auto& list = parse_result.Cast<ListParseResult>();
+  bool analyze = list.Child<OptionalParseResult>(1).HasResult();
+  auto& options = list.Child<OptionalParseResult>(2);
+  if (options.HasResult()) {
+    auto parsed_options =
+        transformer.Transform<vector<GenericCopyOption>>(options.GetResult());
+    for (const auto& option : parsed_options) {
+      if (EqualFold(option.name.GetIdentifierName(), "analyze")) {
+        analyze = true;
+        continue;
+      }
+      throw NotImplementedException(
+          "EXPLAIN CREATE INDEX only supports the ANALYZE option");
+    }
+  }
+  auto inner = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(3));
+  auto* extension = dynamic_cast<ExtensionStatement*>(inner.get());
+  if (extension == nullptr) {
+    throw InternalException("EXPLAIN CREATE INDEX did not produce an extension statement");
+  }
+  auto parse_data = unique_ptr<LanceIndexParseData>(
+      dynamic_cast<LanceIndexParseData*>(extension->parse_data.release()));
+  if (!parse_data) {
+    throw InternalException("EXPLAIN CREATE INDEX received unexpected parse data");
+  }
+  parse_data->explain = true;
+  parse_data->explain_analyze = analyze;
+  return HyleonExtensionStatementResult(transformer, LanceIndexParserExtension(),
+                                        std::move(parse_data));
+}
+
+
 arena_ptr<TransformResultValue> FinalizeHyleonDropIndex(PEGTransformer& transformer,
                                                         ParseResult& parse_result) {
   auto& list = parse_result.Cast<ListParseResult>();
@@ -571,6 +613,11 @@ vector<GrammarChange> HyleonIndexGrammarChanges() {
       GrammarChange::AddRule("HyleonShowIndexesPath <- 'SHOW' 'INDEXES' 'FROM' StringLiteral",
                              StartHyleonRule<FinalizeHyleonShowIndexesPath>));
   changes.push_back(GrammarChange::PrependChoice("Statement", "HyleonShowIndexesPath"));
+  changes.push_back(GrammarChange::AddRule(
+      "HyleonExplainIndexStatement <- 'EXPLAIN' AnalyzeKeyword? ExplainOptionList? "
+      "HyleonCreateIndexStatement",
+      StartHyleonRule<FinalizeHyleonExplainIndex>));
+  changes.push_back(GrammarChange::PrependChoice("Statement", "HyleonExplainIndexStatement"));
   return changes;
 }
 

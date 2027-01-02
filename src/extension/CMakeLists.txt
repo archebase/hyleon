@@ -68,6 +68,7 @@ hyleon_add_domain_library(hyleon_storage
     "${CMAKE_SOURCE_DIR}/src/storage/dataset/json_arrow.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/dataset/mem_wal.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/dataset/stream_filters.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/dag/observation_functions.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/ffi/arrow_compat.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/ffi/error.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/index/index.cpp"
