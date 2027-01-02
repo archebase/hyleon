@@ -235,6 +235,7 @@ private:
   void Return(ConnectionSlot* slot);
   [[nodiscard]] std::string BrokenReason() const;
   void SetBrokenReason(const std::string& reason);
+  void FinishSessionTransaction();
 
   template <class Backend>
   friend TableUpdateResult hyleon::metadata::SwapTablesOf(Backend& backend, int64_t first_id,
@@ -258,6 +259,7 @@ private:
   std::string dsn_;
   mutable std::mutex broken_mutex_;
   std::string broken_reason_;
+  ConnectionSlot* session_slot_ = nullptr;
   bool session_transaction_ = false;
   bool transaction_poisoned_ = false;
   bool transaction_written_ = false;

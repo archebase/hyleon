@@ -43,14 +43,21 @@ PostgresMetadataStore::~PostgresMetadataStore() {
 }
 
 void PostgresMetadataStore::BeginSessionTransaction() {
-  if (session_transaction_) {
-    throw MetadataError("metadata: a session transaction is already active");
+  {
+    std::lock_guard<std::mutex> const guard(pool_mutex_);
+    if (session_transaction_) {
+      throw MetadataError("metadata: a session transaction is already active");
+    }
   }
   const auto lease = Acquire();
   Execute(TransactionBeginStatement());
   transaction_poisoned_ = false;
   transaction_written_ = false;
-  session_transaction_ = true;
+  {
+    std::lock_guard<std::mutex> const guard(pool_mutex_);
+    session_slot_ = lease.Slot();
+    session_transaction_ = true;
+  }
 }
 
 void PostgresMetadataStore::CommitSessionTransaction() {
@@ -60,7 +67,7 @@ void PostgresMetadataStore::CommitSessionTransaction() {
   const auto lease = Acquire();
   CommitMetadataSessionTransaction(
       [this](std::string& failure) { return TryExecuteCommit(failure); },
-      [this] { return CleanupTransaction(); }, [this] { session_transaction_ = false; },
+      [this] { return CleanupTransaction(); }, [this] { FinishSessionTransaction(); },
       kPostgresTransactionName);
 }
 
@@ -70,7 +77,7 @@ void PostgresMetadataStore::RollbackSessionTransaction() {
   }
   const auto lease = Acquire();
   RollbackMetadataSessionTransaction([this] { return CleanupTransaction(); },
-                                     [this] { session_transaction_ = false; });
+                                     [this] { FinishSessionTransaction(); });
 }
 
 bool PostgresMetadataStore::InSessionTransaction() const {
@@ -375,20 +382,24 @@ PostgresMetadataStore::ScopedConnection PostgresMetadataStore::Acquire() {
   ConnectionSlot* selected = nullptr;
   {
     std::unique_lock<std::mutex> lock(pool_mutex_);
-    while (selected == nullptr) {
-      const auto broken = BrokenReason();
-      if (!broken.empty()) {
-        throw MetadataError(broken);
-      }
-      for (auto& slot : connections_) {
-        if (!slot->leased) {
-          slot->leased = true;
-          selected = slot.get();
-          break;
+    if (session_transaction_ && session_slot_ != nullptr) {
+      selected = session_slot_;
+    } else {
+      while (selected == nullptr) {
+        const auto broken = BrokenReason();
+        if (!broken.empty()) {
+          throw MetadataError(broken);
         }
-      }
-      if (selected == nullptr) {
-        pool_available_.wait(lock);
+        for (auto& slot : connections_) {
+          if (!slot->leased) {
+            slot->leased = true;
+            selected = slot.get();
+            break;
+          }
+        }
+        if (selected == nullptr) {
+          pool_available_.wait(lock);
+        }
       }
     }
   }
@@ -412,8 +423,17 @@ PostgresMetadataStore::ScopedConnection PostgresMetadataStore::Acquire() {
 
 void PostgresMetadataStore::Return(ConnectionSlot* slot) {
   std::lock_guard<std::mutex> const guard(pool_mutex_);
+  if (session_transaction_ && slot == session_slot_) {
+    return;
+  }
   slot->leased = false;
   pool_available_.notify_all();
+}
+
+void PostgresMetadataStore::FinishSessionTransaction() {
+  std::lock_guard<std::mutex> const guard(pool_mutex_);
+  session_transaction_ = false;
+  session_slot_ = nullptr;
 }
 
 std::string PostgresMetadataStore::BrokenReason() const {

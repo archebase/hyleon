@@ -4869,6 +4869,93 @@ void RunPostgresCommitSerialization(const std::string& dsn) {
   REQUIRE((store->DropCatalog("pg_commit_race") == WriteResult::Changed));
 }
 
+void CleanupPostgresRole(MetadataStore& store, const char* name) {
+  RoleInfo found;
+  if (store.GetRole(name, found)) {
+    (void)store.DropRole(name);
+  }
+}
+
+void RunPostgresSessionTransactionPinning(const std::string& dsn) {
+  std::cout << "  postgres session transaction pinning" << '\n';
+  Stamp("postgres session transaction pinning");
+  MetadataConfig config;
+  config.backend = MetadataBackend::Postgres;
+  config.dsn = dsn;
+  config.pool_size = 4;
+  auto store = ConnectPostgres(config);
+  store->Initialize();
+  for (const char* const name : {"pg_pin_blocked", "pg_pin_session_a", "pg_pin_session_b"}) {
+    CleanupPostgresRole(*store, name);
+  }
+
+  PGconn* const locker = PQconnectdb(dsn.c_str());
+  REQUIRE((locker != nullptr));
+  REQUIRE((PQstatus(locker) == CONNECTION_OK));
+  PGresult* result = PQexec(locker, "BEGIN");
+  REQUIRE((PQresultStatus(result) == PGRES_COMMAND_OK));
+  PQclear(result);
+  result = PQexec(locker, "LOCK TABLE hyleon_role IN ACCESS EXCLUSIVE MODE");
+  REQUIRE((PQresultStatus(result) == PGRES_COMMAND_OK));
+  PQclear(result);
+
+  bool blocked_succeeded = false;
+  std::thread blocker([&]() {
+    try {
+      RoleInfo blocked;
+      blocked.name = "pg_pin_blocked";
+      blocked_succeeded = store->CreateRole(blocked) == WriteResult::Changed;
+    } catch (const std::exception&) {
+    }
+  });
+
+  PGconn* const observer = PQconnectdb(dsn.c_str());
+  REQUIRE((observer != nullptr));
+  REQUIRE((PQstatus(observer) == CONNECTION_OK));
+  bool saw_waiter = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline) {
+    PGresult* const waiting = PQexec(observer,
+                                     "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type "
+                                     "= 'Lock' AND state = 'active'");
+    const bool counted = PQresultStatus(waiting) == PGRES_TUPLES_OK && PQntuples(waiting) == 1;
+    const int waiters = counted ? std::atoi(PQgetvalue(waiting, 0, 0)) : 0;
+    PQclear(waiting);
+    if (waiters >= 1) {
+      saw_waiter = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  REQUIRE(saw_waiter);
+
+  store->BeginSessionTransaction();
+  result = PQexec(locker, "ROLLBACK");
+  REQUIRE((PQresultStatus(result) == PGRES_COMMAND_OK));
+  PQclear(result);
+  blocker.join();
+  REQUIRE(blocked_succeeded);
+
+  RoleInfo first;
+  first.name = "pg_pin_session_a";
+  REQUIRE((store->CreateRole(first) == WriteResult::Changed));
+  RoleInfo second;
+  second.name = "pg_pin_session_b";
+  REQUIRE((store->CreateRole(second) == WriteResult::Changed));
+  store->RollbackSessionTransaction();
+
+  RoleInfo found;
+  const bool found_a = store->GetRole("pg_pin_session_a", found);
+  const bool found_b = store->GetRole("pg_pin_session_b", found);
+  for (const char* const name : {"pg_pin_blocked", "pg_pin_session_a", "pg_pin_session_b"}) {
+    CleanupPostgresRole(*store, name);
+  }
+  PQfinish(locker);
+  PQfinish(observer);
+  REQUIRE_FALSE(found_a);
+  REQUIRE_FALSE(found_b);
+}
+
 }
 
 #if defined(__linux__)
@@ -5114,6 +5201,16 @@ TEST_CASE("the postgres backend serializes commits before conflict checks",
     return;
   }
   RunPostgresCommitSerialization(*dsn);
+}
+
+TEST_CASE("a postgres session transaction stays on one connection under pool contention",
+          "[metadata_store][metadata_store_contract_postgres]") {
+  const std::optional<std::string> dsn = MetadataTestDsn();
+  if (!dsn.has_value() || dsn->empty()) {
+    WARN("set metadata.dsn in test-config.toml to exercise the postgres backend");
+    return;
+  }
+  RunPostgresSessionTransactionPinning(*dsn);
 }
 
 TEST_CASE("the duckdb backend prepares each statement once",
