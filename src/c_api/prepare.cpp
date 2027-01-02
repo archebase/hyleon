@@ -19,52 +19,55 @@ using namespace ::hyleon::pgwire;
 extern "C" {
 
 int hyleon_prepare(hyleon_handle* handle, const char* sql, hyleon_prepared** out, char** err) {
-  return AbiBoundary<int>(
-      "hyleon_prepare", handle != nullptr ? handle->state.get() : nullptr, err, 1, [&]() -> int {
-        ClearPointer(err);
-        ClearPointer(out);
-        hyleon_handle_state* const state = handle != nullptr ? handle->state.get() : nullptr;
-        if (handle == nullptr || sql == nullptr || out == nullptr) {
-          RecordError(state, err, "hyleon_prepare: handle, sql and out are required");
-          return 1;
+  const std::shared_ptr<HandleControl> control = AcquireHandle(handle);
+  hyleon_handle_state* const state = control != nullptr ? control->state.get() : nullptr;
+  return AbiBoundary<int>("hyleon_prepare", state, err, 1, [&]() -> int {
+    ClearPointer(err);
+    ClearPointer(out);
+    if (handle == nullptr || sql == nullptr || out == nullptr) {
+      RecordError(state, err, "hyleon_prepare: handle, sql and out are required");
+      return 1;
+    }
+    if (control == nullptr || state == nullptr) {
+      RecordError(nullptr, err, "hyleon_prepare: the connection is closed");
+      return 1;
+    }
+    duckdb_prepared_statement statement = nullptr;
+    bool truncate_statement = false;
+    {
+      std::lock_guard<std::mutex> const lock(state->mutex);
+      if (state->closed.load(std::memory_order_acquire)) {
+        RecordError(state, err, "hyleon_prepare: the connection is closed");
+        return 1;
+      }
+      if (!IsAuthenticated(control.get())) {
+        RecordError(state, err, "hyleon_prepare: authentication is required");
+        return 1;
+      }
+      duckdb::ClientContext* const context = ContextOf(control.get());
+      std::optional<::hyleon::pgwire::TruncateStatementScope> truncate_scope;
+      if (context != nullptr) {
+        truncate_statement = ::hyleon::pgwire::ResolveTruncateStatement(*context, sql);
+        truncate_scope.emplace(*context, truncate_statement);
+      }
+      if (duckdb_prepare(control->connection, sql, &statement) == DuckDBError) {
+        const char* const text = statement != nullptr ? duckdb_prepare_error(statement) : nullptr;
+        RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_prepare", text));
+        if (statement != nullptr) {
+          duckdb_destroy_prepare(&statement);
         }
-        duckdb_prepared_statement statement = nullptr;
-        bool truncate_statement = false;
-        {
-          std::lock_guard<std::mutex> const lock(state->mutex);
-          if (state->closed.load(std::memory_order_acquire)) {
-            RecordError(state, err, "hyleon_prepare: the connection is closed");
-            return 1;
-          }
-          if (!IsAuthenticated(handle)) {
-            RecordError(state, err, "hyleon_prepare: authentication is required");
-            return 1;
-          }
-          duckdb::ClientContext* const context = ContextOf(handle);
-          std::optional<::hyleon::pgwire::TruncateStatementScope> truncate_scope;
-          if (context != nullptr) {
-            truncate_statement = ::hyleon::pgwire::ResolveTruncateStatement(*context, sql);
-            truncate_scope.emplace(*context, truncate_statement);
-          }
-          if (duckdb_prepare(handle->connection, sql, &statement) == DuckDBError) {
-            const char* const text =
-                statement != nullptr ? duckdb_prepare_error(statement) : nullptr;
-            RecordError(state, err, ::hyleon::c_api::OperationErrorText("hyleon_prepare", text));
-            if (statement != nullptr) {
-              duckdb_destroy_prepare(&statement);
-            }
-            return 1;
-          }
-        }
-        auto* prepared = new hyleon_prepared();
-        prepared->state = handle->state;
-        prepared->handle = handle;
-        prepared->statement = statement;
-        prepared->truncate_statement = truncate_statement;
-        RecordSuccessWithSlot(state, err);
-        *out = prepared;
-        return 0;
-      });
+        return 1;
+      }
+    }
+    auto* prepared = new hyleon_prepared();
+    prepared->state = control->state;
+    prepared->control = control;
+    prepared->statement = statement;
+    prepared->truncate_statement = truncate_statement;
+    RecordSuccessWithSlot(state, err);
+    *out = prepared;
+    return 0;
+  });
 }
 
 void hyleon_prepared_destroy(hyleon_prepared* prepared) {
@@ -158,11 +161,11 @@ int hyleon_execute_prepared(hyleon_prepared* prepared, hyleon_result** out, char
           RecordError(state, err, "hyleon_execute_prepared: the connection is closed");
           return 1;
         }
-        if (prepared->handle == nullptr || !IsAuthenticated(prepared->handle)) {
+        if (prepared->control == nullptr || !IsAuthenticated(prepared->control.get())) {
           RecordError(state, err, "hyleon_execute_prepared: authentication is required");
           return 1;
         }
-        duckdb::ClientContext* const context = ContextOf(prepared->handle);
+        duckdb::ClientContext* const context = ContextOf(prepared->control.get());
         std::optional<::hyleon::pgwire::TruncateStatementScope> truncate_scope;
         if (context != nullptr) {
           truncate_scope.emplace(*context, prepared->truncate_statement);

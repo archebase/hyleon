@@ -534,6 +534,13 @@ void RunChildOutlivingChecks(const std::filesystem::path& metadata_path) {
   error = nullptr;
   hyleon_result_destroy(live_result);
   hyleon_prepared_destroy(live_prepared);
+
+  error = nullptr;
+  hyleon_handle* const twice = hyleon_open(nullptr, 1, "512MB", nullptr, &error);
+  Expect(twice != nullptr, "open the handle that is closed twice");
+  hyleon_close(twice);
+  hyleon_close(twice);
+  Expect(true, "closing an already closed handle is safe");
 }
 
 int main() {

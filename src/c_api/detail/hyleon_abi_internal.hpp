@@ -1,11 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <bit>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "detail/embedding_internal.hpp"
@@ -33,17 +36,17 @@ struct hyleon_handle_state {
   }
 };
 
-struct hyleon_handle {
+struct HandleControl {
   duckdb_database database = nullptr;
   duckdb_connection connection = nullptr;
   std::shared_ptr<hyleon_handle_state> state = std::make_shared<hyleon_handle_state>();
 
-  hyleon_handle() = default;
-  hyleon_handle(const hyleon_handle&) = delete;
-  hyleon_handle& operator=(const hyleon_handle&) = delete;
-  hyleon_handle(hyleon_handle&&) = delete;
-  hyleon_handle& operator=(hyleon_handle&&) = delete;
-  ~hyleon_handle() {
+  HandleControl() = default;
+  HandleControl(const HandleControl&) = delete;
+  HandleControl& operator=(const HandleControl&) = delete;
+  HandleControl(HandleControl&&) = delete;
+  HandleControl& operator=(HandleControl&&) = delete;
+  ~HandleControl() {
     if (connection != nullptr) {
       duckdb_disconnect(&connection);
     }
@@ -62,12 +65,58 @@ struct hyleon_result {
 
 struct hyleon_prepared {
   std::shared_ptr<hyleon_handle_state> state;
-  hyleon_handle* handle = nullptr;
+  std::shared_ptr<HandleControl> control;
   duckdb_prepared_statement statement = nullptr;
   bool truncate_statement = false;
 };
 
 namespace hyleon::c_api {
+
+inline std::mutex& HandleRegistryMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+inline std::unordered_map<hyleon_handle*, std::shared_ptr<HandleControl>>& HandleRegistry() {
+  static std::unordered_map<hyleon_handle*, std::shared_ptr<HandleControl>> registry;
+  return registry;
+}
+
+inline std::shared_ptr<HandleControl> AcquireHandle(hyleon_handle* handle) {
+  if (handle == nullptr) {
+    return {};
+  }
+  std::lock_guard<std::mutex> const lock(HandleRegistryMutex());
+  auto& registry = HandleRegistry();
+  const auto found = registry.find(handle);
+  return found == registry.end() ? std::shared_ptr<HandleControl>{} : found->second;
+}
+
+inline hyleon_handle* RegisterHandle(std::shared_ptr<HandleControl> control) {
+  static std::atomic<std::uint64_t> next_token{1};
+  const std::uint64_t token = next_token.fetch_add(1, std::memory_order_relaxed);
+  hyleon_handle* handle = nullptr;
+  const auto bits = static_cast<std::uintptr_t>(token << 4U);
+  handle = std::bit_cast<hyleon_handle*>(bits);
+  std::lock_guard<std::mutex> const lock(HandleRegistryMutex());
+  HandleRegistry().emplace(handle, std::move(control));
+  return handle;
+}
+
+inline std::shared_ptr<HandleControl> UnregisterHandle(hyleon_handle* handle) {
+  if (handle == nullptr) {
+    return {};
+  }
+  std::lock_guard<std::mutex> const lock(HandleRegistryMutex());
+  auto& registry = HandleRegistry();
+  const auto found = registry.find(handle);
+  if (found == registry.end()) {
+    return {};
+  }
+  std::shared_ptr<HandleControl> control = std::move(found->second);
+  registry.erase(found);
+  return control;
+}
 
 inline char* CopyString(const std::string& text) {
   auto* out = static_cast<char*>(std::malloc(text.size() + 1));
@@ -263,12 +312,12 @@ inline bool ApplyConfigOption(duckdb_config config, const char* name, const char
   return false;
 }
 
-inline duckdb::Connection* ConnectionOf(hyleon_handle* handle) {
-  return reinterpret_cast<duckdb::Connection*>(handle->connection);
+inline duckdb::Connection* ConnectionOf(const HandleControl* control) {
+  return control != nullptr ? reinterpret_cast<duckdb::Connection*>(control->connection) : nullptr;
 }
 
-inline duckdb::ClientContext* ContextOf(hyleon_handle* handle) {
-  duckdb::Connection* const connection = ConnectionOf(handle);
+inline duckdb::ClientContext* ContextOf(const HandleControl* control) {
+  duckdb::Connection* const connection = ConnectionOf(control);
   return connection != nullptr && connection->context != nullptr ? connection->context.get()
                                                                  : nullptr;
 }
@@ -299,8 +348,8 @@ private:
   bool previous_admin_ = false;
 };
 
-inline bool IsAuthenticated(hyleon_handle* handle) {
-  duckdb::ClientContext* const context = ContextOf(handle);
+inline bool IsAuthenticated(const HandleControl* control) {
+  duckdb::ClientContext* const context = ContextOf(control);
   if (context == nullptr) {
     return false;
   }
