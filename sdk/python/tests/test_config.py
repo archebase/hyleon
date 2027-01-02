@@ -211,6 +211,52 @@ def test_catalogs_override_must_be_a_sequence(catalogs):
         resolve_config(catalogs=catalogs)
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"metadata_path": "/tmp/a\x00b"}, "metadata_path must not contain a NUL byte"),
+        ({"metadata_dsn": "dsn\x00tail"}, "metadata_dsn must not contain a NUL byte"),
+        ({"role": "role\x00tail"}, "role must not contain a NUL byte"),
+        ({"password": "pw\x00tail"}, "password must not contain a NUL byte"),
+        ({"memory_limit": "1GB\x00"}, "memory_limit must not contain a NUL byte"),
+        ({"temp_directory": "/tmp/a\x00b"}, "temp_directory must not contain a NUL byte"),
+        ({"settings": {"k\x00": "v"}}, "settings key must not contain a NUL byte"),
+        ({"settings": {"k": "v\x00"}}, "settings value for 'k' must not contain a NUL byte"),
+        (
+            {"object_store": {"region": "us\x00-east-1"}},
+            "object_store.region must not contain a NUL byte",
+        ),
+        (
+            {"catalogs": [{"name": "a\x00b", "location": "/tmp/lake"}]},
+            "catalog name must not contain a NUL byte",
+        ),
+        (
+            {"catalogs": [{"name": "a", "location": "/tmp/a\x00b"}]},
+            "catalog location must not contain a NUL byte",
+        ),
+        (
+            {"catalogs": [{"name": "a", "location": "/tmp/lake", "ownership": "read\x00only"}]},
+            "catalog ownership must not contain a NUL byte",
+        ),
+    ],
+)
+def test_nul_bytes_in_overrides_are_rejected(kwargs, match):
+    with pytest.raises(ConfigurationError, match=match):
+        resolve_config(**kwargs)
+
+
+def test_nul_bytes_in_password_file_are_rejected(tmp_path):
+    password_file = tmp_path / "password.bin"
+    password_file.write_bytes(b"pass\x00word\n")
+    path = tmp_path / "hyleon.toml"
+    path.write_text(
+        f'[auth]\nuser = "role"\nbootstrap_password_file = "{password_file}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="must not contain a NUL byte"):
+        resolve_config(str(path))
+
+
 def test_config_repr_redacts_dsn_password_and_credentials(config_path):
     config = resolve_config(config_path)
     text = repr(config)
