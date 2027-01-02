@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Set
+
 from ._errors import InvalidInputException
 
-_SCALAR_TYPES = (bool, int, float, str, bytes, bytearray)
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 _ESCAPE_STRING_PREFIXES = ("e", "E")
 _STRING_PREFIXES = ("b", "B", "n", "N", "x", "X")
 _QUOTED_DELIMITERS = ("'", '"', "`")
@@ -14,18 +17,33 @@ def validate_params(params):
     """Return params as a list of supported scalars, or raise a readable error."""
     if params is None:
         return []
-    if isinstance(params, (str, bytes, bytearray)) or not hasattr(params, "__iter__"):
+    if isinstance(params, (str, bytes, bytearray, Mapping, Set)) or not hasattr(params, "__iter__"):
         raise InvalidInputException(
             f"params must be a sequence of values, not {type(params).__name__}; "
             "write sql('... ? ...', [value])"
         )
     values = list(params)
     for index, value in enumerate(values, start=1):
-        if value is None or isinstance(value, _SCALAR_TYPES):
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            if value < _INT64_MIN or value > _INT64_MAX:
+                raise InvalidInputException(
+                    f"parameter at position {index} is out of range for a 64-bit integer"
+                )
+            continue
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise InvalidInputException(
+                    f"string parameter at position {index} contains a NUL byte, which the "
+                    "C API cannot bind without truncation"
+                )
+            continue
+        if isinstance(value, (float, bytes, bytearray)):
             continue
         raise InvalidInputException(
             f"unsupported parameter type at position {index}: {type(value).__name__}; "
-            "supported types are None, bool, int, float, str, bytes"
+            "supported types are None, bool, int, float, str, bytes, bytearray"
         )
     return values
 
