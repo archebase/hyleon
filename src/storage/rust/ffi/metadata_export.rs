@@ -2,7 +2,7 @@ use std::ffi::{c_char, c_void};
 
 use crate::error::ErrorCode;
 
-use super::out::to_c_owned_string;
+use super::output::to_c_owned_string;
 use super::util::{
     canonicalize_lance_field_path, cstr_to_str, to_c_string_checked, EmptyField, FfiError,
     FfiResult, FieldRows, RowEnding, TSV_FIELD_RULE,

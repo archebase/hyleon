@@ -1,7 +1,7 @@
 #include "catch.hpp"
 
 #include "duckdb.hpp"
-#include "hyleon/sql/operators/expr_ir.hpp"
+#include "hyleon/sql/optimizer/lance_expr_ir.hpp"
 #include "hyleon/testing/plan_fixture.hpp"
 #include "hyleon/testing/test_helpers.hpp"
 

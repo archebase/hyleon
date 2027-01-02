@@ -25,7 +25,7 @@ use crate::error::ErrorCode;
 use crate::runtime;
 
 use super::super::mem_wal_sharding::{resolve_sharding_columns, resolve_sharding_spec};
-use super::super::out::{to_c_handle, to_c_status};
+use super::super::output::{to_c_handle, to_c_status};
 use super::super::util::{
     block_on_result, dataset_error_code, dataset_handle, take_arrow_array, take_handle, FfiError,
     FfiResult,

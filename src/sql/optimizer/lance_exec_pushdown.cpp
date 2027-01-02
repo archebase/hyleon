@@ -54,10 +54,10 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/table_filter.hpp"
 
-#include "hyleon/sql/operators/exec_ir.hpp"
-#include "hyleon/sql/operators/filter_ir.hpp"
-#include "hyleon/sql/operators/logical_exec.hpp"
-#include "hyleon/sql/operators/scan_bind_data.hpp"
+#include "hyleon/sql/operators/logical_lance_exec.hpp"
+#include "hyleon/sql/optimizer/lance_exec_ir.hpp"
+#include "hyleon/sql/optimizer/lance_filter_ir.hpp"
+#include "hyleon/sql/optimizer/lance_pushdown_probe.hpp"
 #include "hyleon/sql/optimizer/pushdown_guard.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/authorization.hpp"
@@ -65,8 +65,8 @@
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/ffi/probe_guard.hpp"
 #include "hyleon/storage/lance_common.hpp"
+#include "hyleon/storage/scan/lance_scan_bind_data.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -75,7 +75,10 @@
 #include <utility>
 #include <vector>
 
-#include "sql/operators/lance/detail/scan_internal.hpp"
+#include "hyleon/sql/optimizer/lance_filter_pushdown.hpp"
+#include "hyleon/sql/optimizer/lance_scan_optimizer.hpp"
+#include "hyleon/sql/optimizer/lance_scan_schema.hpp"
+#include "hyleon/storage/scan/lance_exec.hpp"
 
 using namespace ::duckdb;
 using namespace hyleon::storage;
@@ -188,7 +191,7 @@ unique_ptr<LanceExecBindData> BuildLanceExecBind(ClientContext& context,
     return exec_bind;
   } catch (std::exception& ex) {
     const bool exec_ir_rejected = dynamic_cast<const IOException*>(&ex) != nullptr;
-    if (!exec_ir_rejected && LanceProbeRethrows(ex)) {
+    if (!exec_ir_rejected && LancePushdownRethrows(ex)) {
       throw;
     }
     abandon_reason = ex.what();
@@ -253,7 +256,7 @@ unique_ptr<LogicalOperator> TryLanceExecRewrite(ClientContext& context, Optimize
   }
 
   string exec_ir;
-  if (!TryEncodeLanceExecIRv1(scan_get, scan_bind,
+  if (!TryEncodeLanceExecIRv1(scan_get, LanceScanSchema{scan_bind.names, scan_bind.types},
                               {filter_parts.ir_message, filter_parts.extra_scan_col_ids},
                               scan.projections, agg_op, {order_op, post_projection}, exec_ir)) {
     return abandon("the exec IR encoder could not render the aggregate plan");
@@ -261,8 +264,9 @@ unique_ptr<LogicalOperator> TryLanceExecRewrite(ClientContext& context, Optimize
 
   string exec_ir_without_filter;
   if (!filter_parts.ir_message.empty()) {
-    TryEncodeLanceExecIRv1(scan_get, scan_bind, {}, scan.projections, agg_op,
-                           {order_op, post_projection}, exec_ir_without_filter);
+    TryEncodeLanceExecIRv1(scan_get, LanceScanSchema{scan_bind.names, scan_bind.types}, {},
+                           scan.projections, agg_op, {order_op, post_projection},
+                           exec_ir_without_filter);
   }
 
   string bind_failure;
@@ -352,4 +356,4 @@ void LanceExecPushdownOptimizer(OptimizerExtensionInput& input, unique_ptr<Logic
   plan = LanceExecPushdown(input.context, input.optimizer, std::move(plan));
 }
 
-}
+}  // namespace hyleon::sql

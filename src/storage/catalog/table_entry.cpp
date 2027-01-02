@@ -26,18 +26,18 @@
 
 #include "hyleon/common/text/string_util.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/sql/operators/scan_bind_data.hpp"
-#include "hyleon/sql/operators/scan_function.hpp"
+#include "hyleon/sql/optimizer/lance_pushdown_probe.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/dataset/partition_scan.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
-#include "hyleon/storage/ffi/probe_guard.hpp"
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/storage/scan/lance_scan_bind_data.hpp"
+#include "hyleon/storage/scan/lance_scan_function.hpp"
 
 using namespace ::duckdb;
 using namespace hyleon::storage;
@@ -61,7 +61,7 @@ string PartitionColumnFromKeys(const CreateTableInfo& info) {
   return ref.ColumnNames().back().GetIdentifierName();
 }
 
-}
+}  // namespace
 
 LanceTableEntry::LanceTableEntry(Catalog& catalog, SchemaCatalogEntry& schema,
                                  CreateTableInfo& info, string dataset_uri)
@@ -91,7 +91,7 @@ unique_ptr<LanceTableEntry> MakeLanceTableEntryLike(const LanceTableEntry& like,
   return make_uniq<LanceTableEntry>(like.catalog, like.schema, info, like.DatasetUri());
 }
 
-}
+}  // namespace
 
 LanceTableEntry::LanceTableEntry(Catalog& catalog, SchemaCatalogEntry& schema,
                                  CreateTableInfo& info, LanceNamespaceTableConfig config)
@@ -206,7 +206,7 @@ bool IsImplicitCastUsingExpression(const ParsedExpression& expr, const Identifie
   }
 
   LogicalType expression_cast_type;
-  if (!LanceProbeAllows(
+  if (!LancePushdownAllows(
           [&] { expression_cast_type = UnboundType::TryDefaultBind(cast_expr.TargetType()); })) {
     return false;
   }
@@ -351,7 +351,7 @@ unique_ptr<CatalogEntry> LanceAlterTableDropNotNull(ClientContext& context, Lanc
   return ReloadLanceTableEntryAfterAlter(context, table);
 }
 
-}
+}  // namespace
 
 unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(CatalogTransaction transaction,
                                                      AlterInfo& info) {
@@ -445,7 +445,7 @@ void RestoreMemWalAfterFailedAlter(ClientContext& context, LanceTableEntry& tabl
   }
 }
 
-}
+}  // namespace
 
 unique_ptr<CatalogEntry> LanceTableEntry::AlterEntry(ClientContext& context, AlterInfo& info) {
   string display_uri;
@@ -590,4 +590,4 @@ TableFunction LanceTableEntry::GetScanFunction(ClientContext& context,
   return function;
 }
 
-}
+}  // namespace hyleon::storage

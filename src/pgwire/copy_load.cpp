@@ -118,7 +118,7 @@ bool CopyInWriter::LoadText(duckdb::Connection& connection, CopyError& error) {
   return LoadRowsInTransaction(
       connection,
       [&]() -> bool {
-        hyleon::auth::AuthorizationBypass bypass(*connection.context);
+        const hyleon::auth::AuthorizationBypass bypass(*connection.context);
         auto result = connection.Query(LoadStatement());
         if (Failed(result.get())) {
           ReportFailure(DescribeFailure(result.get()), error);

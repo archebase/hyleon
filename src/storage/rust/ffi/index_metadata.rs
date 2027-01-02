@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use crate::error::ErrorCode;
 use crate::runtime;
 
-use super::out::to_c_status;
 use super::outcome;
+use super::output::to_c_status;
 use super::util::{
     dataset_error, dataset_handle, runtime_error, to_c_string_checked, write_out, FfiError,
     FfiResult, NullOut,

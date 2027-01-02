@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "../../src/storage/catalog/detail/namespace_create_seam.hpp"
+#include "../../src/storage/catalog/detail/rest_namespace_create.hpp"
 #include "duckdb/common/exception.hpp"
 #include "hyleon/metadata/metadata_types.hpp"
 #include "hyleon/storage/catalog/registry.hpp"
@@ -113,7 +113,7 @@ TEST_CASE("a namespace CREATE TABLE failure carries the namespace reason or the 
 TEST_CASE("a namespace CREATE TABLE retries a rejected prefixed id with the leaf id",
           "[catalog_message]") {
   std::vector<string> attempted;
-  auto created = ::hyleon::storage::LanceCreateRestNamespaceTableSeam(
+  auto created = ::hyleon::storage::LanceCreateRestNamespaceTable(
       {"ns1", "/", "events", "ns1/events"},
       [&](const string& table_id, LanceNamespaceTableDescription& out) {
         attempted.push_back(table_id);
@@ -138,7 +138,7 @@ TEST_CASE("a namespace CREATE TABLE retries a rejected prefixed id with the leaf
 TEST_CASE("a namespace CREATE TABLE keeps the first attempt when the server accepts the id",
           "[catalog_message]") {
   std::vector<string> attempted;
-  auto created = ::hyleon::storage::LanceCreateRestNamespaceTableSeam(
+  auto created = ::hyleon::storage::LanceCreateRestNamespaceTable(
       {"ns1", "/", "events", "ns1/events"},
       [&](const string& table_id, LanceNamespaceTableDescription& out) {
         attempted.push_back(table_id);
@@ -155,7 +155,7 @@ TEST_CASE("a namespace CREATE TABLE with no prefixed fallback reports the server
   std::vector<string> attempted;
   RequireIOExceptionContains(
       [&] {
-        static_cast<void>(::hyleon::storage::LanceCreateRestNamespaceTableSeam(
+        static_cast<void>(::hyleon::storage::LanceCreateRestNamespaceTable(
             {"ns1", "/", "events", "events"},
             [&](const string& table_id, LanceNamespaceTableDescription& out) {
               attempted.push_back(table_id);
@@ -172,7 +172,7 @@ TEST_CASE("a namespace CREATE TABLE reports the fallback failure when the leaf i
   std::vector<string> attempted;
   RequireIOExceptionContains(
       [&] {
-        static_cast<void>(::hyleon::storage::LanceCreateRestNamespaceTableSeam(
+        static_cast<void>(::hyleon::storage::LanceCreateRestNamespaceTable(
             {"ns1", "/", "events", "ns1/events"},
             [&](const string& table_id, LanceNamespaceTableDescription& out) {
               attempted.push_back(table_id);
@@ -188,7 +188,7 @@ TEST_CASE("a namespace CREATE TABLE refuses a successful answer with an empty lo
           "[catalog_message]") {
   RequireIOExceptionContains(
       [] {
-        static_cast<void>(::hyleon::storage::LanceCreateRestNamespaceTableSeam(
+        static_cast<void>(::hyleon::storage::LanceCreateRestNamespaceTable(
             {"ns1", "/", "events", "ns1/events"},
             [](const string&, LanceNamespaceTableDescription&) { return true; }));
       },

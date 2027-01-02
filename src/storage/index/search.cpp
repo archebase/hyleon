@@ -15,7 +15,6 @@
 #include "hyleon/common/failure/exception_classify.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/extension/named_arguments.hpp"
-#include "hyleon/sql/optimizer/pushdown_guard.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"
@@ -76,7 +75,7 @@ void ReadPositiveSearchCount(const TableFunctionBindInput& input, const string& 
   }
   out = NumericCast<uint64_t>(*value);
 }
-}
+}  // namespace
 
 bool TryLanceExplainKnn(void* dataset, const LanceKnnExplainRequest& request,
                         LanceKnnExplainOutput& out) {
@@ -275,11 +274,13 @@ void RequireFixedSizeVectorSearchColumn(const LanceTableEntry& table, const stri
     message.append("' is ");
     message.append(description);
     message.append(
-        "; KNN search requires a fixed-size vector column (Arrow FixedSizeList): declare it as "
+        "; KNN search requires a fixed-size vector column (Arrow "
+        "FixedSizeList): declare it as "
         "FLOAT[N] or DOUBLE[N], for example CREATE TABLE t (");
     message.append(column);
     message.append(
-        " FLOAT[512]); a variable-length list column is stored as a plain list and cannot be "
+        " FLOAT[512]); a variable-length list column is stored as a "
+        "plain list and cannot be "
         "searched");
     throw InvalidInputException(message);
   }
@@ -352,11 +353,6 @@ void FillNamespaceSearchConfig(ClientContext& context, const LanceNamespaceTable
   out_config.api_key = state.api_key.empty() ? nullptr : state.api_key.c_str();
 }
 
-bool LancePushdownExpression([[maybe_unused]] ClientContext& context,
-                             [[maybe_unused]] const LogicalGet& get, Expression& expr) {
-  return LanceComparisonIsDistinctFrom(expr);
-}
-
 bool LanceLoadNextArrowChunk(void*& stream, ArrowScanLocalState& local_state) {
   if (stream == nullptr) {
     return false;
@@ -388,4 +384,4 @@ void RegisterLanceSearch(ExtensionLoader& loader) {
   RegisterLanceHybridSearch(loader);
 }
 
-}
+}  // namespace hyleon::storage

@@ -38,8 +38,8 @@ use crate::runtime;
 
 use super::index::resolve_optimize_index_mode;
 use super::optimize_fragments::compact_selected_fragments;
-use super::out::{to_c_status, write_metrics_json};
 use super::outcome;
+use super::output::{to_c_status, write_metrics_json};
 use super::types::MemWalVisibility;
 use super::util::{dataset_handle_mut, parse_options_json, runtime_error, FfiError, FfiResult};
 

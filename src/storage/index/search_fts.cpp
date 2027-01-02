@@ -14,7 +14,7 @@
 #include "hyleon/common/text/bool_text.hpp"
 #include "hyleon/extension/named_arguments.hpp"
 #include "hyleon/extension/positional_arguments.hpp"
-#include "hyleon/sql/operators/filter_ir.hpp"
+#include "hyleon/sql/optimizer/lance_filter_ir.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/arrow_compat.hpp"
@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "hyleon/sql/optimizer/lance_filter_pushdown.hpp"
 
 using namespace ::duckdb;
 using namespace hyleon::storage;
@@ -164,7 +165,8 @@ unique_ptr<FunctionData> LanceFtsBind(ClientContext& context, TableFunctionBindI
       auto entry = LanceGetOrOpenDatasetEntryForTable(context, *table, display_uri);
       if (entry && LanceDatasetMemWalEnabled(entry->Handle())) {
         throw NotImplementedException(
-            "lance_fts is not supported for namespace-backed Lance MemWAL tables");
+            "lance_fts is not supported for "
+            "namespace-backed Lance MemWAL tables");
       }
     }
     if (result->prefilter && result->namespace_filter.empty()) {
@@ -350,7 +352,7 @@ InsertionOrderPreservingMap<string> LanceSearchToString(TableFunctionToStringInp
   const auto& bind_data = input.bind_data->Cast<LanceSearchBindData>();
   return LanceSearchBindToString(bind_data);
 }
-}
+}  // namespace
 
 void RegisterLanceFtsSearch(ExtensionLoader& loader) {
   TableFunction fts("lance_fts", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
@@ -391,4 +393,4 @@ void RegisterLanceHybridSearch(ExtensionLoader& loader) {
   loader.RegisterFunction(hybrid_f64);
 }
 
-}
+}  // namespace hyleon::storage

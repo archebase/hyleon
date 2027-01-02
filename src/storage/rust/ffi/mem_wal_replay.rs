@@ -31,7 +31,7 @@ use super::mem_wal_replay_cache::{
     ReplayOutput,
 };
 use super::mem_wal_txn::HYLEON_MEMWAL_TXID_KEY;
-use super::out::to_c_i64;
+use super::output::to_c_i64;
 use super::types::MemWalVisibility;
 use super::util::{block_on_result, dataset_handle, FfiError, FfiResult};
 

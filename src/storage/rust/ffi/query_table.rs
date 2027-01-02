@@ -15,7 +15,7 @@ use lance_namespace_impls::DirectoryNamespaceBuilder;
 use crate::error::ErrorCode;
 use crate::runtime;
 
-use super::out::to_c_handle;
+use super::output::to_c_handle;
 use super::types::StreamHandle;
 use super::util::{
     cstr_to_str, optional_cstr_array, optional_cstr_to_string, parse_storage_options,

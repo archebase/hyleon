@@ -14,8 +14,8 @@ use lance::dataset::{BatchUDF, ColumnAlteration, NewColumnTransform};
 use lance::Dataset;
 use serde::{Deserialize, Serialize};
 
-use super::out::{to_c_status, write_metrics_json};
 use super::outcome;
+use super::output::{to_c_status, write_metrics_json};
 use super::util::{
     before_timestamp_from_seconds, block_on_result, canonicalize_lance_field_path,
     commit_dataset_error, cstr_to_str, nonzero_u64_to_usize_opt, optional_cstr_array,

@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn depth_limit_comes_from_the_shared_header() {
-        let header = include_str!("../../../include/hyleon/sql/operators/expr_ir.hpp");
+        let header = include_str!("../../../include/hyleon/sql/optimizer/lance_expr_ir.hpp");
         assert!(
             header.contains(&format!(
                 "kLanceExprIrMaxNestingDepth = {};",

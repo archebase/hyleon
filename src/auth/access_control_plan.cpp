@@ -36,8 +36,8 @@
 #include "duckdb/planner/operator/logical_vacuum.hpp"
 #include "hyleon/common/text/ascii_case.hpp"
 #include "hyleon/metadata/metadata_store.hpp"
-#include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
+#include "hyleon/storage/scan/lance_scan_bind_data.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -731,4 +731,4 @@ void AuthorizeBoundPlan(AuthorizationState& state, const duckdb::BoundStatement&
   }
 }
 
-}
+}  // namespace hyleon::auth

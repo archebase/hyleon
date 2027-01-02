@@ -44,12 +44,22 @@ hyleon_add_domain_library(hyleon_auth
     "${CMAKE_SOURCE_DIR}/src/auth/statements/role.cpp")
 target_link_libraries(hyleon_auth PUBLIC hyleon_metadata hyleon_sql_parser_core)
 
+hyleon_add_domain_library(hyleon_sql_pushdown
+    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/pushdown_guard.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/lance_filter_ir.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/lance_expr_ir.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/lance_expr_ir_complex.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/lance_expr_ir_update.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/lance_exec_ir.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/lance_exec_ir_expr.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/lance_filter_pushdown.cpp")
+target_link_libraries(hyleon_sql_pushdown PUBLIC hyleon_common hyleon_duckdb_headers)
+
 hyleon_add_domain_library(hyleon_storage
     "${CMAKE_SOURCE_DIR}/src/storage/cache/cache_eviction.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/cache/dataset_cache.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/catalog/catalog.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/catalog/catalog_attach.cpp"
-    "${CMAKE_SOURCE_DIR}/src/storage/catalog/catalog_ctas.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/catalog/catalog_ddl.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/catalog/catalog_gc.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/catalog/catalog_helpers.cpp"
@@ -59,10 +69,10 @@ hyleon_add_domain_library(hyleon_storage
     "${CMAKE_SOURCE_DIR}/src/storage/catalog/namespace.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/catalog/registry.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/catalog/schema_entry.cpp"
-    "${CMAKE_SOURCE_DIR}/src/storage/catalog/statements_database.cpp"
-    "${CMAKE_SOURCE_DIR}/src/storage/catalog/statements_index.cpp"
-    "${CMAKE_SOURCE_DIR}/src/storage/catalog/statements_schema.cpp"
-    "${CMAKE_SOURCE_DIR}/src/storage/catalog/statements_table.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/catalog/catalog_ddl_database.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/catalog/catalog_ddl_index.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/catalog/catalog_ddl_schema.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/catalog/catalog_ddl_table.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/catalog/table_entry.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/dataset/handle.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/dataset/json_arrow.cpp"
@@ -88,16 +98,27 @@ hyleon_add_domain_library(hyleon_storage
     "${CMAKE_SOURCE_DIR}/src/storage/sql/replacement.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/sql/resolver.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/sql/session_state.cpp"
-    "${CMAKE_SOURCE_DIR}/src/storage/transaction/delete.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/scan/lance_scan.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/scan/lance_scan_bind.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/scan/lance_scan_init.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/scan/lance_scan_execute.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/scan/lance_scan_explain.cpp"
+    "${CMAKE_SOURCE_DIR}/src/storage/scan/lance_exec.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/insert.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/mem_wal_migration.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/merge.cpp"
-    "${CMAKE_SOURCE_DIR}/src/storage/transaction/merge_exec.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/transaction.cpp"
     "${CMAKE_SOURCE_DIR}/src/storage/transaction/transaction_state.cpp"
-    "${CMAKE_SOURCE_DIR}/src/storage/transaction/update.cpp"
-    "${CMAKE_SOURCE_DIR}/src/storage/transaction/write.cpp")
-target_link_libraries(hyleon_storage PUBLIC hyleon_metadata hyleon_pgwire hyleon_types hyleon_sql_parser_core OpenSSL::SSL OpenSSL::Crypto)
+    "${CMAKE_SOURCE_DIR}/src/storage/transaction/write.cpp"
+    # Flat operator sources owned by the storage target.
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance_insert.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance_update.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance_delete.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance_delete_by_row_ids.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance_create_table_as.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance_merge.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance_merge_compaction_projection.cpp")
+target_link_libraries(hyleon_storage PUBLIC hyleon_metadata hyleon_pgwire hyleon_types hyleon_sql_parser_core hyleon_sql_pushdown OpenSSL::SSL OpenSSL::Crypto)
 
 hyleon_add_domain_library(hyleon_sql_functions
     "${CMAKE_SOURCE_DIR}/src/sql/functions/ai/ai_image_arguments.cpp"
@@ -114,9 +135,9 @@ hyleon_add_domain_library(hyleon_sql_functions
     "${CMAKE_SOURCE_DIR}/src/sql/functions/algorithm/algorithm_options.cpp"
     "${CMAKE_SOURCE_DIR}/src/sql/functions/depth/depth_compression.cpp"
     "${CMAKE_SOURCE_DIR}/src/sql/functions/depth/depth_image.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/functions/exporting/export_copy.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/functions/exporting/lerobot_copy.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/functions/exporting/zarr_copy.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/functions/export/export_copy.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/functions/export/lerobot_copy.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/functions/export/zarr_copy.cpp"
     "${CMAKE_SOURCE_DIR}/src/sql/functions/image/image_decode.cpp"
     "${CMAKE_SOURCE_DIR}/src/sql/functions/image/image_format.cpp"
     "${CMAKE_SOURCE_DIR}/src/sql/functions/library/function_statements.cpp"
@@ -159,33 +180,19 @@ hyleon_add_domain_library(hyleon_sql_functions
 target_link_libraries(hyleon_sql_functions PUBLIC hyleon_storage hyleon_types hyleon_media hyleon_sql_parser_core hyleon_auth)
 
 hyleon_add_domain_library(hyleon_sql_operators
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/ai/ai_filter.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/ai/ai_projection.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/ai/logical_ai_filter.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/ai/logical_ai_projection.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/explain/explain_tree_renderer.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/exec_ir.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/exec_ir_expr.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/exec_table.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/expr_ir.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/expr_ir_complex.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/expr_ir_update.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/filter_ir.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/logical_exec.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/scan.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/scan_bind.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/scan_emit.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/scan_exec.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/scan_filter.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/operators/lance/scan_init.cpp")
-target_link_libraries(hyleon_sql_operators PUBLIC hyleon_storage hyleon_types hyleon_media hyleon_sql_parser_core)
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/physical_ai_filter.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/physical_ai_projection.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/logical_ai_filter.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/logical_ai_projection.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/operators/logical_lance_exec.cpp")
+target_link_libraries(hyleon_sql_operators PUBLIC hyleon_storage hyleon_types hyleon_media hyleon_sql_parser_core hyleon_sql_pushdown)
 
 hyleon_add_domain_library(hyleon_sql_optimizer
     "${CMAKE_SOURCE_DIR}/src/sql/optimizer/ai_optimizer_extension.cpp"
     "${CMAKE_SOURCE_DIR}/src/sql/optimizer/lance_exec_pushdown.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/lance_pushdown.cpp"
-    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/pushdown_guard.cpp")
-target_link_libraries(hyleon_sql_optimizer PUBLIC hyleon_sql_operators hyleon_sql_functions hyleon_storage hyleon_types hyleon_sql_parser_core)
+    "${CMAKE_SOURCE_DIR}/src/sql/optimizer/lance_scan_pushdown.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sql/explain_tree_renderer.cpp")
+target_link_libraries(hyleon_sql_optimizer PUBLIC hyleon_sql_operators hyleon_sql_functions hyleon_storage hyleon_sql_pushdown hyleon_types hyleon_sql_parser_core)
 
 hyleon_add_domain_library(hyleon_sql_parser
     "${CMAKE_SOURCE_DIR}/src/sql/parser/analyze_grammar.cpp"
@@ -217,6 +224,7 @@ set(HYLEON_EXTENSION_SOURCES
 
 set(HYLEON_DOMAIN_LIBRARIES
   hyleon_types hyleon_media hyleon_auth hyleon_storage
+  hyleon_sql_pushdown
   hyleon_sql_parser_core hyleon_sql_functions hyleon_sql_operators
   hyleon_sql_optimizer hyleon_sql_parser)
 
@@ -234,6 +242,7 @@ target_compile_definitions(${EXTENSION_TARGET} PRIVATE CPPHTTPLIB_OPENSSL_SUPPOR
 target_link_libraries(${EXTENSION_TARGET}
   hyleon_common hyleon_metadata hyleon_pgwire
   hyleon_types hyleon_media hyleon_auth hyleon_storage
+  hyleon_sql_pushdown
   hyleon_sql_parser_core hyleon_sql_functions hyleon_sql_operators
   hyleon_sql_optimizer hyleon_sql_parser
   OpenSSL::SSL OpenSSL::Crypto ${FFMPEG_LIBRARIES} ZLIB::ZLIB)

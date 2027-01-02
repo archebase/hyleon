@@ -17,8 +17,9 @@
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/transaction/transaction.hpp"
 
-#include "hyleon/sql/operators/expr_ir.hpp"
-#include "hyleon/sql/operators/scan_bind_data.hpp"
+#include "hyleon/sql/operators/lance_merge.hpp"
+#include "hyleon/sql/operators/lance_merge_compaction_projection.hpp"
+#include "hyleon/sql/optimizer/lance_expr_ir.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/authorization.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
@@ -26,6 +27,7 @@
 #include "hyleon/storage/lance_common.hpp"
 #include "hyleon/storage/lance_metadata.hpp"
 #include "hyleon/storage/lance_storage.hpp"
+#include "hyleon/storage/scan/lance_scan_bind_data.hpp"
 #include "hyleon/storage/sql/session_state.hpp"
 #include "hyleon/storage/transaction/insert.hpp"
 #include "hyleon/storage/transaction/merge.hpp"
@@ -146,70 +148,7 @@ map<MergeActionCondition, vector<unique_ptr<LanceMergeAction>>> BuildMergePlanne
   return planned_actions;
 }
 
-class LanceMergeMemWalCompactionProjection final : public PhysicalProjection {
-public:
-  LanceMergeMemWalCompactionProjection(
-      PhysicalPlan& physical_plan, vector<LogicalType> types,
-      vector<unique_ptr<Expression>> select_list_p, idx_t estimated_cardinality,
-      shared_ptr<LanceMergeMemWalCompactionState> compaction_state_p)
-      : PhysicalProjection(physical_plan, std::move(types), std::move(select_list_p),
-                           estimated_cardinality),
-        compaction_state(std::move(compaction_state_p)) {}
-
-  unique_ptr<GlobalOperatorState> GetGlobalOperatorState(ClientContext& context) const override {
-    if (compaction_state) {
-      compaction_state->Authorize(context);
-      compaction_state->EnsureCompacted(context);
-    }
-    return PhysicalOperator::GetGlobalOperatorState(context);
-  }
-
-private:
-  shared_ptr<LanceMergeMemWalCompactionState> compaction_state;
-};
-
-LanceScanBindData* FindTargetScanBindData(PhysicalOperator& op, LanceTableEntry& table) {
-  if (op.type != PhysicalOperatorType::TABLE_SCAN) {
-    return nullptr;
-  }
-  auto& scan = op.Cast<PhysicalTableScan>();
-  auto* bind = dynamic_cast<LanceScanBindData*>(scan.bind_data.get());
-  if (bind == nullptr) {
-    return nullptr;
-  }
-  if (bind->table_entry == &table) {
-    return bind;
-  }
-  if (bind->table_entry == nullptr && bind->file_path == table.DatasetUri()) {
-    return bind;
-  }
-  return nullptr;
-}
-
-PhysicalOperator& WrapTargetTableScans(
-    PhysicalOperator& op, PhysicalPlanGenerator& planner, LanceTableEntry& table,
-    const shared_ptr<LanceMergeMemWalCompactionState>& compaction_state) {
-  if (auto* bind = FindTargetScanBindData(op, table); bind != nullptr) {
-    compaction_state->AddTargetScan(*bind);
-    vector<unique_ptr<Expression>> select_list;
-    select_list.reserve(op.types.size());
-    for (idx_t i = 0; i < op.types.size(); i++) {
-      select_list.push_back(make_uniq<BoundReferenceExpression>(op.types[i], i));
-    }
-    auto& wrapper = planner.Make<LanceMergeMemWalCompactionProjection>(
-        op.types, std::move(select_list), op.estimated_cardinality, compaction_state);
-    wrapper.children.push_back(op);
-    return wrapper;
-  }
-  for (auto& child : op.children) {
-    auto& wrapped = WrapTargetTableScans(child.get(), planner, table, compaction_state);
-    if (&wrapped != &child.get()) {
-      child = reference<PhysicalOperator>(wrapped);
-    }
-  }
-  return op;
-}
-}
+}  // namespace
 
 PhysicalOperator& PlanLanceMergeInto(ClientContext& context, PhysicalPlanGenerator& planner,
                                      LogicalMergeInto& op, PhysicalOperator& plan) {
@@ -294,4 +233,4 @@ PhysicalOperator& PlanLanceMergeInto(ClientContext& context, PhysicalPlanGenerat
   return merge;
 }
 
-}
+}  // namespace hyleon::storage

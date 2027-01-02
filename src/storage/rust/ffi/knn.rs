@@ -7,7 +7,7 @@ use crate::scanner::LanceStream;
 
 use super::knn_scan::{build_knn_scanner, parse_knn_query, KnnScanConfig};
 use super::mem_wal_search::{try_explain_knn, try_knn_schema, try_knn_stream, KnnSearchArgs};
-use super::out::{to_c_handle, to_c_owned_string};
+use super::output::{to_c_handle, to_c_owned_string};
 use super::projection;
 use super::types::{SchemaHandle, StreamHandle};
 use super::util::{

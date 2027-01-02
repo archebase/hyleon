@@ -4,6 +4,7 @@ pub mod guard;
 mod arrow_export;
 mod cache_config;
 mod dataset;
+mod dataset_take;
 mod dir_namespace;
 mod exec;
 #[cfg(test)]
@@ -29,8 +30,8 @@ mod namespace;
 mod object_store;
 mod optimize;
 mod optimize_fragments;
-mod out;
 pub mod outcome;
+mod output;
 mod projection;
 mod query_table;
 mod scan;
@@ -38,7 +39,6 @@ mod schema_evolution;
 mod search;
 mod session;
 mod stream;
-mod take;
 #[cfg(test)]
 pub mod test_support;
 mod types;

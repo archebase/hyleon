@@ -80,7 +80,7 @@
 #include <utility>
 #include <vector>
 
-#include "detail/namespace_create_seam.hpp"
+#include "detail/rest_namespace_create.hpp"
 
 using namespace hyleon::storage;
 using namespace ::hyleon::metadata;
@@ -279,11 +279,11 @@ void RemoveDirectoryNamespaceTable(ClientContext& context, const LanceDirectoryN
   DropDirectoryNamespaceTable(ns, dataset.table_name);
 }
 
-}
+}  // namespace hyleon::storage
 
 namespace hyleon::storage {
 
-LanceRestNamespaceCreatedTable LanceCreateRestNamespaceTableSeam(
+LanceRestNamespaceCreatedTable LanceCreateRestNamespaceTable(
     const LanceRestNamespaceCreateInput& input,
     const std::function<bool(const string&, LanceNamespaceTableDescription&)>& create) {
   LanceRestNamespaceConfig ns;
@@ -297,4 +297,4 @@ LanceRestNamespaceCreatedTable LanceCreateRestNamespaceTableSeam(
   result.option_values = std::move(created.description.option_values);
   return result;
 }
-}
+}  // namespace hyleon::storage

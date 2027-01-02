@@ -20,8 +20,8 @@ use super::index::{
     build_index_params, is_vector_index_type, normalize_index_type, run_with_large_stack,
 };
 use super::index_metadata::{current_fragments, index_coverage, FragmentInfo};
-use super::out::{to_c_status, write_metrics_json};
 use super::outcome;
+use super::output::{to_c_status, write_metrics_json};
 use super::util::{
     canonicalize_lance_field_path, cstr_to_str, dataset_error, dataset_handle_mut,
     parse_options_json, resolve_field_paths, runtime_error, slice_from_ptr, FfiError, FfiResult,

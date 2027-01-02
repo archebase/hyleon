@@ -5,10 +5,11 @@
 #include <utility>
 
 #include "hyleon/common/text/ascii_case.hpp"
-#include "hyleon/sql/operators/expr_ir.hpp"
-#include "hyleon/sql/operators/filter_ir.hpp"
-#include "hyleon/storage/ffi/probe_guard.hpp"
+#include "hyleon/sql/optimizer/lance_expr_ir.hpp"
+#include "hyleon/sql/optimizer/lance_filter_ir.hpp"
+#include "hyleon/sql/optimizer/lance_pushdown_probe.hpp"
 
+#include <cstddef>
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
@@ -286,7 +287,7 @@ string LancePushdownShapeName(const Expression& expr) {
   return class_name.empty() ? "expression" : ::hyleon::common::FoldAscii(class_name);
 }
 
-}
+}  // namespace
 
 namespace {
 
@@ -606,7 +607,7 @@ bool ExecGroupExprIsPushdownable(const Expression& expr) {
   return ExecGroupExprIsPushdownable(child);
 }
 
-}
+}  // namespace
 
 LancePushdownVerdict CheckLancePushdown(const Expression& expr,
                                         const LancePushdownColumnResolver& resolve_column,
@@ -644,4 +645,4 @@ LancePushdownVerdict CheckLanceExecValuePushdown(const Expression& expr, bool ag
   return verdict;
 }
 
-}
+}  // namespace hyleon::sql

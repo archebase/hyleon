@@ -8,8 +8,8 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
-#include "hyleon/sql/operators/expr_ir.hpp"
-#include "hyleon/sql/operators/filter_ir.hpp"
+#include "hyleon/sql/optimizer/lance_expr_ir.hpp"
+#include "hyleon/sql/optimizer/lance_filter_ir.hpp"
 #include "hyleon/sql/optimizer/pushdown_guard.hpp"
 
 #include <cstddef>

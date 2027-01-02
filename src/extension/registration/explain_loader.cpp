@@ -4,7 +4,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/profiler_extension.hpp"
-#include "hyleon/sql/operators/explain_tree_renderer.hpp"
+#include "hyleon/sql/explain_tree_renderer.hpp"
 
 using namespace ::duckdb;
 using namespace hyleon::sql;
@@ -18,7 +18,7 @@ constexpr const char* kTreeWithoutTimingFormat = "tree_notiming";
 constexpr const char* kDefaultExplainFormat = "default";
 constexpr const char* kDefaultProfilerFormat = "query_tree";
 
-}
+}  // namespace
 
 void RegisterExplain(ExtensionLoader& loader) {
   auto& db = loader.GetDatabaseInstance();
@@ -43,4 +43,4 @@ void RegisterExplain(ExtensionLoader& loader) {
   ProfilerExtension::Register(db.config, kDefaultProfilerFormat, profiler_extension);
 }
 
-}
+}  // namespace hyleon::extension

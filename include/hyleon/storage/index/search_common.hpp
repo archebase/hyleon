@@ -8,6 +8,7 @@
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include "hyleon/sql/optimizer/lance_filter_pushdown.hpp"
 #include "hyleon/storage/cache/dataset_cache.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
 #include "hyleon/storage/ffi/lance_ffi.hpp"
@@ -135,10 +136,8 @@ bool LanceLoadNextArrowChunk(void*& stream, ArrowScanLocalState& local_state);
 
 string ResolveFtsIndexName(void* dataset, const string& text_column);
 
-bool LancePushdownExpression(ClientContext& context, const LogicalGet& get, Expression& expr);
-
 void RegisterLanceVectorSearch(ExtensionLoader& loader);
 void RegisterLanceFtsSearch(ExtensionLoader& loader);
 void RegisterLanceHybridSearch(ExtensionLoader& loader);
 
-}
+}  // namespace hyleon::storage

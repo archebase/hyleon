@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::ErrorCode;
 
-use super::out::{reject, to_c_status};
+use super::output::{reject, to_c_status};
 use super::util::FfiError;
 
 const READ_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 32;

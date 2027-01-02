@@ -8,8 +8,8 @@
 #include "duckdb/main/client_context.hpp"
 
 #include "hyleon/auth/access_control.hpp"
-#include "hyleon/sql/operators/scan_bind_data.hpp"
 #include "hyleon/storage/catalog/table_entry.hpp"
+#include "hyleon/storage/scan/lance_scan_bind_data.hpp"
 #include "hyleon/storage/sql/lance_metadata_store.hpp"
 
 namespace hyleon::storage {
@@ -72,4 +72,4 @@ inline void LanceAuthorizeTableWrite(ClientContext& context, const LanceTableEnt
   LanceAuthorizeTableId(context, table_id, privilege, action);
 }
 
-}
+}  // namespace hyleon::storage
