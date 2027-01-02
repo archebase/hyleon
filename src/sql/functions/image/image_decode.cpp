@@ -76,10 +76,23 @@ hyleon::media::AvFramePtr DecodeFirstFrame(const string& data) {
     }
     return frame;
   }
+  const auto flush = avcodec_send_packet(codec_context.get(), nullptr);
+  if (flush != 0 && flush != AVERROR_EOF) {
+    hyleon::media::CheckAvCodec(flush, "cannot decode the image: flush the decoder");
+  }
+  for (;;) {
+    const auto received = hyleon::media::ReceiveFrame(codec_context.get(), frame.get(),
+                                                      "cannot decode the image: read the frame");
+    if (received != hyleon::media::AvReceiveStatus::DATA) {
+      break;
+    }
+    return frame;
+  }
   throw InvalidInputException("cannot decode the image: the stream carried no frame");
 }
 
-string DecodeCompressedToGray(const ImageValue& source, int32_t& width, int32_t& height) {
+string DecodeCompressedToPlane(const ImageValue& source, const string& encoding, int32_t& width,
+                               int32_t& height) {
   auto frame = DecodeFirstFrame(string(ImageBytes(source), ImageByteCount(source)));
   if ((source.width != 0 && source.width != frame->width) ||
       (source.height != 0 && source.height != frame->height)) {
@@ -90,7 +103,8 @@ string DecodeCompressedToGray(const ImageValue& source, int32_t& width, int32_t&
   width = frame->width;
   height = frame->height;
   hyleon::media::CheckDecodedPixelBudget({width, height}, "cannot decode the image");
-  return hyleon::media::ConvertFrameToPackedPlane(frame.get(), {width, height}, AV_PIX_FMT_GRAY8);
+  return hyleon::media::ConvertFrameToPackedPlane(frame.get(), {width, height},
+                                                  hyleon::media::PlaneFormat(encoding));
 }
 
 string GrayToPlane(const string& gray, const string& encoding) {
@@ -148,14 +162,16 @@ string DecodeImageToPlane(const ImageValue& source, const string& encoding) {
     }
     return ImagePlane(source);
   }
-  if (hyleon::media::PlaneFormat(encoding) == AV_PIX_FMT_NONE) {
+  const auto plane_format = hyleon::media::PlaneFormat(encoding);
+  if (plane_format == AV_PIX_FMT_NONE) {
     throw InvalidInputException("encoding %s is not a packed pixel plane", encoding);
   }
-  int32_t width = source.width;
-  int32_t height = source.height;
-  const auto gray = IsCompressed(source.encoding) ? DecodeCompressedToGray(source, width, height)
-                                                  : PackedToGray(source);
-  return GrayToPlane(gray, encoding);
+  if (IsCompressed(source.encoding)) {
+    int32_t width = source.width;
+    int32_t height = source.height;
+    return DecodeCompressedToPlane(source, encoding, width, height);
+  }
+  return GrayToPlane(PackedToGray(source), encoding);
 }
 
 GrayPlaneView DecodeImageToGrayView(const ImageValue& source) {

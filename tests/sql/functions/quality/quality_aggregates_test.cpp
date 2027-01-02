@@ -180,6 +180,19 @@ TEST_CASE("trajectory_smoothness is NULL when every frame is NULL", "[quality_ag
                      "[0.0, 0.0, 0.0, 1.0]::DOUBLE[])) frames(t, p, q)") == "true"));
 }
 
+TEST_CASE("trajectory_smoothness normalizes large finite quaternions", "[quality_aggregates]") {
+  EngineFixture fixture;
+  auto& session = fixture.Session();
+  const auto row = SingleRow(
+      session,
+      "SELECT round(r[2].rot_deg, 3) FROM (SELECT trajectory_smoothness(t, p, q) AS r FROM "
+      "(VALUES (TIMESTAMP_NS '1970-01-01 00:00:00', [0.0, 0.0, 0.0]::DOUBLE[], "
+      "[0.0, 0.0, 0.0, 1e200]::DOUBLE[]), "
+      "(TIMESTAMP_NS '1970-01-01 00:00:00.033333333', [0.0, 0.0, 0.0], "
+      "[1e200, 0.0, 0.0, 0.0]::DOUBLE[])) frames(t, p, q))");
+  REQUIRE((row == "180.0"));
+}
+
 TEST_CASE("hand_keypoints_smoothness skips frames with a NULL timestamp", "[quality_aggregates]") {
   EngineFixture fixture;
   auto& session = fixture.Session();

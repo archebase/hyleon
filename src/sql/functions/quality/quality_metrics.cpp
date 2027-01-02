@@ -312,10 +312,16 @@ std::vector<HandSmoothnessRow> HandSmoothness(const std::vector<double>& timesta
 }
 
 std::array<double, 9> QuatToMat(double x, double y, double z, double w) {
-  double const n = std::sqrt(x * x + y * y + z * z + w * w);
-  if (n <= 1e-12) {
+  double const scale =
+      std::max(std::max(std::abs(x), std::abs(y)), std::max(std::abs(z), std::abs(w)));
+  if (!(scale > 1e-12) || !std::isfinite(scale)) {
     return {kNan, kNan, kNan, kNan, kNan, kNan, kNan, kNan, kNan};
   }
+  x /= scale;
+  y /= scale;
+  z /= scale;
+  w /= scale;
+  double const n = std::sqrt(x * x + y * y + z * z + w * w);
   x /= n;
   y /= n;
   z /= n;

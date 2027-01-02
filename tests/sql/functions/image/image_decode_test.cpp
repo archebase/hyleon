@@ -170,6 +170,41 @@ string MakeOversizedPng(int32_t width, int32_t height) {
   return png;
 }
 
+string MakeMono16Png(uint16_t value) {
+  const string pixels = {0, static_cast<char>(value >> 8U), static_cast<char>(value & 0xFFU)};
+  uLongf compressed_size = compressBound(static_cast<uLong>(pixels.size()));
+  string compressed(compressed_size, '\0');
+  REQUIRE((compress2(data_ptr_cast(compressed.data()), &compressed_size,
+                     const_uchar_ptr_cast(pixels.data()), static_cast<uLong>(pixels.size()),
+                     Z_DEFAULT_COMPRESSION) == Z_OK));
+  compressed.resize(compressed_size);
+
+  const auto write_be32 = ::hyleon::common::WriteBigEndianU32;
+  string png("\x89PNG\r\n\x1a\n", 8);
+  const auto append_chunk = [&png, &write_be32](const char* type, const string& payload) {
+    write_be32(png, static_cast<uint32_t>(payload.size()));
+    const auto crc_start = png.size();
+    png.append(type, 4);
+    png += payload;
+    const auto crc = crc32(crc32(0, nullptr, 0),
+                           const_uchar_ptr_cast(std::string_view(png).substr(crc_start).data()),
+                           static_cast<uInt>(png.size() - crc_start));
+    write_be32(png, static_cast<uint32_t>(crc));
+  };
+  string header;
+  write_be32(header, 1);
+  write_be32(header, 1);
+  header.push_back(16);
+  header.push_back(0);
+  header.push_back(0);
+  header.push_back(0);
+  header.push_back(0);
+  append_chunk("IHDR", header);
+  append_chunk("IDAT", compressed);
+  append_chunk("IEND", string());
+  return png;
+}
+
 void RequireResizeRefused(const string& encoded, int32_t long_side, int32_t quality) {
   REQUIRE_THROWS_AS(ResizeEncodedImage(encoded, {long_side, quality}), InvalidInputException);
 }
@@ -204,6 +239,21 @@ TEST_CASE("a compressed image decodes into the requested plane", "[image_decode]
   REQUIRE(!gray.empty());
   REQUIRE((rgb.size() == gray.size() * 3));
   REQUIRE((mono.size() == gray.size() * 2));
+}
+
+TEST_CASE("a compressed colour image decodes into the requested RGB plane", "[image_decode]") {
+  const auto png = MakePng(2, 1);
+  const auto rgb = DecodeImageToPlane(ImageFrame("png", png), "rgb8");
+  const string expected("\x00\x00\x00\x25\x0B\x07", 6);
+  REQUIRE((rgb == expected));
+}
+
+TEST_CASE("a 16-bit compressed image keeps its mono16 sample", "[image_decode]") {
+  const auto png = MakeMono16Png(0x1234);
+  const auto plane = DecodeImageToPlane(ImageFrame("png", png), "mono16");
+  REQUIRE((plane.size() == 2));
+  REQUIRE((static_cast<unsigned char>(plane[0]) == 0x34));
+  REQUIRE((static_cast<unsigned char>(plane[1]) == 0x12));
 }
 
 TEST_CASE("a compressed image must declare the frame size its payload decodes to",
