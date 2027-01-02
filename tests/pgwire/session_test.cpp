@@ -1559,14 +1559,15 @@ TEST_CASE("committing a failed transaction reports a rollback", "[pgwire_session
   REQUIRE((failed.ErrorSqlState() == "42P01"));
   REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
 
-  RecordingSink restarted;
-  session.SimpleQuery("BEGIN", restarted);
-  REQUIRE(restarted.ErrorSqlState().empty());
-  REQUIRE((restarted.NoticeCount() == 1));
-  REQUIRE((restarted.NoticeSqlState() == "25001"));
-  REQUIRE((restarted.NoticeMessage() == "there is already a transaction in progress"));
-  REQUIRE((restarted.CommandTag() == "BEGIN"));
-  REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
+  for (const char* const sql : {"BEGIN", "BEGIN WORK", "START TRANSACTION"}) {
+    INFO(sql);
+    RecordingSink restarted;
+    session.SimpleQuery(sql, restarted);
+    REQUIRE((restarted.ErrorSqlState() == "25P02"));
+    REQUIRE((restarted.NoticeCount() == 0));
+    REQUIRE(restarted.CommandTag().empty());
+    REQUIRE((session.StatusByte() == ::hyleon::pgwire::kTxFailed));
+  }
 
   RecordingSink committed;
   session.SimpleQuery("COMMIT", committed);
