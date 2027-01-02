@@ -277,17 +277,30 @@ def _catalog_from_argument(spec, path):
     name = spec.get("name")
     if not name:
         raise ConfigurationError(f"{path}: catalog entries need a name")
+    if not isinstance(name, str):
+        raise ConfigurationError(f"{path}: catalog name must be a string")
+    location = spec.get("location")
+    if location is not None and not isinstance(location, str):
+        raise ConfigurationError(f"{path}: catalog location must be a string")
     read_only = spec.get("read_only")
+    if read_only is not None and not isinstance(read_only, bool):
+        raise ConfigurationError(f"{path}: catalog read_only must be a boolean")
     if read_only is None and spec.get("ownership") is not None:
-        ownership = str(spec["ownership"]).lower()
+        ownership = spec["ownership"]
+        if not isinstance(ownership, str):
+            raise ConfigurationError(f"{path}: catalog ownership must be a string")
+        ownership = ownership.lower()
         read_only = ownership in ("read-only", "read_only", "readonly")
     if read_only is None:
         read_only = True
+    catalog_id = spec.get("catalog_id")
+    if catalog_id is not None and (not isinstance(catalog_id, int) or isinstance(catalog_id, bool)):
+        raise ConfigurationError(f"{path}: catalog catalog_id must be an integer")
     return Catalog(
         name=name,
-        location=spec.get("location"),
+        location=location,
         read_only=bool(read_only),
-        catalog_id=spec.get("catalog_id"),
+        catalog_id=catalog_id,
     )
 
 
@@ -353,7 +366,15 @@ def _resolve_object_store(section, path, override):
                     ", ".join(unknown), ", ".join(sorted(ALLOWED_OBJECT_STORE_KEYS))
                 )
             )
-        values.update({key: value for key, value in override.items() if value is not None})
+        for key, value in override.items():
+            if value is None:
+                continue
+            if key in ("path_style_access", "allow_http"):
+                if not isinstance(value, bool):
+                    raise ConfigurationError(f"object_store.{key} must be a boolean")
+            elif not isinstance(value, str):
+                raise ConfigurationError(f"object_store.{key} must be a string")
+            values[key] = value
     return ObjectStoreSettings(**values)
 
 
